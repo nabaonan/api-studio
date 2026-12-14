@@ -1,0 +1,15470 @@
+//! The application: a native API workspace built with Native Shell.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use nsh_base::theme;
+use nsh_core::element::input;
+use nsh_core::prelude::*;
+
+use crate::mock;
+use crate::model::*;
+use crate::seed;
+use crate::ui::{self, icons};
+use crate::ws::{WsSession, WsStatus};
+
+// ---------------------------------------------------------------------------
+// Navigation and UI state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabId {
+    Welcome,
+    Api(Id),
+    DataModel(Id),
+    Component(Id),
+    Suite(Id),
+    History,
+    Mock,
+    Env,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rail {
+    Apis,
+    Tests,
+    History,
+    Mock,
+    Env,
+}
+
+/// Which tree row a right-click menu belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TreeMenuTarget {
+    Module(Id),
+    Folder(Id),
+    Api(Id),
+    DataModel(Id),
+    Component(Id),
+    /// The "other interface types" replacement menu for a folder.
+    OtherTypes(Id),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditorTab {
+    Params,
+    Body,
+    Headers,
+    Auth,
+    Tests,
+    Response,
+}
+
+/// Where a type drop-down writes: a request parameter/body row or a response
+/// structure field. The path walks nested array elements / object fields.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowArea {
+    Params,
+    Body,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum KindMenu {
+    Row {
+        api: Id,
+        area: RowArea,
+        path: Vec<usize>,
+        x: f32,
+        y: f32,
+    },
+    Response {
+        api: Id,
+        response: usize,
+        path: Vec<usize>,
+        x: f32,
+        y: f32,
+    },
+}
+
+/// The five views every interface has in Apifox, shown on its own page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApiMode {
+    Docs,
+    Edit,
+    Run,
+    Messages,
+    Cases,
+    Mock,
+}
+
+impl ApiMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApiMode::Docs => "文档",
+            ApiMode::Edit => "编辑",
+            ApiMode::Run => "调试",
+            ApiMode::Messages => "消息",
+            ApiMode::Cases => "测试用例",
+            ApiMode::Mock => "Mock",
+        }
+    }
+
+    pub fn icon(self) -> nsh_icon::Icon {
+        match self {
+            ApiMode::Docs => icons::File,
+            ApiMode::Edit => icons::Sliders,
+            ApiMode::Run => icons::Play,
+            ApiMode::Messages => icons::Send,
+            ApiMode::Cases => icons::Check,
+            ApiMode::Mock => icons::Database,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResponseTab {
+    Body,
+    Headers,
+    Tests,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Dialog {
+    None,
+    Import,
+    Environments,
+    NewApi(Id),
+    NewFolder { module: Id, parent: Option<Id> },
+    NewModule,
+    NewModel(Id),
+    NewComponent(Id),
+    RenameModule(Id),
+    DeleteModule(Id),
+    DeleteModel(Id),
+    DeleteComponent(Id),
+    RenameFolder(Id),
+    RenameApi(Id),
+    MoveApi(Id),
+    DeleteApi(Id),
+    DeleteFolder(Id),
+    DeleteSuite(Id),
+    NewSuite,
+    Code(Id),
+    Settings,
+    About,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+/// One parsed interface waiting in the import preview. `folder` indexes the
+/// preview's flat folder list until it is applied to the workspace.
+#[derive(Clone)]
+pub struct ImportCandidate {
+    pub api: ApiDef,
+    pub folder: u64,
+    pub selected: bool,
+}
+
+/// The state of the "导入预览 & 配置" step: parsed interfaces, which ones
+/// are ticked, and where they should go.
+#[derive(Clone)]
+pub struct ImportPreview {
+    pub source_name: String,
+    pub source_title: String,
+    pub candidates: Vec<ImportCandidate>,
+    pub folder_names: Vec<String>,
+    /// Parsed data models and components travel with the import and are
+    /// created in the same target module.
+    pub models: Vec<DataModel>,
+    pub components: Vec<ComponentDef>,
+    pub variables: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+    pub search: String,
+    pub create_new_module: bool,
+    pub new_module_name: String,
+    pub target_module: Id,
+    pub target_folder: Option<Id>,
+}
+
+impl ImportPreview {
+    pub fn selected_count(&self) -> usize {
+        self.candidates.iter().filter(|c| c.selected).count()
+    }
+    pub fn all_selected(&self) -> bool {
+        !self.candidates.is_empty() && self.candidates.iter().all(|c| c.selected)
+    }
+    pub fn toggle_all(&mut self) {
+        let select = !self.all_selected();
+        for candidate in &mut self.candidates {
+            candidate.selected = select;
+        }
+    }
+    pub fn folder_selected(&self, folder: u64) -> (usize, usize) {
+        let rows: Vec<&ImportCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| c.folder == folder)
+            .collect();
+        (rows.iter().filter(|c| c.selected).count(), rows.len())
+    }
+    pub fn toggle_folder(&mut self, folder: u64) {
+        let select = {
+            let (chosen, total) = self.folder_selected(folder);
+            chosen < total
+        };
+        for candidate in &mut self.candidates {
+            if candidate.folder == folder {
+                candidate.selected = select;
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub at: u64,
+}
+
+/// One request that has started but has not reported back. Several may run
+/// at once: pressing 发送 again no longer has to wait for the previous one.
+#[derive(Clone, Copy)]
+pub struct InFlight {
+    pub token: u64,
+    pub api: Id,
+    pub started: Instant,
+    /// A request can be abandoned by its task; past this point the UI stops
+    /// waiting for it and lets the person send again.
+    pub limit: Duration,
+}
+
+pub struct State {
+    pub ws: Workspace,
+    pub tabs: Vec<TabId>,
+    /// Tabs the person pinned: close-others and close-all keep them.
+    pub pinned_tabs: Vec<TabId>,
+    pub active: TabId,
+    pub rail: Rail,
+    pub editor_tab: EditorTab,
+    pub api_mode: ApiMode,
+    pub selected_case: Option<Id>,
+    pub response_tab: ResponseTab,
+    pub search: String,
+    pub dialog: Dialog,
+    pub import_text: String,
+    pub import_file: String,
+    pub import_status: Option<(String, bool)>,
+    /// A system file panel is already open. It is only a short double-click
+    /// guard: a panel that never answers must not stop later import attempts.
+    pub picking_file: bool,
+    /// When the current panel request started, for the short guard above.
+    pub picking_since: Option<Instant>,
+    pub inflight: Vec<InFlight>,
+    pub request_seq: u64,
+    /// The newest request per interface. An older response still arriving
+    /// must not overwrite the one that replaced it.
+    pub latest_request: HashMap<Id, u64>,
+    pub running: Option<Id>,
+    pub mock: Option<mock::MockServer>,
+    pub mock_port: String,
+    pub mock_manual_stop: bool,
+    pub env_selected: Option<Id>,
+    pub dirty: bool,
+    pub last_saved: String,
+    pub selected_history: Option<Id>,
+    pub selected_suite: Option<Id>,
+    pub sidebar_open: bool,
+    pub screenshot_mode: bool,
+    pub import_module: Id,
+    pub import_folder: Option<Id>,
+    /// Which import format the tabs at the top of the dialog show.
+    pub import_kind: String,
+    /// The parsed file and its selections while the import preview is open.
+    pub import_preview: Option<ImportPreview>,
+    /// The group selected in the "new component" dialog.
+    pub dialog_group: String,
+    /// Live WebSocket connections, one per interface, kept out of the saved
+    /// workspace because a socket cannot be serialized.
+    pub ws_sessions: Vec<WsSession>,
+    /// The text being typed into the WebSocket composer.
+    pub ws_draft: String,
+}
+
+fn workspace_path() -> Option<std::path::PathBuf> {
+    // A development convenience: point the app at a copy of a workspace to
+    // check migrations without touching the real one.
+    if let Some(path) = std::env::var_os("RUSTAPI_WORKSPACE") {
+        return Some(std::path::PathBuf::from(path));
+    }
+    data_dir().map(|dir| dir.join("workspace.json"))
+}
+
+impl State {
+    pub fn load() -> Self {
+        let screenshot_mode =
+            std::env::args().any(|arg| arg == "--screenshot" || arg.starts_with("--screenshot="));
+        let path = workspace_path();
+        let forced_workspace = std::env::var_os("RUSTAPI_WORKSPACE").is_some();
+        let mut ws = if screenshot_mode && !forced_workspace {
+            seed::demo_workspace()
+        } else {
+            path.as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|text| serde_json::from_str::<Workspace>(&text).ok())
+                .unwrap_or_else(seed::demo_workspace)
+        };
+        if ws.apis.is_empty() {
+            ws = seed::demo_workspace();
+        }
+        // Workspace format 2 makes every interface Mock-addressable by default,
+        // matching the person's expectation that the Mock link just works.
+        if ws.version < 2 {
+            for api in &mut ws.apis {
+                api.mock_enabled = true;
+            }
+            ws.version = 2;
+        }
+        let first = ws.apis.first().map(|a| a.id);
+        let active = first.map(TabId::Api).unwrap_or(TabId::Welcome);
+        let mut tabs = Vec::new();
+        for api in ws.apis.iter().take(3) {
+            tabs.push(TabId::Api(api.id));
+        }
+        let env_selected = ws
+            .active_env
+            .or_else(|| ws.environments.first().map(|e| e.id));
+        let suite = ws.suites.first().map(|s| s.id);
+        let mut state = Self {
+            ws,
+            tabs,
+            pinned_tabs: Vec::new(),
+            active,
+            rail: Rail::Apis,
+            editor_tab: EditorTab::Params,
+            api_mode: ApiMode::Docs,
+            selected_case: None,
+            response_tab: ResponseTab::Body,
+            search: String::new(),
+            dialog: Dialog::None,
+            import_text: String::new(),
+            import_file: String::new(),
+            import_status: None,
+            picking_file: false,
+            picking_since: None,
+            inflight: Vec::new(),
+            request_seq: 0,
+            latest_request: HashMap::new(),
+            running: None,
+            mock: None,
+            mock_port: std::env::var("RUSTAPI_MOCK_PORT").unwrap_or_else(|_| "3666".to_string()),
+            mock_manual_stop: false,
+            env_selected,
+            dirty: false,
+            last_saved: String::new(),
+            selected_history: None,
+            selected_suite: suite,
+            sidebar_open: false,
+            screenshot_mode,
+            import_module: 0,
+            import_folder: None,
+            import_kind: "OpenAPI/Swagger".to_string(),
+            import_preview: None,
+            dialog_group: "响应组件".to_string(),
+            ws_sessions: Vec::new(),
+            ws_draft: String::new(),
+        };
+        state.migrate();
+        state.ws.adopt_common_prefix();
+        state.apply_preview();
+        state.start_mock();
+        state
+    }
+
+    /// Start the local Mock service if it is not running. The preferred port
+    /// is used when free; otherwise any free port keeps the feature working.
+    pub fn start_mock(&mut self) {
+        if self.mock.is_some() || self.mock_manual_stop {
+            return;
+        }
+        let routes = mock::routes_from_workspace(&self.ws);
+        let preferred = self.mock_port.trim().parse::<u16>().unwrap_or(3666);
+        match mock::MockServer::start_with_fallback(preferred, routes) {
+            Ok(server) => {
+                self.mock_port = server.port.to_string();
+                self.mock = Some(server);
+            }
+            Err(_) => {
+                // Leave it stopped; the periodic sync in the shell retries.
+            }
+        }
+    }
+
+    /// Push edited Mock bodies, status codes and routes to the running server.
+    pub fn sync_mock(&mut self) {
+        let routes = mock::routes_from_workspace(&self.ws);
+        if let Some(server) = &self.mock {
+            server.update_routes(routes);
+        }
+    }
+
+    /// The address of an interface's mock endpoint.
+    pub fn mock_url(&self, api: &ApiDef) -> String {
+        let port = self.mock_port.trim().parse::<u16>().unwrap_or(3666);
+        mock::mock_url(port, api, &self.ws.api_mock_id(api))
+    }
+
+    pub fn ws_session(&self, api_id: Id) -> Option<&WsSession> {
+        self.ws_sessions.iter().find(|s| s.api_id == api_id)
+    }
+
+    pub fn ws_session_mut(&mut self, api_id: Id) -> Option<&mut WsSession> {
+        self.ws_sessions.iter_mut().find(|s| s.api_id == api_id)
+    }
+
+    /// Drain every live WebSocket. Returns true if any of them changed.
+    pub fn poll_ws(&mut self) -> bool {
+        let mut changed = false;
+        for session in &mut self.ws_sessions {
+            if session.poll() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Bring an older workspace up to the module/directory format and make
+    /// sure the import dialog has a sensible destination.
+    pub fn migrate(&mut self) {
+        self.ws.migrate();
+        if self.import_module == 0 {
+            self.import_module = self.ws.modules.first().map(|m| m.id).unwrap_or(0);
+        }
+    }
+
+    /// Build the import preview for a parsed document and remember it.
+    fn set_import_preview(
+        &mut self,
+        outcome: crate::importer::ImportOutcome,
+        file_name: String,
+        destination: Option<(Id, Option<Id>)>,
+    ) {
+        self.import_preview = Some(build_import_preview(
+            &mut self.ws,
+            outcome,
+            file_name,
+            destination,
+        ));
+        self.import_status = None;
+        self.dialog = Dialog::Import;
+    }
+
+    /// A development-only way to open a screen for a screenshot:
+    /// `RUSTAPI_PREVIEW=import|env|code|mock|suite|history|welcome`.
+    fn apply_preview(&mut self) {
+        let Ok(preview) = std::env::var("RUSTAPI_PREVIEW") else {
+            return;
+        };
+        match preview.as_str() {
+            "welcome" => {
+                self.active = TabId::Welcome;
+            }
+            "import" => {
+                self.dialog = Dialog::Import;
+            }
+            "importpreview" => {
+                if let Ok(path) = std::env::var("RUSTAPI_IMPORT_FILE") {
+                    let file_name = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone());
+                    match crate::importer::import_file(&path) {
+                        Ok(outcome) => {
+                            self.set_import_preview(outcome, file_name, None);
+                        }
+                        Err(error) => {
+                            self.import_status = Some((error, false));
+                            self.dialog = Dialog::Import;
+                        }
+                    }
+                } else {
+                    self.dialog = Dialog::Import;
+                }
+            }
+            "modelpage" => {
+                if let Some(id) = self.ws.data_models.first().map(|m| m.id) {
+                    self.active = TabId::DataModel(id);
+                    self.tabs = vec![TabId::DataModel(id)];
+                }
+            }
+            "componentpage" => {
+                if let Some(id) = self.ws.components.first().map(|c| c.id) {
+                    self.active = TabId::Component(id);
+                    self.tabs = vec![TabId::Component(id)];
+                }
+            }
+            "env" => {
+                self.dialog = Dialog::Environments;
+            }
+            "code" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.dialog = Dialog::Code(id);
+                }
+            }
+            "body" => {
+                if let Some(api) = self.ws.apis.iter().find(|a| a.body_mode != BodyMode::None) {
+                    let id = api.id;
+                    if let Some(api) = self.ws.api_mut(id) {
+                        api.body_mode = BodyMode::Multipart;
+                        api.body_rows = vec![
+                            KvRow::new("name", "Ada", "姓名"),
+                            KvRow::new("avatar", "", "头像文件"),
+                        ];
+                        if let Some(row) = api.body_rows.get_mut(1) {
+                            row.kind = "file".to_string();
+                        }
+                    }
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.editor_tab = EditorTab::Body;
+                    self.api_mode = ApiMode::Edit;
+                }
+            }
+            "bodytypes" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    if let Some(api) = self.ws.api_mut(id) {
+                        api.body_mode = BodyMode::Multipart;
+                        let mut array = KvRow::new("tags", "", "标签数组");
+                        array.kind = "array".to_string();
+                        array.children =
+                            vec![KvRow::new("", "alpha", ""), KvRow::new("", "beta", "")];
+                        let mut object = KvRow::new("meta", "", "扩展字段");
+                        object.kind = "object".to_string();
+                        let mut file_field = KvRow::new("attachment", "", "附件");
+                        file_field.kind = "file".to_string();
+                        object.children = vec![KvRow::new("note", "hello", "备注"), file_field];
+                        api.body_rows = vec![array, object];
+                    }
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.editor_tab = EditorTab::Body;
+                    self.api_mode = ApiMode::Edit;
+                }
+            }
+            "tests" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.editor_tab = EditorTab::Tests;
+                    self.api_mode = ApiMode::Run;
+                }
+            }
+            "doc" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Docs;
+                }
+            }
+            "edit" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Edit;
+                }
+            }
+            "run" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Run;
+                }
+            }
+            "response" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Edit;
+                    self.editor_tab = EditorTab::Response;
+                }
+            }
+            "assertmenu" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Run;
+                    self.editor_tab = EditorTab::Tests;
+                }
+            }
+            "cases" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Cases;
+                }
+            }
+            "apimock" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Mock;
+                }
+            }
+            "expectsaved" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    let expectation_id = self.ws.alloc_id();
+                    if let Some(api) = self.ws.api_mut(id) {
+                        api.mock_expectations.push(MockExpectation {
+                            id: expectation_id,
+                            name: "limit 等于 10".to_string(),
+                            conditions: vec![MockCondition {
+                                location: "Query".to_string(),
+                                key: "limit".to_string(),
+                                comparator: "等于".to_string(),
+                                value: "10".to_string(),
+                            }],
+                            status: 202,
+                            body: "{\"page\":1,\"tier\":\"ten\"}".to_string(),
+                            headers: vec![KvRow::new("X-Expectation", "limit-10", "")],
+                            enabled: true,
+                        });
+                    }
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Mock;
+                }
+            }
+            "settings" => {
+                self.dialog = Dialog::Settings;
+            }
+            "newmodule" => {
+                self.dialog = Dialog::NewModule;
+            }
+            "newfolder" => {
+                let module = self.ws.modules.first().map(|m| m.id).unwrap_or(0);
+                let parent = self
+                    .ws
+                    .folders
+                    .iter()
+                    .find(|f| f.parent.is_some())
+                    .map(|f| f.id)
+                    .or_else(|| self.ws.folders.first().map(|f| f.id));
+                self.dialog = Dialog::NewFolder { module, parent };
+            }
+            "ws" => {
+                if let Some(api) = self.ws.apis.iter().find(|a| a.kind == ApiKind::WebSocket) {
+                    let id = api.id;
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Messages;
+                }
+            }
+            "envpage" => {
+                self.active = TabId::Env;
+                self.rail = Rail::Env;
+                self.env_selected = self.ws.environments.first().map(|e| e.id);
+            }
+            "mock" => {
+                self.active = TabId::Mock;
+                self.rail = Rail::Mock;
+            }
+            "suite" => {
+                if let Some(id) = self.ws.suites.first().map(|s| s.id) {
+                    self.active = TabId::Suite(id);
+                    self.tabs = vec![TabId::Suite(id)];
+                    self.rail = Rail::Tests;
+                    self.selected_suite = Some(id);
+                }
+            }
+            "history" => {
+                self.active = TabId::History;
+                self.rail = Rail::History;
+                self.selected_history = self.ws.history.first().map(|h| h.id);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn save(&mut self) {
+        if self.screenshot_mode {
+            self.dirty = false;
+            return;
+        }
+        let Some(path) = workspace_path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.ws) {
+            if std::fs::write(&path, json).is_ok() {
+                self.dirty = false;
+                self.last_saved = now_label();
+            }
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Start a request and return its token. The request's own timeout plus a
+    /// grace period is how long the UI waits before clearing a task that was
+    /// cancelled before it could report back.
+    pub fn begin_request(&mut self, api: Id, timeout_ms: u64) -> u64 {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        let token = self.request_seq;
+        self.latest_request.insert(api, token);
+        self.inflight.push(InFlight {
+            token,
+            api,
+            started: Instant::now(),
+            limit: Duration::from_millis(timeout_ms.max(1_000) + 8_000),
+        });
+        token
+    }
+
+    /// A task reports back: stop waiting, and say whether it is still the
+    /// newest request for that interface.
+    pub fn end_request(&mut self, token: u64) -> bool {
+        let api = self
+            .inflight
+            .iter()
+            .find(|request| request.token == token)
+            .map(|request| request.api);
+        self.inflight.retain(|request| request.token != token);
+        api.map(|api| self.latest_request.get(&api).copied() == Some(token))
+            .unwrap_or(false)
+    }
+
+    /// Clear requests whose task never reported (cancelled, or stuck in the
+    /// platform's task pool). Returns whether anything changed.
+    pub fn expire_requests(&mut self) -> bool {
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        self.inflight.retain(|request| {
+            let alive = now.duration_since(request.started) <= request.limit;
+            if !alive {
+                expired.push(request.api);
+            }
+            alive
+        });
+        for api in &expired {
+            if let Some(interface) = self.ws.api_mut(*api) {
+                interface.last_error = Some("请求超时，已结束等待，可以重新发送".to_string());
+            }
+        }
+        if !expired.is_empty() {
+            self.touch();
+        }
+        !expired.is_empty()
+    }
+
+    pub fn is_sending(&self, api: Id) -> bool {
+        self.inflight.iter().any(|request| request.api == api)
+    }
+
+    /// Close every tab except `keep` and the pinned ones.
+    pub fn close_other_tabs(&mut self, keep: TabId) {
+        self.tabs
+            .retain(|tab| *tab == keep || self.pinned_tabs.contains(tab));
+        if !self.tabs.contains(&keep) {
+            self.tabs.push(keep);
+        }
+        self.active = keep;
+    }
+
+    /// Close every tab that is not pinned.
+    pub fn close_all_tabs(&mut self) {
+        self.tabs.retain(|tab| self.pinned_tabs.contains(tab));
+        self.active = self.tabs.first().copied().unwrap_or(TabId::Welcome);
+    }
+
+    /// Pin or unpin a tab. Returns whether it is pinned now.
+    pub fn toggle_pin_tab(&mut self, tab: TabId) -> bool {
+        if let Some(index) = self.pinned_tabs.iter().position(|t| *t == tab) {
+            self.pinned_tabs.remove(index);
+            false
+        } else {
+            self.pinned_tabs.push(tab);
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Context shared by the screens
+// ---------------------------------------------------------------------------
+
+/// The editable form behind the 新建期望 / 编辑期望 drawer.
+#[derive(Clone, PartialEq)]
+pub struct ExpectDraft {
+    pub api: Id,
+    pub editing: Option<Id>,
+    pub name: String,
+    pub conditions: Vec<MockCondition>,
+    /// 0 = Body, 1 = Headers, 2 = 更多设置.
+    pub tab: u8,
+    pub status: String,
+    pub body: String,
+    pub headers: Vec<KvRow>,
+    pub enabled: bool,
+}
+
+impl ExpectDraft {
+    fn new(api: Id, condition: MockCondition) -> Self {
+        Self {
+            api,
+            editing: None,
+            name: String::new(),
+            conditions: vec![condition],
+            tab: 0,
+            status: "200".to_string(),
+            body: String::new(),
+            headers: Vec::new(),
+            enabled: true,
+        }
+    }
+
+    fn from_expectation(api: Id, expectation: &MockExpectation) -> Self {
+        Self {
+            api,
+            editing: Some(expectation.id),
+            name: expectation.name.clone(),
+            conditions: if expectation.conditions.is_empty() {
+                vec![MockCondition::empty()]
+            } else {
+                expectation.conditions.clone()
+            },
+            tab: 0,
+            status: expectation.status.to_string(),
+            body: expectation.body.clone(),
+            headers: if expectation.headers.is_empty() {
+                vec![KvRow::new("Content-Type", "application/json", "")]
+            } else {
+                expectation.headers.clone()
+            },
+            enabled: expectation.enabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Ctx {
+    pub state: Stored<State>,
+    pub rev: Signal<u64>,
+    pub active: Signal<TabId>,
+    pub rail: Signal<Rail>,
+    pub editor_tab: Signal<EditorTab>,
+    pub api_mode: Signal<ApiMode>,
+    pub selected_case: Signal<Option<Id>>,
+    pub response_tab: Signal<ResponseTab>,
+    pub method_open: Signal<bool>,
+    pub env_open: Signal<bool>,
+    pub assert_open: Signal<Option<usize>>,
+    pub add_open: Signal<bool>,
+    pub add_anchor: ElementRef,
+    /// Destination chosen when the Add menu was opened from a module or a
+    /// directory. `None` derives it from the active interface.
+    pub add_target: Signal<Option<(Id, Option<Id>)>>,
+    pub tree_menu: Signal<Option<(TreeMenuTarget, f32, f32)>>,
+    pub tab_menu: Signal<Option<(TabId, f32, f32)>>,
+    /// The body row whose type menu is open: interface, row, page position.
+    pub body_kind_menu: Signal<Option<KindMenu>>,
+    pub search: Signal<String>,
+    pub dialog: Signal<Dialog>,
+    pub toast: Signal<Option<Toast>>,
+    pub drawer: Signal<bool>,
+    /// The read-only environment prefix dropdown on the 调试 address bar.
+    pub env_prefix_open: Signal<bool>,
+    /// The 新建期望 / 编辑期望 drawer's live form data.
+    pub expect_drawer: Signal<Option<ExpectDraft>>,
+    /// Whether the drawer is open. Kept apart from the draft so typing in a
+    /// field never remounts the drawer and steals the caret.
+    pub expect_open: Signal<bool>,
+    /// Bumped only when the drawer's shape changes (open/close, add/remove
+    /// a condition or header, switch tabs).
+    pub expect_rev: Signal<u64>,
+}
+
+impl Ctx {
+    pub fn bump(&self) {
+        self.rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn toast(&self, text: impl Into<String>, kind: ToastKind) {
+        let toast = Toast {
+            text: text.into(),
+            kind,
+            at: unix_ms(),
+        };
+        self.toast.set(Some(toast));
+        let signal = self.toast;
+        set_timeout(Duration::from_millis(3200), move || signal.set(None));
+    }
+
+    pub fn save(&self) {
+        self.state.with(|s| s.save());
+    }
+
+    pub fn open_tab(&self, tab: TabId) {
+        self.state.with(|s| {
+            if !s.tabs.contains(&tab) {
+                s.tabs.push(tab);
+            }
+            s.active = tab;
+            s.dirty = true;
+        });
+        self.active.set(tab);
+        self.bump();
+    }
+
+    pub fn close_tab(&self, tab: TabId) {
+        self.state.with(|s| {
+            if let Some(index) = s.tabs.iter().position(|t| *t == tab) {
+                s.tabs.remove(index);
+                if s.active == tab {
+                    s.active = s
+                        .tabs
+                        .get(index.saturating_sub(1))
+                        .copied()
+                        .or_else(|| s.tabs.first().copied())
+                        .unwrap_or(TabId::Welcome);
+                }
+            }
+        });
+        let active = self.state.with(|s| s.active);
+        self.active.set(active);
+        self.bump();
+    }
+
+    /// Close every tab except `keep` and the pinned ones.
+    pub fn close_other_tabs(&self, keep: TabId) {
+        self.state.with(|s| s.close_other_tabs(keep));
+        self.active.set(keep);
+        self.bump();
+    }
+
+    /// Close every tab that is not pinned.
+    pub fn close_all_tabs(&self) {
+        let active = self.state.with(|s| {
+            s.close_all_tabs();
+            s.active
+        });
+        self.active.set(active);
+        self.bump();
+    }
+
+    /// Pin or unpin a tab. Pinned tabs never close with "close others" or
+    /// "close all", and lose their close button.
+    pub fn toggle_pin_tab(&self, tab: TabId) {
+        self.state.with(|s| {
+            s.toggle_pin_tab(tab);
+        });
+        self.bump();
+    }
+
+    pub fn open_api(&self, id: Id) {
+        let socket = self.state.with(|s| {
+            s.ws.api(id)
+                .map(|a| a.kind == ApiKind::WebSocket)
+                .unwrap_or(false)
+        });
+        let mode = if socket {
+            ApiMode::Messages
+        } else {
+            ApiMode::Docs
+        };
+        self.state.with(|s| {
+            s.rail = Rail::Apis;
+            s.editor_tab = EditorTab::Params;
+            s.sidebar_open = false;
+            s.api_mode = mode;
+        });
+        self.rail.set(Rail::Apis);
+        self.editor_tab.set(EditorTab::Params);
+        self.api_mode.set(mode);
+        self.open_tab(TabId::Api(id));
+    }
+
+    pub fn active_api(&self) -> Option<Id> {
+        match self.active.get() {
+            TabId::Api(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn active_env(&self) -> Option<crate::model::Environment> {
+        self.state.with(|s| s.ws.active_environment().cloned())
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Root
+// ---------------------------------------------------------------------------
+
+#[component]
+pub fn App() -> impl IntoElement {
+    // The app declares its own window: NSH's standalone host stays hidden.
+    // `RUSTAPI_SIZE=390x844` previews the phone layout (used for checks).
+    let (width, height) = std::env::var("RUSTAPI_SIZE")
+        .ok()
+        .and_then(|value| {
+            let (w, h) = value.split_once('x')?;
+            Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+        })
+        .filter(|(w, h)| *w >= 320.0 && *h >= 480.0)
+        .unwrap_or((1360.0, 860.0));
+    nsh_core::element::desktop::window()
+        .id("main")
+        .title("RustAPI Studio")
+        .default_size(size(px(width), px(height)))
+        .restore_bounds(std::env::var("RUSTAPI_SIZE").is_err())
+        .content(workspace_shell)
+}
+
+#[component]
+fn WorkspaceShell() -> impl IntoElement {
+    let state = stored(State::load());
+    let rev = signal(0_u64);
+    let preview = std::env::var("RUSTAPI_PREVIEW").unwrap_or_default();
+    let active = signal(if preview == "envpage" {
+        TabId::Env
+    } else {
+        state.with(|s| s.active)
+    });
+    let rail_sig = signal(if preview == "envpage" {
+        Rail::Env
+    } else {
+        state.with(|s| s.rail)
+    });
+    let editor_tab = signal(state.with(|s| s.editor_tab));
+    let api_mode = signal(if preview == "runmode" {
+        ApiMode::Run
+    } else if preview == "expectdrawer" || preview == "expectsaved" {
+        ApiMode::Mock
+    } else if preview == "prefixmenu" {
+        ApiMode::Run
+    } else {
+        state.with(|s| s.api_mode)
+    });
+    let selected_case = signal(state.with(|s| s.selected_case));
+    let response_tab = signal(ResponseTab::Body);
+    let method_open = signal(preview == "methodmenu");
+    let env_open = signal(preview == "envmenu");
+    let assert_open = signal(if preview == "assertmenu" {
+        Some(0_usize)
+    } else {
+        None
+    });
+    let add_open = signal(preview == "addmenu");
+    let add_anchor = element_ref();
+    let add_target = signal(None::<(Id, Option<Id>)>);
+    let tab_menu = signal(if preview == "tabmenu" {
+        state.with(|s| {
+            s.tabs
+                .get(1)
+                .or_else(|| s.tabs.first())
+                .map(|tab| (*tab, 700.0, 60.0))
+        })
+    } else {
+        None
+    });
+    let body_kind_menu = signal(None::<KindMenu>);
+    let tree_menu = signal(if preview == "modulemenu" {
+        state.with(|s| {
+            s.ws.modules
+                .first()
+                .map(|m| (TreeMenuTarget::Module(m.id), 520.0, 520.0))
+        })
+    } else if preview == "foldermenu" {
+        state.with(|s| {
+            s.ws.folders
+                .first()
+                .map(|f| (TreeMenuTarget::Folder(f.id), 520.0, 560.0))
+        })
+    } else if preview == "apimenu" {
+        state.with(|s| {
+            s.ws.apis
+                .first()
+                .map(|a| (TreeMenuTarget::Api(a.id), 500.0, 640.0))
+        })
+    } else {
+        None
+    });
+    let search = signal(String::new());
+    let dialog = signal(state.with(|s| s.dialog.clone()));
+    let toast = signal(None::<Toast>);
+    let drawer_open = signal(preview == "drawer");
+    let env_prefix_open = signal(preview == "prefixmenu");
+    let expect_drawer = signal(None::<ExpectDraft>);
+    let expect_open = signal(preview == "expectdrawer");
+    let expect_rev = signal(0_u64);
+    if preview == "expectdrawer" {
+        let api = state.with(|s| s.ws.apis.first().map(|a| a.id).unwrap_or(0));
+        let mut draft = ExpectDraft::new(api, MockCondition::empty());
+        draft.name = "limit 等于 10".to_string();
+        draft.conditions[0].key = "limit".to_string();
+        draft.conditions[0].value = "10".to_string();
+        draft.body = "{\n  \"id\": 1,\n  \"name\": \"Leanne Graham\"\n}".to_string();
+        expect_drawer.set(Some(draft));
+    }
+
+    let ctx = Ctx {
+        state,
+        rev,
+        active,
+        rail: rail_sig,
+        editor_tab,
+        api_mode,
+        selected_case,
+        response_tab,
+        method_open,
+        env_open,
+        assert_open,
+        add_open,
+        add_anchor,
+        add_target,
+        tree_menu,
+        tab_menu,
+        body_kind_menu,
+        search,
+        dialog,
+        toast,
+        drawer: drawer_open,
+        env_prefix_open,
+        expect_drawer,
+        expect_open,
+        expect_rev,
+    };
+
+    // Keep the local Mock service alive and its routes in step with edits.
+    let mock_ctx = ctx;
+    set_interval(Duration::from_secs(2), move || {
+        let started = mock_ctx.state.with(|s| {
+            if s.mock.is_none() {
+                s.start_mock();
+                s.mock.is_some()
+            } else {
+                s.sync_mock();
+                false
+            }
+        });
+        if started {
+            mock_ctx.bump();
+        }
+    });
+
+    // Never wait forever for a request task that stopped reporting: after
+    // its timeout the interface can send again.
+    let watchdog_ctx = ctx;
+    set_interval(Duration::from_secs(1), move || {
+        if watchdog_ctx.state.with(|s| s.expire_requests()) {
+            watchdog_ctx.bump();
+        }
+    });
+
+    // Keep freshly received WebSocket text and errors visible.
+    let socket_ctx = ctx;
+    set_interval(Duration::from_millis(180), move || {
+        let changed = socket_ctx.state.with(|s| s.poll_ws());
+        if changed {
+            socket_ctx.bump();
+        }
+    });
+
+    // Autosave edits a few seconds after they happen.
+    let save_ctx = ctx;
+    set_interval(Duration::from_secs(5), move || {
+        let dirty = save_ctx.state.with(|s| s.dirty);
+        if dirty {
+            save_ctx.save();
+            save_ctx.bump();
+        }
+    });
+
+    let wide = move || window().width.0 >= 900.0;
+
+    view()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .flex_row()
+        .bg(ui::page())
+        .text_color(ui::ink())
+        .font_family(
+            theme()
+                .font_sans
+                .clone()
+                .unwrap_or_else(|| SharedString::from("system-ui")),
+        )
+        .child(
+            when(wide, move || {
+                vec![
+                    dynamic(move || {
+                        ctx.rail.get();
+                        rail(ctx).into_element()
+                    }),
+                    sidebar(ctx).into_element(),
+                ]
+            })
+            .otherwise(move || Vec::<AnyElement>::new()),
+        )
+        .child(main_area(ctx, wide))
+        .child(
+            when(move || !wide() && drawer_open.get(), move || drawer(ctx))
+                .otherwise(move || Vec::<AnyElement>::new()),
+        )
+        .child(toast_host(ctx))
+        .child(
+            when(
+                move || ctx.tab_menu.get().is_some(),
+                move || {
+                    let menu = ctx.tab_menu.get();
+                    match menu {
+                        Some((tab, x, y)) => {
+                            vec![tab_menu_scrim(ctx), tab_context_menu(ctx, tab, x, y)]
+                        }
+                        None => Vec::new(),
+                    }
+                },
+            )
+            .otherwise(move || Vec::<AnyElement>::new()),
+        )
+        .child(
+            when(
+                move || ctx.body_kind_menu.get().is_some(),
+                move || {
+                    let menu = ctx.body_kind_menu.get();
+                    match menu {
+                        Some(menu) => vec![body_kind_scrim(ctx), kind_popup(ctx, menu)],
+                        None => Vec::new(),
+                    }
+                },
+            )
+            .otherwise(move || Vec::<AnyElement>::new()),
+        )
+        .child(expectation_drawer_host(ctx))
+        .child(dialog_host(ctx))
+}
+
+// ---------------------------------------------------------------------------
+// Left rail
+// ---------------------------------------------------------------------------
+
+fn rail_item(
+    ctx: Ctx,
+    name: nsh_icon::Icon,
+    label: &'static str,
+    target: Rail,
+) -> impl IntoElement {
+    let current = ctx.rail.get();
+    let selected = current == target;
+    view()
+        .w(px(92.0))
+        .h(px(36.0))
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .px(px(9.0))
+        .rounded(px(7.0))
+        .bg(if selected {
+            ui::primary().opacity(0.12)
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(|s| s.bg(ui::tok("muted")))
+        .active(|s| s.opacity(0.7))
+        .on_press(move || {
+            ctx.rail.set(target);
+            ctx.state.with(|s| s.rail = target);
+            match target {
+                Rail::History => {
+                    if let Some(first) = ctx.state.with(|s| s.ws.history.first().map(|h| h.id)) {
+                        ctx.state.with(|s| s.selected_history = Some(first));
+                    }
+                    ctx.open_tab(TabId::History);
+                }
+                Rail::Tests => {
+                    if let Some(first) = ctx.state.with(|s| s.ws.suites.first().map(|x| x.id)) {
+                        ctx.state.with(|s| s.selected_suite = Some(first));
+                        ctx.open_tab(TabId::Suite(first));
+                    }
+                }
+                Rail::Mock => ctx.open_tab(TabId::Mock),
+                Rail::Env => ctx.open_tab(TabId::Env),
+                Rail::Apis => {}
+            }
+            ctx.bump();
+        })
+        .child(ui::icon(
+            name,
+            16.0,
+            if selected { ui::primary() } else { ui::muted() },
+        ))
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { ui::primary() } else { ui::muted() }),
+        )
+}
+
+fn rail(ctx: Ctx) -> impl IntoElement {
+    view()
+        .w(px(104.0))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .py(px(10.0))
+        .gap(px(3.0))
+        .bg(ui::tok("sidebar"))
+        .border_r(px(1.0))
+        .border_r_color(ui::line())
+        .child(
+            view()
+                .w(px(32.0))
+                .h(px(32.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(9.0))
+                .bg(ui::primary())
+                .mb(px(10.0))
+                .hover(|s| s.opacity(0.9))
+                .on_press(move || ctx.open_tab(TabId::Welcome))
+                .child(ui::icon(icons::Zap, 17.0, ui::tok("primary-foreground"))),
+        )
+        .child(rail_item(ctx, icons::Layers, "接口管理", Rail::Apis))
+        .child(rail_item(ctx, icons::Play, "自动化测试", Rail::Tests))
+        .child(rail_item(ctx, icons::History, "请求历史", Rail::History))
+        .child(rail_item(ctx, icons::Database, "Mock", Rail::Mock))
+        .child(rail_item(ctx, icons::Globe, "环境", Rail::Env))
+        .child(view().flex_1())
+        .child(ui::icon_button(icons::Sliders, "设置", move || {
+            ctx.dialog.set(Dialog::Settings);
+            ctx.bump();
+        }))
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
+fn sidebar(ctx: Ctx) -> impl IntoElement {
+    view()
+        .w(px(276.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex_col()
+        .bg(ui::card())
+        .border_r(px(1.0))
+        .border_r_color(ui::line())
+        .child(
+            view()
+                .h(px(42.0))
+                .px(px(14.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text("RustAPI Studio")
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(
+                            text(move || {
+                                ctx.rev.get();
+                                let ws = ctx.state.with(|s| s.ws.clone());
+                                format!("{} 个接口 · {} 个模块", ws.apis.len(), ws.modules.len())
+                            })
+                            .text_size(px(10.5))
+                            .text_color(ui::muted()),
+                        ),
+                )
+                .child(ui::icon_button(icons::Import, "导入接口", move || {
+                    open_import_prompt(ctx, None);
+                }))
+                .child(ui::icon_button(
+                    icons::Plus,
+                    "添加接口或目录",
+                    move || {
+                        ctx.rail.set(Rail::Apis);
+                        ctx.state.with(|s| s.rail = Rail::Apis);
+                        ctx.add_open.update(|v| *v = !*v);
+                        ctx.tree_menu.set(None);
+                        ctx.bump();
+                    },
+                )),
+        )
+        .child(
+            view().px(px(10.0)).py(px(8.0)).child(
+                view()
+                    .h(px(30.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(ui::tok("muted"))
+                    .child(ui::icon(icons::Search, 13.0, ui::muted()))
+                    .child(
+                        input()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .text_color(ui::ink())
+                            .placeholder("搜索接口或场景…")
+                            .placeholder_color(ui::muted().light)
+                            .value(move || ctx.search.get())
+                            .on_change(move |text: &str| ctx.search.set(text.to_string())),
+                    ),
+            ),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .px(px(8.0))
+                .pb(px(10.0))
+                .child(dynamic(move || {
+                    ctx.rev.get();
+                    let rail = ctx.rail.get();
+                    match rail {
+                        Rail::Apis => tree(ctx),
+                        Rail::Tests => suite_list(ctx),
+                        Rail::History => history_list(ctx),
+                        Rail::Mock => mock_sidebar(ctx),
+                        Rail::Env => env_sidebar(ctx),
+                    }
+                })),
+        )
+        .child(
+            view()
+                .p(px(10.0))
+                .border_t(px(1.0))
+                .border_t_color(ui::line())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(ui::dot(ui::tok("success")))
+                        .child(
+                            text(move || {
+                                ctx.rev.get();
+                                ctx.state.with(|s| {
+                                    s.ws.active_environment()
+                                        .map(|e| e.name.clone())
+                                        .unwrap_or_else(|| "未选择环境".to_string())
+                                })
+                            })
+                            .text_size(px(11.5))
+                            .text_color(ui::muted()),
+                        )
+                        .child(view().flex_1())
+                        .child(ui::icon_button(icons::Globe, "环境管理", move || {
+                            ctx.dialog.set(Dialog::Environments);
+                            ctx.bump();
+                        })),
+                ),
+        )
+}
+
+fn tree(ctx: Ctx) -> Vec<AnyElement> {
+    let mut out: Vec<AnyElement> = Vec::new();
+    let search = ctx.search.get().to_ascii_lowercase();
+    let (modules, folders, apis) = ctx.state.with(|s| {
+        (
+            s.ws.modules.clone(),
+            s.ws.folders.clone(),
+            s.ws.apis.clone(),
+        )
+    });
+    let active = ctx.active.get();
+
+    out.push(
+        view()
+            .h(px(32.0))
+            .px(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(ui::caption("接口"))
+            .child(
+                text(move || {
+                    ctx.rev.get();
+                    let count = ctx.state.with(|s| s.ws.modules.len());
+                    format!("· {count} 个模块")
+                })
+                .text_size(px(10.0))
+                .text_color(ui::muted()),
+            )
+            .child(view().flex_1())
+            .child(ui::icon_button(icons::Import, "导入接口", move || {
+                open_import_prompt(ctx, None);
+            }))
+            .child(
+                view()
+                    .element_ref(&ctx.add_anchor)
+                    .h(px(25.0))
+                    .px(px(7.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .rounded(px(6.0))
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .bg(ui::card())
+                    .hover(|s| s.bg(ui::tok("muted")))
+                    .on_press(move || {
+                        ctx.add_target.set(None);
+                        ctx.add_open.update(|v| *v = !*v);
+                        ctx.tree_menu.set(None);
+                        ctx.bump();
+                    })
+                    .child(ui::icon(icons::Plus, 12.0, ui::primary()))
+                    .child(text("添加").text_size(px(11.5)).text_color(ui::primary())),
+            )
+            .into_element(),
+    );
+
+    for module in &modules {
+        let mid = module.id;
+        let root = module.root_folder;
+        let module_named = !search.is_empty() && module.name.to_ascii_lowercase().contains(&search);
+        let model_hit = ctx.state.with(|s| {
+            s.ws.module_models(mid)
+                .iter()
+                .any(|m| model_matches(m, &search))
+        });
+        let component_hit = ctx.state.with(|s| {
+            s.ws.module_components(mid)
+                .iter()
+                .any(|c| component_matches(c, &search))
+        });
+        let module_matches = search.is_empty()
+            || module_named
+            || model_hit
+            || component_hit
+            || apis
+                .iter()
+                .any(|a| a.folder == root && api_matches(a, &search))
+            || folders.iter().any(|f| {
+                f.module == mid && f.id != root && folder_has_match(&folders, &apis, f.id, &search)
+            });
+        if !module_matches {
+            continue;
+        }
+        // A matching module name reveals everything inside it.
+        let child_search = if module_named { "" } else { search.as_str() };
+        let expanded = module.expanded || !search.is_empty();
+        let count = apis
+            .iter()
+            .filter(|a| s_folder_module(&folders, a.folder) == Some(mid))
+            .count();
+        out.push(
+            view()
+                .h(px(30.0))
+                .px(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_context_menu(move |event: &ContextMenuEvent| {
+                    ctx.tree_menu.set(Some((
+                        TreeMenuTarget::Module(mid),
+                        event.page_position.x.0,
+                        event.page_position.y.0,
+                    )));
+                    ctx.add_open.set(false);
+                    ctx.bump();
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(m) = s.ws.modules.iter_mut().find(|m| m.id == mid) {
+                            m.expanded = !m.expanded;
+                        }
+                        s.touch();
+                    });
+                    ctx.bump();
+                })
+                .child(ui::icon(
+                    if expanded {
+                        icons::ChevronDown
+                    } else {
+                        icons::ChevronRight
+                    },
+                    12.0,
+                    ui::muted(),
+                ))
+                .child(ui::icon(icons::Layers, 14.0, ui::primary()))
+                .child(
+                    text(module.name.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(view().flex_1())
+                .child(
+                    text(count.to_string())
+                        .text_size(px(10.0))
+                        .text_color(ui::muted()),
+                )
+                .into_element(),
+        );
+        if expanded {
+            // Every module is split into the same three parts as the
+            // original: interfaces, data models and the component library.
+            let api_count = apis
+                .iter()
+                .filter(|a| s_folder_module(&folders, a.folder) == Some(mid))
+                .count();
+            out.push(tree_section_row(
+                ctx,
+                icons::File,
+                "接口",
+                api_count,
+                module.show_apis,
+                mid,
+                TreeSection::Apis,
+                root,
+            ));
+            if module.show_apis {
+                let direct: Vec<&ApiDef> = apis
+                    .iter()
+                    .filter(|a| a.folder == root && api_matches(a, child_search))
+                    .collect();
+                for api in direct {
+                    out.push(tree_api_row(ctx, api, 34.0, active));
+                }
+                tree_folder_rows(
+                    &mut out,
+                    ctx,
+                    &folders,
+                    &apis,
+                    mid,
+                    root,
+                    Some(root),
+                    34.0,
+                    child_search,
+                    active,
+                );
+            }
+
+            let models: Vec<DataModel> = ctx
+                .state
+                .with(|s| s.ws.module_models(mid).into_iter().cloned().collect());
+            let model_count = models.len();
+            out.push(tree_section_row(
+                ctx,
+                icons::Database,
+                "数据模型",
+                model_count,
+                module.show_models,
+                mid,
+                TreeSection::Models,
+                root,
+            ));
+            if module.show_models {
+                for model in &models {
+                    if !model_matches(model, child_search) {
+                        continue;
+                    }
+                    out.push(tree_model_row(ctx, model, 36.0));
+                }
+            }
+
+            let components: Vec<ComponentDef> = ctx
+                .state
+                .with(|s| s.ws.module_components(mid).into_iter().cloned().collect());
+            let component_count = components.len();
+            out.push(tree_section_row(
+                ctx,
+                icons::Layers,
+                "组件库",
+                component_count,
+                module.show_components,
+                mid,
+                TreeSection::Components,
+                root,
+            ));
+            if module.show_components {
+                if component_count == 0 {
+                    out.push(
+                        view()
+                            .h(px(26.0))
+                            .pl(px(36.0))
+                            .pr(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .child(ui::hint("暂无组件"))
+                            .into_element(),
+                    );
+                }
+                for group in COMPONENT_GROUPS {
+                    let rows: Vec<&ComponentDef> = components
+                        .iter()
+                        .filter(|c| c.group == group && component_matches(c, child_search))
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    out.push(tree_component_group_row(group, rows.len(), 36.0));
+                    for component in rows {
+                        out.push(tree_component_row(ctx, component, 52.0));
+                    }
+                }
+            }
+        }
+        out.push(view().h(px(6.0)).into_element());
+    }
+
+    let known: Vec<Id> = folders.iter().map(|f| f.id).collect();
+    let orphans: Vec<&ApiDef> = apis
+        .iter()
+        .filter(|a| !known.contains(&a.folder) && api_matches(a, &search))
+        .collect();
+    if !orphans.is_empty() {
+        out.push(
+            view()
+                .h(px(28.0))
+                .px(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(ui::icon(icons::Folder, 14.0, ui::muted()))
+                .child(
+                    text("未分组")
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    text(orphans.len().to_string())
+                        .text_size(px(10.5))
+                        .text_color(ui::muted()),
+                )
+                .into_element(),
+        );
+        for api in orphans {
+            out.push(tree_api_row(ctx, api, 20.0, active));
+        }
+    }
+
+    if modules.is_empty() {
+        out.push(empty_state("还没有模块", "点“新建模块”开始整理接口").into_element());
+    } else if apis.is_empty() {
+        out.push(empty_state("还没有接口", "从 cURL、OpenAPI 或 Postman 导入").into_element());
+    }
+    out.push(
+        view()
+            .h(px(30.0))
+            .px(px(6.0))
+            .mt(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(6.0))
+            .border(px(1.0))
+            .border_color(ui::line().opacity(0.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.add_target.set(None);
+                ctx.dialog.set(Dialog::NewModule);
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Plus, 12.0, ui::muted()))
+            .child(text("新建模块").text_size(px(11.5)).text_color(ui::muted()))
+            .into_element(),
+    );
+
+    if ctx.add_open.get() || ctx.tree_menu.get().is_some() {
+        out.push(tree_menu_scrim(ctx));
+    }
+    if ctx.add_open.get() {
+        out.push(add_menu(ctx));
+    }
+    if let Some((target, x, y)) = ctx.tree_menu.get() {
+        out.push(tree_context_menu(ctx, target, x, y));
+    }
+    out
+}
+
+fn api_matches(api: &ApiDef, search: &str) -> bool {
+    search.is_empty()
+        || api.name.to_ascii_lowercase().contains(search)
+        || api.url.to_ascii_lowercase().contains(search)
+}
+
+fn s_folder_module(folders: &[Folder], folder: Id) -> Option<Id> {
+    folders.iter().find(|f| f.id == folder).map(|f| f.module)
+}
+
+fn folder_has_match(folders: &[Folder], apis: &[ApiDef], folder: Id, search: &str) -> bool {
+    if search.is_empty() {
+        return true;
+    }
+    apis.iter()
+        .any(|a| a.folder == folder && api_matches(a, search))
+        || folders
+            .iter()
+            .filter(|f| f.parent == Some(folder))
+            .any(|f| folder_has_match(folders, apis, f.id, search))
+}
+
+fn count_apis_under(folders: &[Folder], apis: &[ApiDef], folder: Id) -> usize {
+    let mut ids = vec![folder];
+    let mut index = 0;
+    while index < ids.len() {
+        let parent = ids[index];
+        for child in folders.iter().filter(|f| f.parent == Some(parent)) {
+            if !ids.contains(&child.id) {
+                ids.push(child.id);
+            }
+        }
+        index += 1;
+    }
+    apis.iter().filter(|a| ids.contains(&a.folder)).count()
+}
+
+#[derive(Clone, Copy)]
+enum TreeSection {
+    Apis,
+    Models,
+    Components,
+}
+
+/// The 接口 / 数据模型 / 组件库 header under a module. Pressing the row
+/// folds the section; the small "+" creates the matching thing.
+#[allow(clippy::too_many_arguments)]
+fn tree_section_row(
+    ctx: Ctx,
+    icon: nsh_icon::Icon,
+    label: &'static str,
+    count: usize,
+    open: bool,
+    module: Id,
+    section: TreeSection,
+    root: Id,
+) -> AnyElement {
+    view()
+        .h(px(28.0))
+        .pl(px(16.0))
+        .pr(px(6.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .rounded(px(6.0))
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_press(move || {
+            ctx.state.with(|s| {
+                if let Some(m) = s.ws.module_mut(module) {
+                    match section {
+                        TreeSection::Apis => m.show_apis = !m.show_apis,
+                        TreeSection::Models => m.show_models = !m.show_models,
+                        TreeSection::Components => m.show_components = !m.show_components,
+                    }
+                }
+                s.touch();
+            });
+            ctx.bump();
+        })
+        .child(ui::icon(
+            if open {
+                icons::ChevronDown
+            } else {
+                icons::ChevronRight
+            },
+            11.0,
+            ui::muted(),
+        ))
+        .child(ui::icon(icon, 12.0, ui::tok("primary")))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::muted()),
+        )
+        .child(
+            text(count.to_string())
+                .text_size(px(10.0))
+                .text_color(ui::muted()),
+        )
+        .child(view().flex_1())
+        .child(
+            view()
+                .w(px(20.0))
+                .h(px(20.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    match section {
+                        TreeSection::Apis => {
+                            ctx.dialog.set(Dialog::NewApi(root));
+                        }
+                        TreeSection::Models => {
+                            ctx.dialog.set(Dialog::NewModel(module));
+                        }
+                        TreeSection::Components => {
+                            ctx.dialog.set(Dialog::NewComponent(module));
+                        }
+                    }
+                    ctx.bump();
+                })
+                .child(ui::icon(icons::Plus, 11.0, ui::muted())),
+        )
+        .into_element()
+}
+
+fn model_matches(model: &DataModel, search: &str) -> bool {
+    search.is_empty()
+        || model.name.to_ascii_lowercase().contains(search)
+        || model.description.to_ascii_lowercase().contains(search)
+}
+
+fn component_matches(component: &ComponentDef, search: &str) -> bool {
+    search.is_empty()
+        || component.name.to_ascii_lowercase().contains(search)
+        || component.group.to_ascii_lowercase().contains(search)
+}
+
+fn tree_model_row(ctx: Ctx, model: &DataModel, depth: f32) -> AnyElement {
+    let id = model.id;
+    let selected = ctx.active.get() == TabId::DataModel(id);
+    view()
+        .h(px(28.0))
+        .pl(px(depth))
+        .pr(px(6.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .bg(if selected {
+            ui::primary().opacity(0.10)
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            ctx.tree_menu.set(Some((
+                TreeMenuTarget::DataModel(id),
+                event.page_position.x.0,
+                event.page_position.y.0,
+            )));
+            ctx.add_open.set(false);
+            ctx.bump();
+        })
+        .on_press(move || ctx.open_tab(TabId::DataModel(id)))
+        .child(ui::icon(icons::Database, 12.0, ui::tok("primary")))
+        .child(
+            text(model.name.clone())
+                .flex_1()
+                .text_size(px(12.0))
+                .number_of_lines(1)
+                .text_color(if selected { ui::primary() } else { ui::ink() }),
+        )
+        .child(
+            text(format!("{} 字段", model.fields.len()))
+                .text_size(px(9.5))
+                .text_color(ui::muted()),
+        )
+        .into_element()
+}
+
+fn tree_component_group_row(group: &str, count: usize, depth: f32) -> AnyElement {
+    view()
+        .h(px(25.0))
+        .pl(px(depth))
+        .pr(px(6.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()))
+        .child(
+            text(group.to_string())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ui::ink()),
+        )
+        .child(
+            text(format!("（{count}）"))
+                .text_size(px(10.0))
+                .text_color(ui::muted()),
+        )
+        .into_element()
+}
+
+fn tree_component_row(ctx: Ctx, component: &ComponentDef, depth: f32) -> AnyElement {
+    let id = component.id;
+    let selected = ctx.active.get() == TabId::Component(id);
+    view()
+        .h(px(27.0))
+        .pl(px(depth))
+        .pr(px(6.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .bg(if selected {
+            ui::primary().opacity(0.10)
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            ctx.tree_menu.set(Some((
+                TreeMenuTarget::Component(id),
+                event.page_position.x.0,
+                event.page_position.y.0,
+            )));
+            ctx.add_open.set(false);
+            ctx.bump();
+        })
+        .on_press(move || ctx.open_tab(TabId::Component(id)))
+        .child(ui::icon(icons::Layers, 12.0, ui::tok("primary")))
+        .child(
+            text(component.name.clone())
+                .flex_1()
+                .text_size(px(11.5))
+                .number_of_lines(1)
+                .text_color(if selected { ui::primary() } else { ui::ink() }),
+        )
+        .into_element()
+}
+
+fn tree_api_row(ctx: Ctx, api: &ApiDef, depth: f32, active: TabId) -> AnyElement {
+    let id = api.id;
+    let selected = active == TabId::Api(id);
+    let method = if api.kind == ApiKind::WebSocket {
+        "WS".to_string()
+    } else {
+        api.method.clone()
+    };
+    let name = api.name.clone();
+    view()
+        .h(px(30.0))
+        .pl(px(depth))
+        .pr(px(6.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .bg(if selected {
+            ui::primary().opacity(0.10)
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            ctx.tree_menu.set(Some((
+                TreeMenuTarget::Api(id),
+                event.page_position.x.0,
+                event.page_position.y.0,
+            )));
+            ctx.add_open.set(false);
+            ctx.bump();
+        })
+        .on_press(move || ctx.open_api(id))
+        .child(ui::method_tag(&method))
+        .child(
+            text(name)
+                .flex_1()
+                .text_size(px(12.5))
+                .number_of_lines(1)
+                .text_color(if selected { ui::primary() } else { ui::ink() }),
+        )
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_folder_rows(
+    out: &mut Vec<AnyElement>,
+    ctx: Ctx,
+    folders: &[Folder],
+    apis: &[ApiDef],
+    module: Id,
+    root: Id,
+    parent: Option<Id>,
+    depth: f32,
+    search: &str,
+    active: TabId,
+) {
+    // The first call walks the module's hidden root directory. Folders from
+    // older workspaces may still have no parent, so they count as root
+    // children too instead of vanishing from the tree.
+    let at_root = parent == Some(root);
+    for folder in folders.iter().filter(|f| {
+        f.module == module
+            && f.id != root
+            && (f.parent == parent || (at_root && f.parent.is_none()))
+    }) {
+        let direct: Vec<&ApiDef> = apis
+            .iter()
+            .filter(|a| a.folder == folder.id && api_matches(a, search))
+            .collect();
+        let child_match = folders
+            .iter()
+            .filter(|f| f.parent == Some(folder.id))
+            .any(|f| folder_has_match(folders, apis, f.id, search));
+        if !search.is_empty() && direct.is_empty() && !child_match {
+            continue;
+        }
+        let fid = folder.id;
+        let expanded = folder.expanded || !search.is_empty();
+        let count = count_apis_under(folders, apis, fid);
+        out.push(
+            view()
+                .h(px(29.0))
+                .pl(px(depth))
+                .pr(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_context_menu(move |event: &ContextMenuEvent| {
+                    ctx.tree_menu.set(Some((
+                        TreeMenuTarget::Folder(fid),
+                        event.page_position.x.0,
+                        event.page_position.y.0,
+                    )));
+                    ctx.add_open.set(false);
+                    ctx.bump();
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(f) = s.ws.folders.iter_mut().find(|f| f.id == fid) {
+                            f.expanded = !f.expanded;
+                        }
+                        s.touch();
+                    });
+                    ctx.bump();
+                })
+                .child(ui::icon(
+                    if expanded {
+                        icons::ChevronDown
+                    } else {
+                        icons::ChevronRight
+                    },
+                    11.0,
+                    ui::muted(),
+                ))
+                .child(ui::icon(icons::Folder, 13.0, ui::tok("primary")))
+                .child(
+                    text(format!("{}（{}）", folder.name, count))
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1)
+                        .text_color(ui::ink()),
+                )
+                .into_element(),
+        );
+        if expanded {
+            for api in direct {
+                out.push(tree_api_row(ctx, api, depth + 16.0, active));
+            }
+            tree_folder_rows(
+                out,
+                ctx,
+                folders,
+                apis,
+                module,
+                root,
+                Some(fid),
+                depth + 16.0,
+                search,
+                active,
+            );
+        }
+    }
+}
+
+/// Where "+ 添加" and the folder/module Add entries create things.
+fn resolved_add_target(ctx: Ctx) -> (Id, Option<Id>) {
+    if let Some(target) = ctx.add_target.get() {
+        return target;
+    }
+    ctx.state.with(|s| {
+        if let TabId::Api(id) = ctx.active.get() {
+            if let Some(api) = s.ws.api(id) {
+                if let Some(folder) = s.ws.folder(api.folder) {
+                    return (folder.module, Some(folder.id));
+                }
+            }
+        }
+        let module = s.ws.modules.first().map(|m| m.id).unwrap_or(0);
+        (module, None)
+    })
+}
+
+fn module_root_folder(ctx: Ctx, module: Id) -> Id {
+    ctx.state
+        .with(|s| s.ws.module(module).map(|m| m.root_folder).unwrap_or(0))
+}
+
+/// A transparent layer that closes the tree menus when pressed.
+fn tree_menu_scrim(ctx: Ctx) -> AnyElement {
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .on_press(move || {
+            ctx.add_open.set(false);
+            ctx.tree_menu.set(None);
+            ctx.bump();
+        })
+        .into_element()
+}
+
+fn menu_section(title: &'static str) -> View {
+    view().px(px(8.0)).py(px(4.0)).child(
+        text(title)
+            .text_size(px(10.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ui::muted()),
+    )
+}
+
+fn tree_menu_row(
+    icon: nsh_icon::Icon,
+    label: impl Into<SharedString>,
+    danger: bool,
+    on_press: impl Fn() + 'static,
+) -> View {
+    view()
+        .h(px(30.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(5.0))
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_press(on_press)
+        .child(ui::icon(
+            icon,
+            13.0,
+            if danger {
+                ui::tok("destructive")
+            } else {
+                ui::muted()
+            },
+        ))
+        .child(
+            text(label.into())
+                .flex_1()
+                .text_size(px(12.0))
+                .text_color(if danger {
+                    ui::tok("destructive")
+                } else {
+                    ui::ink()
+                }),
+        )
+}
+
+/// The menu behind the tree's "+ 添加" button (and a folder's "添加其他类型").
+fn add_menu(ctx: Ctx) -> AnyElement {
+    let (module, chosen) = resolved_add_target(ctx);
+    let root = module_root_folder(ctx, module);
+    let parent = chosen.filter(|id| *id != root);
+    let folder = parent.unwrap_or(root);
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    card = card
+        .child(menu_section("新建"))
+        .child(tree_menu_row(
+            icons::File,
+            "HTTP 接口",
+            false,
+            move || {
+                close_tree_menus(ctx);
+                ctx.dialog.set(Dialog::NewApi(folder));
+                ctx.bump();
+            },
+        ))
+        .child(tree_menu_row(
+            icons::Zap,
+            "快捷请求",
+            false,
+            move || {
+                close_tree_menus(ctx);
+                quick_new_api(ctx, folder, "快捷请求", "GET", ApiMode::Run);
+            },
+        ))
+        .child(ui::divider())
+        .child(menu_section("更多类型"))
+        .child(tree_menu_row(icons::Globe, "WebSocket", false, move || {
+            close_tree_menus(ctx);
+            quick_new_ws(ctx, folder);
+        }))
+        .child(tree_menu_row(icons::Globe, "Socket.IO", false, move || {
+            close_tree_menus(ctx);
+            ctx.toast("此版本暂不支持 Socket.IO 接口", ToastKind::Info);
+        }))
+        .child(tree_menu_row(icons::Terminal, "MCP", false, move || {
+            close_tree_menus(ctx);
+            ctx.toast("此版本暂不支持 MCP 接口", ToastKind::Info);
+        }))
+        .child(tree_menu_row(icons::Code, "GraphQL", false, move || {
+            close_tree_menus(ctx);
+            ctx.toast("此版本暂不支持 GraphQL 接口", ToastKind::Info);
+        }))
+        .child(ui::divider())
+        .child(tree_menu_row(
+            icons::File,
+            "添加 Markdown",
+            false,
+            move || {
+                close_tree_menus(ctx);
+                quick_new_markdown(ctx, folder);
+            },
+        ))
+        .child(tree_menu_row(
+            icons::Folder,
+            "接口目录",
+            false,
+            move || {
+                close_tree_menus(ctx);
+                ctx.dialog.set(Dialog::NewFolder { module, parent });
+                ctx.bump();
+            },
+        ))
+        .child(tree_menu_row(icons::Layers, "模块", false, move || {
+            close_tree_menus(ctx);
+            ctx.dialog.set(Dialog::NewModule);
+            ctx.bump();
+        }))
+        .child(tree_menu_row(
+            icons::Database,
+            "数据模型",
+            false,
+            move || {
+                close_tree_menus(ctx);
+                ctx.dialog.set(Dialog::NewModel(module));
+                ctx.bump();
+            },
+        ))
+        .child(tree_menu_row(icons::Layers, "组件", false, move || {
+            close_tree_menus(ctx);
+            ctx.dialog.set(Dialog::NewComponent(module));
+            ctx.bump();
+        }))
+        .child(ui::divider())
+        .child(tree_menu_row(
+            icons::Import,
+            "导入接口",
+            false,
+            move || {
+                close_tree_menus(ctx);
+                let destination = ctx.add_target.get();
+                open_import_prompt(ctx, destination);
+            },
+        ))
+        .child(tree_menu_row(
+            icons::Terminal,
+            "粘贴 cURL / 文本",
+            false,
+            move || {
+                close_tree_menus(ctx);
+                ctx.state.with(|s| {
+                    s.import_module = module;
+                    s.import_folder = parent;
+                    s.import_kind = "粘贴文本".to_string();
+                    s.import_preview = None;
+                    s.import_status = None;
+                    s.dialog = Dialog::Import;
+                });
+                ctx.dialog.set(Dialog::Import);
+                ctx.bump();
+            },
+        ));
+    dropdown_panel(&ctx.add_anchor, Align::End, 238.0, card)
+}
+
+/// Right-click menu for a folder or an interface.
+fn tree_context_menu(ctx: Ctx, target: TreeMenuTarget, x: f32, y: f32) -> AnyElement {
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    match target {
+        TreeMenuTarget::Module(id) => {
+            let mid = id;
+            let root = module_root_folder(ctx, mid);
+            card = card
+                .child(tree_menu_row(
+                    icons::Plus,
+                    "添加 HTTP 接口",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::NewApi(root));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Globe,
+                    "添加 WebSocket",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        quick_new_ws(ctx, root);
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Folder,
+                    "添加目录",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::NewFolder {
+                            module: mid,
+                            parent: None,
+                        });
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Database,
+                    "新建数据模型",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::NewModel(mid));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Layers,
+                    "新建组件",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::NewComponent(mid));
+                        ctx.bump();
+                    },
+                ))
+                .child(ui::divider())
+                .child(tree_menu_row(
+                    icons::Import,
+                    "导入接口",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        open_import_prompt(ctx, Some((mid, None)));
+                    },
+                ))
+                .child(ui::divider())
+                .child(tree_menu_row(
+                    icons::Sliders,
+                    "重命名模块",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::RenameModule(mid));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Copy,
+                    "复制模块",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        copy_module(ctx, mid);
+                    },
+                ))
+                .child(ui::divider())
+                .child(tree_menu_row(
+                    icons::Trash,
+                    "删除模块",
+                    true,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::DeleteModule(mid));
+                        ctx.bump();
+                    },
+                ));
+        }
+        TreeMenuTarget::Folder(id) => {
+            let fid = id;
+            let mid = ctx
+                .state
+                .with(|s| s.ws.folder(fid).map(|f| f.module).unwrap_or(0));
+            card = card
+                .child(tree_menu_row(
+                    icons::Plus,
+                    "添加 HTTP 接口",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::NewApi(fid));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::ChevronRight,
+                    "添加其他类型接口",
+                    false,
+                    move || {
+                        ctx.tree_menu
+                            .set(Some((TreeMenuTarget::OtherTypes(fid), x, y)));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::File,
+                    "添加 Markdown",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        quick_new_markdown(ctx, fid);
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Folder,
+                    "添加子目录",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.state.with(|s| {
+                            if let Some(f) = s.ws.folders.iter_mut().find(|f| f.id == fid) {
+                                f.expanded = true;
+                            }
+                        });
+                        ctx.dialog.set(Dialog::NewFolder {
+                            module: mid,
+                            parent: Some(fid),
+                        });
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Import,
+                    "导入到这里",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        open_import_prompt(ctx, Some((mid, Some(fid))));
+                    },
+                ))
+                .child(ui::divider())
+                .child(tree_menu_row(
+                    icons::Sliders,
+                    "重命名",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::RenameFolder(fid));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(icons::Copy, "复制", false, move || {
+                    close_tree_menus(ctx);
+                    copy_folder(ctx, fid);
+                }))
+                .child(tree_menu_row(icons::More, "更多", false, move || {
+                    ctx.tree_menu
+                        .set(Some((TreeMenuTarget::OtherTypes(fid), x, y)));
+                    ctx.bump();
+                }))
+                .child(ui::divider())
+                .child(tree_menu_row(icons::Trash, "删除", true, move || {
+                    close_tree_menus(ctx);
+                    ctx.dialog.set(Dialog::DeleteFolder(fid));
+                    ctx.bump();
+                }));
+        }
+        TreeMenuTarget::OtherTypes(id) => {
+            let fid = id;
+            card = card
+                .child(tree_menu_row(
+                    icons::ArrowLeft,
+                    "返回",
+                    false,
+                    move || {
+                        ctx.tree_menu.set(Some((TreeMenuTarget::Folder(fid), x, y)));
+                        ctx.bump();
+                    },
+                ))
+                .child(ui::divider())
+                .child(menu_section("选择接口类型"))
+                .child(tree_menu_row(
+                    icons::File,
+                    "HTTP 接口",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::NewApi(fid));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(icons::Globe, "WebSocket", false, move || {
+                    close_tree_menus(ctx);
+                    quick_new_ws(ctx, fid);
+                }))
+                .child(tree_menu_row(icons::Globe, "Socket.IO", false, move || {
+                    close_tree_menus(ctx);
+                    ctx.toast("此版本暂不支持 Socket.IO 接口", ToastKind::Info);
+                }))
+                .child(tree_menu_row(icons::Terminal, "MCP", false, move || {
+                    close_tree_menus(ctx);
+                    ctx.toast("此版本暂不支持 MCP 接口", ToastKind::Info);
+                }))
+                .child(tree_menu_row(icons::Code, "GraphQL", false, move || {
+                    close_tree_menus(ctx);
+                    ctx.toast("此版本暂不支持 GraphQL 接口", ToastKind::Info);
+                }))
+                .child(ui::divider())
+                .child(tree_menu_row(
+                    icons::File,
+                    "Markdown 文档",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        quick_new_markdown(ctx, fid);
+                    },
+                ));
+        }
+        TreeMenuTarget::DataModel(id) => {
+            card = card
+                .child(tree_menu_row(
+                    icons::Database,
+                    "打开数据模型",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.open_tab(TabId::DataModel(id));
+                    },
+                ))
+                .child(tree_menu_row(icons::Copy, "复制", false, move || {
+                    close_tree_menus(ctx);
+                    copy_data_model(ctx, id);
+                }))
+                .child(ui::divider())
+                .child(tree_menu_row(icons::Trash, "删除", true, move || {
+                    close_tree_menus(ctx);
+                    ctx.dialog.set(Dialog::DeleteModel(id));
+                    ctx.bump();
+                }));
+        }
+        TreeMenuTarget::Component(id) => {
+            card = card
+                .child(tree_menu_row(
+                    icons::Layers,
+                    "打开组件",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.open_tab(TabId::Component(id));
+                    },
+                ))
+                .child(tree_menu_row(icons::Copy, "复制", false, move || {
+                    close_tree_menus(ctx);
+                    copy_component(ctx, id);
+                }))
+                .child(ui::divider())
+                .child(tree_menu_row(icons::Trash, "删除", true, move || {
+                    close_tree_menus(ctx);
+                    ctx.dialog.set(Dialog::DeleteComponent(id));
+                    ctx.bump();
+                }));
+        }
+        TreeMenuTarget::Api(id) => {
+            card = card
+                .child(tree_menu_row(
+                    icons::Sliders,
+                    "重命名",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::RenameApi(id));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(icons::Copy, "复制", false, move || {
+                    close_tree_menus(ctx);
+                    copy_api(ctx, id);
+                }))
+                .child(tree_menu_row(
+                    icons::Folder,
+                    "移动到",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        ctx.dialog.set(Dialog::MoveApi(id));
+                        ctx.bump();
+                    },
+                ))
+                .child(tree_menu_row(
+                    icons::Globe,
+                    "复制协作链接",
+                    false,
+                    move || {
+                        close_tree_menus(ctx);
+                        let _ = set_clipboard(format!("rustapi://api/{id}"));
+                        ctx.toast("协作链接已复制", ToastKind::Success);
+                    },
+                ))
+                .child(ui::divider())
+                .child(tree_menu_row(icons::Trash, "删除", true, move || {
+                    close_tree_menus(ctx);
+                    ctx.dialog.set(Dialog::DeleteApi(id));
+                    ctx.bump();
+                }));
+        }
+    }
+    let anchor = point(px(x), px(y));
+    overlay()
+        .anchor_point(move || anchor)
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .w(px(206.0))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .shadow_lg()
+        .child(card)
+        .into_element()
+}
+
+fn close_tree_menus(ctx: Ctx) {
+    ctx.add_open.set(false);
+    ctx.tree_menu.set(None);
+    ctx.bump();
+}
+
+/// Create an interface immediately (quick request or Markdown note) and open
+/// it in the requested view.
+fn ensure_folder(s: &mut State, folder: Id) -> Id {
+    if s.ws.folders.iter().any(|f| f.id == folder) {
+        return folder;
+    }
+    if let Some(module) = s.ws.modules.first() {
+        return module.root_folder;
+    }
+    let (_, root) = s.ws.add_module("默认模块");
+    root
+}
+
+fn quick_new_api(ctx: Ctx, folder: Id, name: &str, method: &str, mode: ApiMode) -> Id {
+    let mut id = 0;
+    ctx.state.with(|s| {
+        let folder = ensure_folder(s, folder);
+        let new_id = s.ws.alloc_id();
+        id = new_id;
+        let mut api = ApiDef::empty(new_id, folder, name);
+        api.method = method.to_string();
+        s.ws.apis.push(api);
+        s.tabs.push(TabId::Api(new_id));
+        s.active = TabId::Api(new_id);
+        s.api_mode = mode;
+        s.rail = Rail::Apis;
+        s.ws.folders
+            .iter_mut()
+            .filter(|f| f.id == folder)
+            .for_each(|f| f.expanded = true);
+        s.touch();
+    });
+    ctx.active.set(TabId::Api(id));
+    ctx.api_mode.set(mode);
+    ctx.rail.set(Rail::Apis);
+    ctx.save();
+    ctx.bump();
+    id
+}
+
+fn quick_new_ws(ctx: Ctx, folder: Id) -> Id {
+    let mut id = 0;
+    ctx.state.with(|s| {
+        let folder = ensure_folder(s, folder);
+        let new_id = s.ws.alloc_id();
+        id = new_id;
+        let mut api = ApiDef::empty(new_id, folder, "WebSocket 接口");
+        api.kind = ApiKind::WebSocket;
+        api.method = "GET".to_string();
+        api.url = "ws://localhost:8080/ws".to_string();
+        api.tests.clear();
+        api.mock_enabled = false;
+        s.ws.apis.push(api);
+        s.tabs.push(TabId::Api(new_id));
+        s.active = TabId::Api(new_id);
+        s.api_mode = ApiMode::Messages;
+        s.rail = Rail::Apis;
+        s.ws.folders
+            .iter_mut()
+            .filter(|f| f.id == folder)
+            .for_each(|f| f.expanded = true);
+        s.touch();
+    });
+    ctx.active.set(TabId::Api(id));
+    ctx.api_mode.set(ApiMode::Messages);
+    ctx.rail.set(Rail::Apis);
+    ctx.save();
+    ctx.bump();
+    id
+}
+
+fn quick_new_markdown(ctx: Ctx, folder: Id) {
+    let id = quick_new_api(ctx, folder, "新建文档", "GET", ApiMode::Docs);
+    if id != 0 {
+        ctx.state.with(|s| {
+            if let Some(api) = s.ws.api_mut(id) {
+                api.url = String::new();
+                api.description =
+                    "# 新建文档\n\n用 Markdown 记录接口说明、约定和示例。\n\n- 支持标题、列表和代码块\n- 保存后随工作空间一起持久化".to_string();
+                s.touch();
+            }
+        });
+        ctx.active.set(TabId::Api(id));
+        ctx.save();
+        ctx.bump();
+    }
+}
+
+fn copy_api(ctx: Ctx, id: Id) {
+    let mut new_id = 0;
+    ctx.state.with(|s| {
+        let Some(api) = s.ws.api(id).cloned() else {
+            return;
+        };
+        new_id = s.ws.alloc_id();
+        let mut copy = api;
+        copy.id = new_id;
+        copy.name = format!("{} 副本", copy.name);
+        s.ws.apis.push(copy);
+        s.tabs.push(TabId::Api(new_id));
+        s.active = TabId::Api(new_id);
+        s.touch();
+    });
+    if new_id != 0 {
+        ctx.active.set(TabId::Api(new_id));
+        ctx.save();
+    }
+    ctx.toast("接口已复制", ToastKind::Success);
+    ctx.bump();
+}
+
+fn copy_folder(ctx: Ctx, id: Id) {
+    ctx.state.with(|s| {
+        let Some(folder) = s.ws.folder(id).cloned() else {
+            return;
+        };
+        let new_folder = s.ws.alloc_id();
+        s.ws.folders.push(Folder {
+            id: new_folder,
+            name: format!("{} 副本", folder.name),
+            expanded: true,
+            description: folder.description.clone(),
+            parent: folder.parent,
+            module: folder.module,
+        });
+        // Copy the whole subtree, keeping the relationships intact.
+        let mut map: Vec<(Id, Id)> = vec![(id, new_folder)];
+        let mut index = 0;
+        while index < map.len() {
+            let (old, new) = map[index];
+            let children: Vec<Folder> =
+                s.ws.folders
+                    .iter()
+                    .filter(|f| f.parent == Some(old))
+                    .cloned()
+                    .collect();
+            for child in children {
+                let fresh = s.ws.alloc_id();
+                map.push((child.id, fresh));
+                s.ws.folders.push(Folder {
+                    id: fresh,
+                    name: child.name,
+                    expanded: child.expanded,
+                    description: child.description,
+                    parent: Some(new),
+                    module: child.module,
+                });
+            }
+            let copies: Vec<ApiDef> =
+                s.ws.apis
+                    .iter()
+                    .filter(|a| a.folder == old)
+                    .cloned()
+                    .collect();
+            for mut api in copies {
+                let new_id = s.ws.alloc_id();
+                api.id = new_id;
+                api.folder = new;
+                s.ws.apis.push(api);
+            }
+            index += 1;
+        }
+        s.touch();
+    });
+    ctx.save();
+    ctx.toast("目录已复制", ToastKind::Success);
+    ctx.bump();
+}
+
+fn copy_data_model(ctx: Ctx, id: Id) {
+    ctx.state.with(|s| {
+        if let Some(model) = s.ws.data_model(id).cloned() {
+            let fresh = s.ws.alloc_id();
+            let mut copy = model;
+            copy.id = fresh;
+            copy.name = format!("{} 副本", copy.name);
+            copy.expanded = true;
+            s.ws.data_models.push(copy);
+            s.touch();
+        }
+    });
+    ctx.toast("数据模型已复制", ToastKind::Success);
+    ctx.save();
+    ctx.bump();
+}
+
+fn copy_component(ctx: Ctx, id: Id) {
+    ctx.state.with(|s| {
+        if let Some(component) = s.ws.component(id).cloned() {
+            let fresh = s.ws.alloc_id();
+            let mut copy = component;
+            copy.id = fresh;
+            copy.name = format!("{} 副本", copy.name);
+            s.ws.components.push(copy);
+            s.touch();
+        }
+    });
+    ctx.toast("组件已复制", ToastKind::Success);
+    ctx.save();
+    ctx.bump();
+}
+
+fn copy_module(ctx: Ctx, id: Id) {
+    ctx.state.with(|s| {
+        let Some(module) = s.ws.module(id).cloned() else {
+            return;
+        };
+        let new_module = s.ws.alloc_id();
+        let new_root = s.ws.alloc_id();
+        s.ws.folders.push(Folder {
+            id: new_root,
+            name: format!("{} 副本", module.name),
+            expanded: true,
+            description: module.description.clone(),
+            parent: None,
+            module: new_module,
+        });
+        let mock_id = s.ws.fresh_mock_id();
+        s.ws.modules.push(Module {
+            id: new_module,
+            name: format!("{} 副本", module.name),
+            mock_id,
+            expanded: true,
+            description: module.description,
+            root_folder: new_root,
+            show_apis: module.show_apis,
+            show_models: module.show_models,
+            show_components: module.show_components,
+        });
+        let models: Vec<DataModel> =
+            s.ws.data_models
+                .iter()
+                .filter(|m| m.module == id)
+                .cloned()
+                .collect();
+        for mut model in models {
+            model.id = s.ws.alloc_id();
+            model.module = new_module;
+            model.name = format!("{} 副本", model.name);
+            s.ws.data_models.push(model);
+        }
+        let components: Vec<ComponentDef> =
+            s.ws.components
+                .iter()
+                .filter(|c| c.module == id)
+                .cloned()
+                .collect();
+        for mut component in components {
+            component.id = s.ws.alloc_id();
+            component.module = new_module;
+            component.name = format!("{} 副本", component.name);
+            s.ws.components.push(component);
+        }
+        let mut map: Vec<(Id, Id)> = vec![(module.root_folder, new_root)];
+        let mut index = 0;
+        while index < map.len() {
+            let (old, new) = map[index];
+            let children: Vec<Folder> =
+                s.ws.folders
+                    .iter()
+                    .filter(|f| f.parent == Some(old) && f.module == id)
+                    .cloned()
+                    .collect();
+            for child in children {
+                let fresh = s.ws.alloc_id();
+                map.push((child.id, fresh));
+                s.ws.folders.push(Folder {
+                    id: fresh,
+                    name: child.name,
+                    expanded: child.expanded,
+                    description: child.description,
+                    parent: Some(new),
+                    module: new_module,
+                });
+            }
+            let copies: Vec<ApiDef> =
+                s.ws.apis
+                    .iter()
+                    .filter(|a| a.folder == old)
+                    .cloned()
+                    .collect();
+            for mut api in copies {
+                let new_id = s.ws.alloc_id();
+                api.id = new_id;
+                api.folder = new;
+                s.ws.apis.push(api);
+            }
+            index += 1;
+        }
+        s.touch();
+    });
+    ctx.save();
+    ctx.toast("模块已复制", ToastKind::Success);
+    ctx.bump();
+}
+
+fn suite_list(ctx: Ctx) -> Vec<AnyElement> {
+    let (suites, runs) = ctx.state.with(|s| (s.ws.suites.clone(), s.ws.runs.clone()));
+    let mut out = vec![view()
+        .h(px(30.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(ui::caption("测试场景"))
+        .child(view().flex_1())
+        .child(ui::icon_button(
+            icons::Plus,
+            "新建测试场景",
+            move || {
+                ctx.dialog.set(Dialog::NewSuite);
+                ctx.bump();
+            },
+        ))
+        .into_element()];
+    for suite in &suites {
+        let id = suite.id;
+        let selected = ctx.active.get() == TabId::Suite(id);
+        let name = suite.name.clone();
+        let count = suite.api_ids.len();
+        let last = suite
+            .last_run_id
+            .and_then(|run_id| runs.iter().find(|r| r.id == run_id))
+            .map(|r| r.status == RunStatus::Passed);
+        out.push(
+            view()
+                .h(px(40.0))
+                .px(px(8.0))
+                .flex_col()
+                .justify_center()
+                .gap(px(1.0))
+                .rounded(px(6.0))
+                .bg(if selected {
+                    ui::primary().opacity(0.10)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.state.with(|s| s.selected_suite = Some(id));
+                    ctx.open_tab(TabId::Suite(id));
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::icon(icons::Play, 12.0, ui::tok("success")))
+                        .child(
+                            text(name)
+                                .flex_1()
+                                .number_of_lines(1)
+                                .text_size(px(12.5))
+                                .text_color(ui::ink()),
+                        )
+                        .child(match last {
+                            Some(true) => ui::badge("通过", ui::tok("success")),
+                            Some(false) => ui::badge("失败", ui::tok("destructive")),
+                            None => ui::badge("未运行", ui::muted()),
+                        }),
+                )
+                .child(
+                    text(format!("{} 个步骤", count))
+                        .text_size(px(10.5))
+                        .text_color(ui::muted()),
+                )
+                .into_element(),
+        );
+    }
+    out
+}
+
+fn history_list(ctx: Ctx) -> Vec<AnyElement> {
+    let history = ctx.state.with(|s| s.ws.history.clone());
+    let selected = ctx.state.with(|s| s.selected_history);
+    let mut out = vec![view()
+        .h(px(30.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(ui::caption("请求历史"))
+        .child(view().flex_1())
+        .child(
+            text(format!("{}", history.len()))
+                .text_size(px(10.5))
+                .text_color(ui::muted()),
+        )
+        .into_element()];
+    for entry in history.iter().take(40) {
+        let id = entry.id;
+        let is_sel = selected == Some(id);
+        let method = entry.method.clone();
+        let name = entry.name.clone();
+        let url = entry.url.clone();
+        let at = entry.at.clone();
+        let status = entry.status;
+        let failed = entry.error.is_some();
+        out.push(
+            view()
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex_col()
+                .gap(px(2.0))
+                .rounded(px(6.0))
+                .bg(if is_sel {
+                    ui::primary().opacity(0.10)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        s.selected_history = Some(id);
+                        s.rail = Rail::History;
+                    });
+                    ctx.open_tab(TabId::History);
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(ui::method_tag(&method))
+                        .child(
+                            text(name)
+                                .flex_1()
+                                .number_of_lines(1)
+                                .text_size(px(12.0))
+                                .text_color(ui::ink()),
+                        )
+                        .child(match status {
+                            Some(code) if code < 400 && !failed => {
+                                ui::badge(code.to_string(), ui::tok("success"))
+                            }
+                            Some(code) => ui::badge(code.to_string(), ui::tok("destructive")),
+                            None => ui::badge("ERR", ui::tok("destructive")),
+                        }),
+                )
+                .child(
+                    text(url)
+                        .number_of_lines(1)
+                        .text_size(px(10.0))
+                        .text_color(ui::muted()),
+                )
+                .child(text(at).text_size(px(9.5)).text_color(ui::muted()))
+                .into_element(),
+        );
+    }
+    out
+}
+
+fn mock_sidebar(ctx: Ctx) -> Vec<AnyElement> {
+    let (enabled, running, port) = ctx.state.with(|s| {
+        (
+            s.ws.apis.iter().filter(|a| a.mock_enabled).count(),
+            s.mock.is_some(),
+            s.mock_port.clone(),
+        )
+    });
+    vec![view()
+        .p(px(10.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            text("本地 Mock 服务")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::ink()),
+        )
+        .child(ui::hint(
+            "为已启用的接口提供可打开的 Mock 链接，示例响应无需另起服务。",
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui::badge(
+                    if running { "运行中" } else { "已停止" },
+                    if running {
+                        ui::tok("success")
+                    } else {
+                        ui::muted()
+                    },
+                ))
+                .child(
+                    text(format!("端口 {}", port))
+                        .text_size(px(11.0))
+                        .text_color(ui::muted()),
+                ),
+        )
+        .child(
+            text(format!("{} 个接口已启用 Mock", enabled))
+                .text_size(px(11.5))
+                .text_color(ui::muted()),
+        )
+        .child(ui::primary_button("打开 Mock 面板", move || {
+            ctx.open_tab(TabId::Mock)
+        }))
+        .into_element()]
+}
+
+fn env_sidebar(ctx: Ctx) -> Vec<AnyElement> {
+    let (envs, active, selected) = ctx
+        .state
+        .with(|s| (s.ws.environments.clone(), s.ws.active_env, s.env_selected));
+    let mut out = vec![view()
+        .h(px(30.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(ui::caption("环境"))
+        .child(view().flex_1())
+        .child(ui::icon_button(icons::Plus, "新建环境", move || {
+            ctx.state.with(|s| {
+                let id = s.ws.alloc_id();
+                s.ws.environments.push(crate::model::Environment {
+                    id,
+                    name: format!("环境 {}", s.ws.environments.len() + 1),
+                    vars: vec![KvRow::new(
+                        "baseUrl",
+                        "https://api.example.com",
+                        "接口根地址",
+                    )],
+                });
+                s.env_selected = Some(id);
+                s.ws.active_env = Some(id);
+                s.touch();
+            });
+            ctx.bump();
+        }))
+        .into_element()];
+    for env in &envs {
+        let id = env.id;
+        let name = env.name.clone();
+        let is_active = active == Some(id);
+        let is_sel = selected == Some(id);
+        out.push(
+            view()
+                .h(px(36.0))
+                .px(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(6.0))
+                .bg(if is_sel {
+                    ui::primary().opacity(0.10)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        s.env_selected = Some(id);
+                        s.ws.active_env = Some(id);
+                        s.touch();
+                    });
+                    ctx.open_tab(TabId::Env);
+                })
+                .child(ui::dot(if is_active {
+                    ui::tok("success")
+                } else {
+                    ui::muted()
+                }))
+                .child(
+                    text(name)
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .number_of_lines(1)
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    text(format!("{}", env.vars.len()))
+                        .text_size(px(10.5))
+                        .text_color(ui::muted()),
+                )
+                .into_element(),
+        );
+    }
+    out
+}
+
+fn empty_state(title: &'static str, hint: &'static str) -> View {
+    view()
+        .p(px(16.0))
+        .flex_col()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            text(title)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ui::muted()),
+        )
+        .child(text(hint).text_size(px(10.5)).text_color(ui::muted()))
+}
+
+// ---------------------------------------------------------------------------
+// Main area
+// ---------------------------------------------------------------------------
+
+fn main_area(ctx: Ctx, wide: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_col()
+        .child(
+            when(
+                move || !wide(),
+                move || {
+                    view()
+                        .h(px(44.0))
+                        .px(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .bg(ui::card())
+                        .border_b(px(1.0))
+                        .border_b_color(ui::line())
+                        .child(ui::icon_button(icons::Menu, "打开导航", move || {
+                            ctx.drawer.set(true)
+                        }))
+                        .child(
+                            text("RustAPI Studio")
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ui::ink()),
+                        )
+                },
+            )
+            .otherwise(move || Vec::<AnyElement>::new()),
+        )
+        .child(tab_bar(ctx))
+        .child(view().flex_1().child(dynamic(move || {
+            ctx.rev.get();
+            let _ = window().width.0;
+            match ctx.active.get() {
+                TabId::Api(id) => render_api(ctx, id),
+                TabId::DataModel(id) => render_data_model(ctx, id),
+                TabId::Component(id) => render_component(ctx, id),
+                TabId::Suite(id) => render_suite(ctx, id),
+                TabId::History => render_history(ctx),
+                TabId::Mock => render_mock(ctx),
+                TabId::Env => render_env(ctx),
+                TabId::Welcome => render_welcome(ctx),
+            }
+        })))
+}
+
+fn tab_bar(ctx: Ctx) -> impl IntoElement {
+    view()
+        .h(px(42.0))
+        .w_full()
+        .flex_row()
+        .items_center()
+        .bg(ui::card())
+        .border_b(px(1.0))
+        .border_b_color(ui::line())
+        .child(scroll().horizontal().flex_1().child(dynamic(move || {
+            ctx.rev.get();
+            let tabs = ctx.state.with(|s| s.tabs.clone());
+            let active = ctx.active.get();
+            let mut out: Vec<AnyElement> = Vec::new();
+            for tab in tabs {
+                out.push(tab_item(ctx, tab, active == tab));
+            }
+            if out.is_empty() {
+                out.push(
+                    view()
+                        .px(px(14.0))
+                        .items_center()
+                        .child(ui::hint("没有打开的接口"))
+                        .into_element(),
+                );
+            }
+            out
+        })))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .pr(px(6.0))
+                // Apifox keeps the environment choice at the right end of the
+                // tab strip, not inside the request page.
+                .when(window().width.0 >= 700.0, |v| {
+                    v.child(env_switcher(ctx))
+                })
+                .child(ui::icon_button(icons::Plus, "新建接口", move || {
+                    let folder = ctx
+                        .state
+                        .with(|s| s.ws.folders.first().map(|f| f.id).unwrap_or(0));
+                    ctx.dialog.set(Dialog::NewApi(folder));
+                    ctx.bump();
+                })),
+        )
+}
+
+fn tab_item(ctx: Ctx, tab: TabId, selected: bool) -> AnyElement {
+    let label = tab_label(ctx, tab);
+    let icon = tab_icon(tab);
+    let pinned = ctx.state.with(|s| s.pinned_tabs.contains(&tab));
+    let method = match tab {
+        TabId::Api(id) => ctx
+            .state
+            .with(|s| {
+                s.ws.api(id).map(|a| {
+                    if a.kind == ApiKind::WebSocket {
+                        "WS".to_string()
+                    } else {
+                        a.method.clone()
+                    }
+                })
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let rail = match tab {
+        TabId::Api(_) => Rail::Apis,
+        TabId::DataModel(_) => Rail::Apis,
+        TabId::Component(_) => Rail::Apis,
+        TabId::Suite(_) => Rail::Tests,
+        TabId::History => Rail::History,
+        TabId::Mock => Rail::Mock,
+        TabId::Env => Rail::Env,
+        TabId::Welcome => Rail::Apis,
+    };
+    view()
+        .h(px(30.0))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .rounded(px(6.0))
+        .bg(if selected {
+            ui::primary().opacity(0.10)
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            ctx.tab_menu.set(Some((
+                tab,
+                event.page_position.x.0,
+                event.page_position.y.0,
+            )));
+            ctx.active.set(tab);
+            ctx.state.with(|s| s.active = tab);
+            ctx.bump();
+        })
+        .child(
+            view()
+                .flex_1()
+                .h_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .on_press(move || {
+                    ctx.active.set(tab);
+                    ctx.state.with(|s| {
+                        s.active = tab;
+                        s.rail = rail;
+                    });
+                    ctx.rail.set(rail);
+                    ctx.bump();
+                })
+                .when(pinned, |v| {
+                    v.child(ui::icon(icons::Pin, 10.0, ui::primary()))
+                })
+                .child(if method.is_empty() {
+                    ui::icon(
+                        icon,
+                        13.0,
+                        if selected { ui::primary() } else { ui::muted() },
+                    )
+                    .into_element()
+                } else {
+                    ui::method_tag(&method).into_element()
+                })
+                .child(text(label).text_size(px(12.0)).text_color(if selected {
+                    ui::ink()
+                } else {
+                    ui::muted()
+                })),
+        )
+        .when(!pinned, |v| {
+            v.child(
+                view()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(ui::line()))
+                    .on_press(move || ctx.close_tab(tab))
+                    .child(ui::icon(icons::Close, 10.0, ui::muted())),
+            )
+        })
+        .into_element()
+}
+
+/// The right-click menu on a tab: pin, close this one, the others, or all.
+fn tab_context_menu(ctx: Ctx, tab: TabId, x: f32, y: f32) -> AnyElement {
+    let pinned = ctx.state.with(|s| s.pinned_tabs.contains(&tab));
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    card = card
+        .child(tree_menu_row(
+            icons::Pin,
+            if pinned {
+                "取消固定标签页"
+            } else {
+                "固定标签页"
+            },
+            false,
+            move || {
+                ctx.tab_menu.set(None);
+                ctx.toggle_pin_tab(tab);
+            },
+        ))
+        .child(ui::divider())
+        .child(tree_menu_row(
+            icons::Close,
+            "关闭当前标签页",
+            false,
+            move || {
+                ctx.tab_menu.set(None);
+                ctx.close_tab(tab);
+            },
+        ))
+        .child(tree_menu_row(
+            icons::Layers,
+            "关闭其它标签页",
+            false,
+            move || {
+                ctx.tab_menu.set(None);
+                ctx.close_other_tabs(tab);
+            },
+        ))
+        .child(tree_menu_row(
+            icons::Trash,
+            "关闭全部标签页",
+            true,
+            move || {
+                ctx.tab_menu.set(None);
+                ctx.close_all_tabs();
+            },
+        ));
+    let anchor = point(px(x), px(y));
+    overlay()
+        .anchor_point(move || anchor)
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .w(px(202.0))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .shadow_lg()
+        .child(card)
+        .into_element()
+}
+
+fn tab_menu_scrim(ctx: Ctx) -> AnyElement {
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .on_press(move || {
+            ctx.tab_menu.set(None);
+            ctx.bump();
+        })
+        .into_element()
+}
+
+fn body_kind_scrim(ctx: Ctx) -> AnyElement {
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .on_press(move || {
+            ctx.body_kind_menu.set(None);
+            ctx.bump();
+        })
+        .into_element()
+}
+
+/// Walk a request row path: top-level rows, then array elements / object
+/// fields, recursively.
+fn row_at<'a>(rows: &'a [KvRow], path: &[usize]) -> Option<&'a KvRow> {
+    let (first, rest) = path.split_first()?;
+    let row = rows.get(*first)?;
+    if rest.is_empty() {
+        Some(row)
+    } else {
+        row_at(&row.children, rest)
+    }
+}
+
+fn row_at_mut<'a>(rows: &'a mut Vec<KvRow>, path: &[usize]) -> Option<&'a mut KvRow> {
+    let (first, rest) = path.split_first()?;
+    let row = rows.get_mut(*first)?;
+    if rest.is_empty() {
+        Some(row)
+    } else {
+        row_at_mut(&mut row.children, rest)
+    }
+}
+
+fn remove_row_at(rows: &mut Vec<KvRow>, path: &[usize]) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        if *first < rows.len() {
+            rows.remove(*first);
+            return true;
+        }
+        return false;
+    }
+    rows.get_mut(*first)
+        .map(|row| remove_row_at(&mut row.children, rest))
+        .unwrap_or(false)
+}
+
+fn response_field_at<'a>(fields: &'a [ResponseField], path: &[usize]) -> Option<&'a ResponseField> {
+    let (first, rest) = path.split_first()?;
+    let field = fields.get(*first)?;
+    if rest.is_empty() {
+        Some(field)
+    } else {
+        response_field_at(&field.children, rest)
+    }
+}
+
+fn response_field_at_mut<'a>(
+    fields: &'a mut Vec<ResponseField>,
+    path: &[usize],
+) -> Option<&'a mut ResponseField> {
+    let (first, rest) = path.split_first()?;
+    let field = fields.get_mut(*first)?;
+    if rest.is_empty() {
+        Some(field)
+    } else {
+        response_field_at_mut(&mut field.children, rest)
+    }
+}
+
+fn remove_response_field(fields: &mut Vec<ResponseField>, path: &[usize]) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        if *first < fields.len() {
+            fields.remove(*first);
+            return true;
+        }
+        return false;
+    }
+    fields
+        .get_mut(*first)
+        .map(|field| remove_response_field(&mut field.children, rest))
+        .unwrap_or(false)
+}
+
+fn apply_kind(ctx: Ctx, menu: &KindMenu, kind: &str) {
+    ctx.state.with(|s| {
+        match menu {
+            KindMenu::Row {
+                api, area, path, ..
+            } => {
+                if let Some(a) = s.ws.api_mut(*api) {
+                    let rows = match area {
+                        RowArea::Params => &mut a.params,
+                        RowArea::Body => &mut a.body_rows,
+                    };
+                    if let Some(row) = row_at_mut(rows, path) {
+                        let previous = row.kind.clone();
+                        row.kind = kind.to_string();
+                        if kind == "array" && row.children.is_empty() {
+                            row.children.push(KvRow::empty());
+                        }
+                        if kind == "object" && row.children.is_empty() {
+                            row.children.push(KvRow::empty());
+                        }
+                        if previous != kind && kind != "array" && kind != "object" {
+                            row.children.clear();
+                        }
+                    }
+                }
+            }
+            KindMenu::Response {
+                api,
+                response,
+                path,
+                ..
+            } => {
+                if let Some(a) = s.ws.api_mut(*api) {
+                    if let Some(resp) = a.responses.get_mut(*response) {
+                        if let Some(field) = response_field_at_mut(&mut resp.fields, path) {
+                            let previous = field.kind.clone();
+                            field.kind = kind.to_string();
+                            if kind == "array" && field.children.is_empty() {
+                                field.children.push(ResponseField::new("item", "string"));
+                            }
+                            if kind == "object" && field.children.is_empty() {
+                                field.children.push(ResponseField::new("field", "string"));
+                            }
+                            if previous != kind && kind != "array" && kind != "object" {
+                                field.children.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.touch();
+    });
+    ctx.body_kind_menu.set(None);
+    ctx.bump();
+}
+
+/// The type list a row can choose: string / integer / boolean / number /
+/// file / array / object / 引用模型.
+fn kind_popup(ctx: Ctx, menu: KindMenu) -> AnyElement {
+    let (current, x, y) = match &menu {
+        KindMenu::Row {
+            api,
+            area,
+            path,
+            x,
+            y,
+        } => {
+            let current = ctx.state.with(|s| {
+                s.ws.api(*api)
+                    .map(|a| match area {
+                        RowArea::Params => row_at(&a.params, path),
+                        RowArea::Body => row_at(&a.body_rows, path),
+                    })
+                    .flatten()
+                    .map(|r| r.kind.clone())
+                    .unwrap_or_default()
+            });
+            (current, *x, *y)
+        }
+        KindMenu::Response {
+            api,
+            response,
+            path,
+            x,
+            y,
+        } => {
+            let current = ctx.state.with(|s| {
+                s.ws.api(*api)
+                    .and_then(|a| a.responses.get(*response))
+                    .and_then(|r| response_field_at(&r.fields, path))
+                    .map(|f| f.kind.clone())
+                    .unwrap_or_default()
+            });
+            (current, *x, *y)
+        }
+    };
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    for kind in PARAM_TYPES {
+        let selected = current == kind;
+        let menu_for_row = menu.clone();
+        card = card.child(tree_menu_row(icons::Code, kind, selected, move || {
+            apply_kind(ctx, &menu_for_row, kind);
+        }));
+    }
+    let anchor = point(px(x), px(y));
+    overlay()
+        .anchor_point(move || anchor)
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .w(px(154.0))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .shadow_lg()
+        .child(card)
+        .into_element()
+}
+
+fn kind_box(ctx: Ctx, kind: &str, menu: KindMenu, width: f32) -> impl IntoElement {
+    let kind = if kind.trim().is_empty() {
+        "string".to_string()
+    } else {
+        kind.to_string()
+    };
+    view()
+        .w(px(width))
+        .h(px(28.0))
+        .px(px(7.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .rounded(px(5.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_press(move |event: &PressEvent| {
+            let mut next = menu.clone();
+            match &mut next {
+                KindMenu::Row { x, y, .. } | KindMenu::Response { x, y, .. } => {
+                    *x = event.page_position.x.0;
+                    *y = event.page_position.y.0;
+                }
+            }
+            ctx.body_kind_menu.set(Some(next));
+            ctx.bump();
+        })
+        .child(
+            text(kind)
+                .flex_1()
+                .text_size(px(11.0))
+                .text_color(ui::ink()),
+        )
+        .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()))
+}
+
+fn tab_label(ctx: Ctx, tab: TabId) -> String {
+    match tab {
+        TabId::Welcome => "概览".to_string(),
+        TabId::Api(id) => ctx
+            .state
+            .with(|s| s.ws.api(id).map(|a| a.name.clone()))
+            .unwrap_or_else(|| "接口".to_string()),
+        TabId::DataModel(id) => ctx
+            .state
+            .with(|s| s.ws.data_model(id).map(|m| m.name.clone()))
+            .unwrap_or_else(|| "数据模型".to_string()),
+        TabId::Component(id) => ctx
+            .state
+            .with(|s| s.ws.component(id).map(|c| c.name.clone()))
+            .unwrap_or_else(|| "组件".to_string()),
+        TabId::Suite(id) => ctx
+            .state
+            .with(|s| s.ws.suite(id).map(|x| x.name.clone()))
+            .unwrap_or_else(|| "测试场景".to_string()),
+        TabId::History => "请求历史".to_string(),
+        TabId::Mock => "Mock 服务".to_string(),
+        TabId::Env => "环境变量".to_string(),
+    }
+}
+
+fn tab_icon(tab: TabId) -> nsh_icon::Icon {
+    match tab {
+        TabId::Welcome => icons::Zap,
+        TabId::Api(_) => icons::File,
+        TabId::DataModel(_) => icons::Database,
+        TabId::Component(_) => icons::Layers,
+        TabId::Suite(_) => icons::Play,
+        TabId::History => icons::History,
+        TabId::Mock => icons::Database,
+        TabId::Env => icons::Globe,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Welcome
+// ---------------------------------------------------------------------------
+
+fn render_welcome(ctx: Ctx) -> AnyElement {
+    view()
+        .flex_1()
+        .p(px(28.0))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .max_w(px(880.0))
+                    .flex_col()
+                    .gap(px(20.0))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                text("把接口工作流，放在一个原生工作台里")
+                                    .text_size(px(26.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ui::ink()),
+                            )
+                            .child(
+                                text("导入、调试、断言、Mock 与自动化测试，全部在本地完成。")
+                                    .text_size(px(13.5))
+                                    .text_color(ui::muted()),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(10.0))
+                            .child(ui::primary_button("导入接口", move || {
+                                open_import_prompt(ctx, None);
+                            }))
+                            .child(ui::outline_button("新建接口", move || {
+                                let folder = ctx
+                                    .state
+                                    .with(|s| s.ws.folders.first().map(|f| f.id).unwrap_or(0));
+                                ctx.dialog.set(Dialog::NewApi(folder));
+                                ctx.bump();
+                            }))
+                            .child(ui::outline_button("运行冒烟测试", move || {
+                                if let Some(id) =
+                                    ctx.state.with(|s| s.ws.suites.first().map(|x| x.id))
+                                {
+                                    ctx.state.with(|s| s.selected_suite = Some(id));
+                                    ctx.open_tab(TabId::Suite(id));
+                                }
+                            })),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(12.0))
+                            .child(stat_card(ctx, "接口", "apis"))
+                            .child(stat_card(ctx, "模块", "modules"))
+                            .child(stat_card(ctx, "测试场景", "suites"))
+                            .child(stat_card(ctx, "历史请求", "history")),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(ui::caption("最近编辑"))
+                            .child(recent_apis(ctx)),
+                    ),
+            ),
+        )
+        .into_element()
+}
+
+fn stat_card(ctx: Ctx, label: &'static str, key: &'static str) -> View {
+    view()
+        .flex_1()
+        .p(px(14.0))
+        .rounded(px(10.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            text(move || {
+                ctx.rev.get();
+                ctx.state
+                    .with(|s| match key {
+                        "apis" => s.ws.apis.len(),
+                        "folders" => s.ws.folders.len(),
+                        "modules" => s.ws.modules.len(),
+                        "suites" => s.ws.suites.len(),
+                        _ => s.ws.history.len(),
+                    })
+                    .to_string()
+            })
+            .text_size(px(22.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(ui::ink()),
+        )
+        .child(text(label).text_size(px(11.0)).text_color(ui::muted()))
+}
+
+fn recent_apis(ctx: Ctx) -> View {
+    let apis = ctx
+        .state
+        .with(|s| s.ws.apis.iter().take(5).cloned().collect::<Vec<_>>());
+    let mut list = view().flex_col().gap(px(4.0));
+    for api in apis {
+        let id = api.id;
+        let method = api.method.clone();
+        let name = api.name.clone();
+        let url = api.url.clone();
+        list = list.child(
+            view()
+                .h(px(40.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(7.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || ctx.open_api(id))
+                .child(ui::method_tag(&method))
+                .child(text(name).text_size(px(12.5)).text_color(ui::ink()))
+                .child(view().flex_1())
+                .child(
+                    text(url)
+                        .number_of_lines(1)
+                        .text_size(px(10.5))
+                        .text_color(ui::muted()),
+                ),
+        );
+    }
+    list
+}
+
+// ---------------------------------------------------------------------------
+// API editor
+// ---------------------------------------------------------------------------
+
+fn resolved_ws_url(ctx: Ctx, api: &ApiDef) -> String {
+    let env = ctx.active_env();
+    let url = crate::http::resolve_vars(api.url.trim(), env.as_ref());
+    if let Some(rest) = url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        url
+    }
+}
+
+fn connect_ws(ctx: Ctx, id: Id) {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return;
+    };
+    let url = resolved_ws_url(ctx, &api);
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        ctx.toast(
+            "WebSocket 地址需要以 ws:// 或 wss:// 开头",
+            ToastKind::Error,
+        );
+        return;
+    }
+    let headers: Vec<(String, String)> = api
+        .headers
+        .iter()
+        .filter(|h| h.enabled && !h.key.trim().is_empty())
+        .map(|h| (h.key.trim().to_string(), h.value.clone()))
+        .collect();
+    ctx.state.with(|s| {
+        s.ws_sessions.retain(|session| session.api_id != id);
+        s.ws_sessions.push(WsSession::connect(id, &url, headers));
+    });
+    ctx.toast(format!("正在连接 {url}"), ToastKind::Info);
+    ctx.bump();
+}
+
+fn disconnect_ws(ctx: Ctx, id: Id) {
+    ctx.state.with(|s| {
+        if let Some(session) = s.ws_session_mut(id) {
+            session.close();
+        }
+    });
+    ctx.toast("WebSocket 已断开", ToastKind::Info);
+    ctx.bump();
+}
+
+fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let url = resolved_ws_url(ctx, &api);
+    let (status, log) = ctx.state.with(|s| {
+        let session = s.ws_session(id);
+        (
+            session.map(|x| x.status.clone()),
+            session.map(|x| x.log.clone()).unwrap_or_default(),
+        )
+    });
+    let connected = status.as_ref().map(|s| s.connected()).unwrap_or(false);
+    let status_label = status
+        .as_ref()
+        .map(|s| s.label().to_string())
+        .unwrap_or_else(|| "未连接".to_string());
+    let status_color = match &status {
+        Some(WsStatus::Connected) => ui::tok("success"),
+        Some(WsStatus::Connecting) => ui::tok("warning"),
+        Some(WsStatus::Error(_)) => ui::tok("destructive"),
+        _ => ui::muted(),
+    };
+    let error = match &status {
+        Some(WsStatus::Error(error)) => Some(error.clone()),
+        _ => None,
+    };
+
+    let mut transcript = view().flex_col().gap(px(5.0));
+    if log.is_empty() {
+        transcript = transcript.child(ui::hint(
+            "还没有消息。点“连接”后，收到的服务端消息会显示在这里。",
+        ));
+    } else {
+        for item in log.iter().rev().take(120).rev() {
+            let color = match item.kind.as_str() {
+                "sent" => ui::primary(),
+                "received" => ui::tok("success"),
+                "error" => ui::tok("destructive"),
+                _ => ui::muted(),
+            };
+            let arrow = match item.kind.as_str() {
+                "sent" => "↑",
+                "received" => "↓",
+                "error" => "!",
+                _ => "·",
+            };
+            transcript = transcript.child(
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(
+                        text(item.at.clone())
+                            .text_size(px(10.0))
+                            .font_family(ui::mono())
+                            .text_color(ui::muted()),
+                    )
+                    .child(
+                        text(arrow)
+                            .text_size(px(11.0))
+                            .font_family(ui::mono())
+                            .text_color(color),
+                    )
+                    .child(
+                        text(item.text.clone())
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .font_family(ui::mono())
+                            .text_color(if item.kind == "system" {
+                                ui::muted()
+                            } else {
+                                ui::ink()
+                            }),
+                    ),
+            );
+        }
+    }
+
+    view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .flex_col()
+                .gap(px(9.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(ui::dot(status_color))
+                        .child(
+                            text(status_label)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(status_color),
+                        )
+                        .child(
+                            text(url)
+                                .flex_1()
+                                .number_of_lines(1)
+                                .text_size(px(11.0))
+                                .font_family(ui::mono())
+                                .text_color(ui::muted()),
+                        )
+                        .child(ui::outline_button("清空记录", move || {
+                            ctx.state.with(|s| {
+                                if let Some(session) = s.ws_session_mut(id) {
+                                    session.log.clear();
+                                }
+                            });
+                            ctx.bump();
+                        }))
+                        .child(if connected {
+                            ui::primary_button("断开", move || disconnect_ws(ctx, id))
+                                .into_element()
+                        } else {
+                            ui::primary_button("连接", move || connect_ws(ctx, id)).into_element()
+                        }),
+                )
+                .child(match error {
+                    Some(error) => view()
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(ui::tok("destructive").opacity(0.10))
+                        .child(
+                            text(error)
+                                .text_size(px(11.0))
+                                .text_color(ui::tok("destructive")),
+                        )
+                        .into_element(),
+                    None => view().into_element(),
+                })
+                .child(ui::hint(
+                    "连接、发送和接收都在本地完成；文本帧会原样显示，二进制帧只显示大小。",
+                )),
+        )
+        .child(
+            view()
+                .p(px(12.0))
+                .rounded(px(9.0))
+                .bg(ui::tok("muted"))
+                .min_h(px(260.0))
+                .max_h(px(380.0))
+                .flex_col()
+                .child(scroll().flex_1().child(transcript)),
+        )
+        .child(
+            view()
+                .p(px(12.0))
+                .rounded(px(9.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .multiline(true)
+                        .h(px(74.0))
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(ui::tok("muted"))
+                        .text_size(px(12.0))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder("输入要发送的文本消息…")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || ctx.state.with(|s| s.ws_draft.clone()))
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| s.ws_draft = text.to_string());
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(ui::hint("Enter 换行；发送按钮会把整段文本作为一个文本帧。"))
+                        .child(view().flex_1())
+                        .child(ui::primary_button("发送", move || {
+                            if !connected {
+                                ctx.toast("请先连接 WebSocket", ToastKind::Error);
+                                return;
+                            }
+                            let text = ctx.state.with(|s| s.ws_draft.clone());
+                            if text.trim().is_empty() {
+                                return;
+                            }
+                            ctx.state.with(|s| {
+                                if let Some(session) = s.ws_session_mut(id) {
+                                    session.send_text(text.clone());
+                                }
+                                s.ws_draft.clear();
+                            });
+                            ctx.bump();
+                        })),
+                ),
+        )
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// Data model page
+// ---------------------------------------------------------------------------
+
+fn model_json(model: &DataModel) -> String {
+    let mut map = serde_json::Map::new();
+    for field in &model.fields {
+        if field.name.trim().is_empty() {
+            continue;
+        }
+        let value = match field.kind.as_str() {
+            "integer" => serde_json::json!(field.example.parse::<i64>().unwrap_or(0)),
+            "number" => serde_json::json!(field.example.parse::<f64>().unwrap_or(0.0)),
+            "boolean" => serde_json::json!(field.example == "true"),
+            "object" => serde_json::json!({}),
+            "array" => serde_json::json!([]),
+            _ => serde_json::json!(field.example),
+        };
+        map.insert(field.name.clone(), value);
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
+}
+
+fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(model) = ctx.state.with(|s| s.ws.data_model(id).cloned()) else {
+        return empty_state("数据模型不存在", "它可能已经被删除").into_element();
+    };
+    let module_name = ctx
+        .state
+        .with(|s| s.ws.module(model.module).map(|m| m.name.clone()))
+        .unwrap_or_else(|| "未分配模块".to_string());
+    let json = model_json(&model);
+    let mut rows = view().flex_col();
+    for (index, field) in model.fields.iter().enumerate() {
+        let name = field.name.clone();
+        let kind = field.kind.clone();
+        let description = field.description.clone();
+        let example = field.example.clone();
+        let required = field.required;
+        rows = rows.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(36.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    view().w(px(178.0)).child(
+                        input()
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .bg(ui::card())
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .text_size(px(11.5))
+                            .text_color(ui::ink())
+                            .value(move || name.clone())
+                            .on_change(move |text: &str| {
+                                ctx.state.with(|s| {
+                                    if let Some(model) = s.ws.data_model_mut(id) {
+                                        if let Some(field) = model.fields.get_mut(index) {
+                                            field.name = text.to_string();
+                                        }
+                                    }
+                                    s.touch();
+                                });
+                            }),
+                    ),
+                )
+                .child(
+                    view().w(px(122.0)).child(
+                        input()
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .bg(ui::card())
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .text_size(px(11.5))
+                            .text_color(ui::ink())
+                            .value(move || kind.clone())
+                            .on_change(move |text: &str| {
+                                ctx.state.with(|s| {
+                                    if let Some(model) = s.ws.data_model_mut(id) {
+                                        if let Some(field) = model.fields.get_mut(index) {
+                                            field.kind = text.to_string();
+                                        }
+                                    }
+                                    s.touch();
+                                });
+                            }),
+                    ),
+                )
+                .child(
+                    view()
+                        .w(px(48.0))
+                        .items_center()
+                        .justify_center()
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(model) = s.ws.data_model_mut(id) {
+                                    if let Some(field) = model.fields.get_mut(index) {
+                                        field.required = !field.required;
+                                    }
+                                }
+                                s.touch();
+                            });
+                            ctx.bump();
+                        })
+                        .child(import_checkbox(required, false)),
+                )
+                .child(
+                    view().flex_1().child(
+                        input()
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .bg(ui::card())
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .text_size(px(11.5))
+                            .text_color(ui::ink())
+                            .placeholder("说明")
+                            .placeholder_color(ui::muted().light)
+                            .value(move || description.clone())
+                            .on_change(move |text: &str| {
+                                ctx.state.with(|s| {
+                                    if let Some(model) = s.ws.data_model_mut(id) {
+                                        if let Some(field) = model.fields.get_mut(index) {
+                                            field.description = text.to_string();
+                                        }
+                                    }
+                                    s.touch();
+                                });
+                            }),
+                    ),
+                )
+                .child(
+                    view().w(px(150.0)).child(
+                        input()
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .bg(ui::card())
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .text_size(px(11.5))
+                            .text_color(ui::ink())
+                            .placeholder("示例")
+                            .placeholder_color(ui::muted().light)
+                            .value(move || example.clone())
+                            .on_change(move |text: &str| {
+                                ctx.state.with(|s| {
+                                    if let Some(model) = s.ws.data_model_mut(id) {
+                                        if let Some(field) = model.fields.get_mut(index) {
+                                            field.example = text.to_string();
+                                        }
+                                    }
+                                    s.touch();
+                                });
+                            }),
+                    ),
+                )
+                .child(
+                    view()
+                        .w(px(24.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(ui::tok("muted")))
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(model) = s.ws.data_model_mut(id) {
+                                    if index < model.fields.len() {
+                                        model.fields.remove(index);
+                                    }
+                                }
+                                s.touch();
+                            });
+                            ctx.bump();
+                        })
+                        .child(ui::icon(icons::Trash, 12.0, ui::muted())),
+                )
+                .into_element(),
+        );
+    }
+    if model.fields.is_empty() {
+        rows = rows.child(
+            view()
+                .p(px(16.0))
+                .child(ui::hint("还没有字段，点「添加字段」开始定义结构"))
+                .into_element(),
+        );
+    }
+
+    view()
+        .flex_1()
+        .flex_col()
+        .child(
+            view()
+                .px(px(22.0))
+                .py(px(13.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .bg(ui::card())
+                .child(
+                    view()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.0))
+                        .bg(ui::primary().opacity(0.12))
+                        .child(ui::icon(icons::Database, 17.0, ui::primary())),
+                )
+                .child(
+                    view().w(px(280.0)).child(
+                        input()
+                            .h(px(32.0))
+                            .px(px(4.0))
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::ink())
+                            .value({
+                                let name = model.name.clone();
+                                move || name.clone()
+                            })
+                            .on_change(move |text: &str| {
+                                ctx.state.with(|s| {
+                                    if let Some(model) = s.ws.data_model_mut(id) {
+                                        model.name = text.to_string();
+                                    }
+                                    s.touch();
+                                });
+                            }),
+                    ),
+                )
+                .child(ui::badge(module_name, ui::muted()))
+                .child(view().flex_1())
+                .child(ui::outline_button("添加字段", move || {
+                    ctx.state.with(|s| {
+                        if let Some(model) = s.ws.data_model_mut(id) {
+                            model.fields.push(ModelField::new("", "string"));
+                        }
+                        s.touch();
+                    });
+                    ctx.bump();
+                }))
+                .child(ui::outline_button("删除模型", move || {
+                    ctx.dialog.set(Dialog::DeleteModel(id));
+                    ctx.bump();
+                })),
+        )
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .p(px(22.0))
+                    .max_w(px(1080.0))
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        view().w_full().flex_col().gap(px(4.0)).child(
+                            text(model.description.clone())
+                                .text_size(px(12.5))
+                                .text_color(ui::muted()),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .rounded(px(9.0))
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .bg(ui::card())
+                            .child(
+                                view()
+                                    .px(px(12.0))
+                                    .py(px(9.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .border_b(px(1.0))
+                                    .border_b_color(ui::line())
+                                    .child(ui::icon(icons::Database, 13.0, ui::primary()))
+                                    .child(
+                                        text("模型结构")
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::ink()),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(ui::hint(format!("{} 个字段", model.fields.len()))),
+                            )
+                            .child(
+                                view()
+                                    .px(px(10.0))
+                                    .h(px(29.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(ui::tok("muted"))
+                                    .child(column_label("字段名", 178.0))
+                                    .child(column_label("类型", 122.0))
+                                    .child(column_label("必填", 48.0))
+                                    .child(
+                                        text("说明")
+                                            .flex_1()
+                                            .text_size(px(9.5))
+                                            .text_color(ui::muted()),
+                                    )
+                                    .child(column_label("示例", 150.0))
+                                    .child(view().w(px(24.0))),
+                            )
+                            .child(view().px(px(10.0)).child(rows)),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .rounded(px(9.0))
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .bg(ui::card())
+                            .child(
+                                view()
+                                    .px(px(12.0))
+                                    .py(px(9.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .border_b(px(1.0))
+                                    .border_b_color(ui::line())
+                                    .child(ui::icon(icons::Code, 13.0, ui::primary()))
+                                    .child(
+                                        text("JSON 预览")
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::ink()),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(ui::hint("随字段自动生成")),
+                            )
+                            .child(
+                                view().p(px(12.0)).child(
+                                    text(json)
+                                        .font_family(ui::mono())
+                                        .text_size(px(11.5))
+                                        .text_color(ui::ink()),
+                                ),
+                            ),
+                    ),
+            ),
+        )
+        .into_element()
+}
+
+fn column_label(label: &'static str, width: f32) -> View {
+    view().w(px(width)).child(
+        text(label)
+            .text_size(px(9.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ui::muted()),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Component page
+// ---------------------------------------------------------------------------
+
+fn render_component(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(component) = ctx.state.with(|s| s.ws.component(id).cloned()) else {
+        return empty_state("组件不存在", "它可能已经被删除").into_element();
+    };
+    let module_name = ctx
+        .state
+        .with(|s| s.ws.module(component.module).map(|m| m.name.clone()))
+        .unwrap_or_else(|| "未分配模块".to_string());
+    let mut groups = view().flex_row().gap(px(4.0));
+    for group in COMPONENT_GROUPS {
+        let selected = component.group == group;
+        groups = groups.child(
+            view()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    ui::primary().opacity(0.12)
+                } else {
+                    ui::tok("muted")
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(component) = s.ws.component_mut(id) {
+                            component.group = group.to_string();
+                        }
+                        s.touch();
+                    });
+                    ctx.bump();
+                })
+                .child(text(group).text_size(px(11.0)).text_color(if selected {
+                    ui::primary()
+                } else {
+                    ui::muted()
+                })),
+        );
+    }
+    let body = component.body.clone();
+    view()
+        .flex_1()
+        .flex_col()
+        .child(
+            view()
+                .px(px(22.0))
+                .py(px(13.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .bg(ui::card())
+                .child(
+                    view()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.0))
+                        .bg(ui::primary().opacity(0.12))
+                        .child(ui::icon(icons::Layers, 17.0, ui::primary())),
+                )
+                .child(
+                    view().w(px(280.0)).child(
+                        input()
+                            .h(px(32.0))
+                            .px(px(4.0))
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::ink())
+                            .value({
+                                let name = component.name.clone();
+                                move || name.clone()
+                            })
+                            .on_change(move |text: &str| {
+                                ctx.state.with(|s| {
+                                    if let Some(component) = s.ws.component_mut(id) {
+                                        component.name = text.to_string();
+                                    }
+                                    s.touch();
+                                });
+                            }),
+                    ),
+                )
+                .child(ui::badge(component.group.clone(), ui::primary()))
+                .child(ui::badge(module_name, ui::muted()))
+                .child(view().flex_1())
+                .child(ui::outline_button("删除组件", move || {
+                    ctx.dialog.set(Dialog::DeleteComponent(id));
+                    ctx.bump();
+                })),
+        )
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .p(px(22.0))
+                    .max_w(px(980.0))
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(ui::hint(
+                        "组件是可复用的响应包装、鉴权头或默认模板，可在接口里引用。",
+                    ))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(field_label("组件分组"))
+                            .child(groups),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(field_label("说明"))
+                            .child(
+                                input()
+                                    .h(px(32.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(ui::card())
+                                    .border(px(1.0))
+                                    .border_color(ui::line())
+                                    .text_size(px(12.0))
+                                    .text_color(ui::ink())
+                                    .value({
+                                        let description = component.description.clone();
+                                        move || description.clone()
+                                    })
+                                    .on_change(move |text: &str| {
+                                        ctx.state.with(|s| {
+                                            if let Some(component) = s.ws.component_mut(id) {
+                                                component.description = text.to_string();
+                                            }
+                                            s.touch();
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .rounded(px(9.0))
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .bg(ui::card())
+                            .child(
+                                view()
+                                    .px(px(12.0))
+                                    .py(px(9.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .border_b(px(1.0))
+                                    .border_b_color(ui::line())
+                                    .child(ui::icon(icons::Code, 13.0, ui::primary()))
+                                    .child(
+                                        text("组件内容")
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::ink()),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(ui::hint("支持 {{变量}} 占位符")),
+                            )
+                            .child(
+                                view().p(px(12.0)).child(
+                                    input()
+                                        .multiline(true)
+                                        .h(px(300.0))
+                                        .w_full()
+                                        .px(px(9.0))
+                                        .py(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(ui::tok("muted"))
+                                        .border(px(1.0))
+                                        .border_color(ui::line())
+                                        .font_family(ui::mono())
+                                        .text_size(px(11.5))
+                                        .text_color(ui::ink())
+                                        .value(move || body.clone())
+                                        .on_change(move |text: &str| {
+                                            ctx.state.with(|s| {
+                                                if let Some(component) = s.ws.component_mut(id) {
+                                                    component.body = text.to_string();
+                                                }
+                                                s.touch();
+                                            });
+                                        }),
+                                ),
+                            ),
+                    ),
+            ),
+        )
+        .into_element()
+}
+
+fn render_api(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return empty_state("接口不存在", "它可能已被删除").into_element();
+    };
+    let content: AnyElement = match ctx.api_mode.get() {
+        ApiMode::Docs => scroll()
+            .flex_1()
+            .p(px(22.0))
+            .child(render_api_docs(ctx, id))
+            .into_element(),
+        ApiMode::Edit => render_editor_mode(ctx, id, false),
+        ApiMode::Run => render_editor_mode(ctx, id, true),
+        ApiMode::Messages => scroll()
+            .flex_1()
+            .p(px(18.0))
+            .child(render_websocket(ctx, id))
+            .into_element(),
+        ApiMode::Cases => scroll()
+            .flex_1()
+            .p(px(18.0))
+            .child(render_api_cases(ctx, id))
+            .into_element(),
+        ApiMode::Mock => scroll()
+            .flex_1()
+            .p(px(18.0))
+            .child(render_api_mock(ctx, id))
+            .into_element(),
+    };
+    // Apifox puts the 文档/编辑/调试/测试用例/Mock switch at the very top of
+    // the page. Everything else — the address bar, the title, the request
+    // editor — belongs below it and changes with the selected view.
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .child(api_mode_bar(ctx, &api))
+        .child(content)
+        .into_element()
+}
+
+fn render_editor_mode(ctx: Ctx, id: Id, debug: bool) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let mut body = view().p(px(18.0)).flex_col().gap(px(12.0));
+    if !debug {
+        body = body.child(api_identity(ctx, id));
+    }
+    body = body
+        .child(editor_tabs(ctx, &api))
+        .child(dynamic(move || {
+            ctx.rev.get();
+            let tab = ctx.editor_tab.get();
+            match tab {
+                EditorTab::Params => request_params(ctx, id),
+                EditorTab::Body => request_body(ctx, id),
+                EditorTab::Headers => request_headers(ctx, id),
+                EditorTab::Auth => request_auth(ctx, id),
+                EditorTab::Tests => request_tests(ctx, id),
+                EditorTab::Response => response_definition_editor(ctx, id),
+            }
+        }));
+    let mut column = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        // Only 编辑 and 调试 have a top address bar. The docs preview is
+        // read-only and Mock/Cases have their own pages.
+        .child(address_bar(ctx, &api, debug))
+        .child(scroll().flex_1().child(body));
+    if debug {
+        column = column.child(response_panel(ctx, &api));
+    }
+    column.into_element()
+}
+
+/// The editable name, status and description block above the request editor.
+/// The docs view draws the same information as read-only text.
+fn api_identity(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let folder = ctx.state.with(|s| {
+        s.ws.folder(api.folder)
+            .map(|f| f.name.clone())
+            .unwrap_or_default()
+    });
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(32.0))
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::ink())
+                        .placeholder("接口名称")
+                        .value(move || {
+                            ctx.rev.get();
+                            ctx.state
+                                .with(|s| s.ws.api(id).map(|a| a.name.clone()).unwrap_or_default())
+                        })
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    a.name = text.to_string();
+                                    s.touch();
+                                }
+                            });
+                        }),
+                )
+                .child(ui::badge("已发布", ui::tok("success")))
+                .child(ui::badge("共享", ui::tok("info"))),
+        )
+        .child(
+            input()
+                .multiline(true)
+                .h(px(56.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(ui::tok("muted"))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(12.0))
+                .text_color(ui::ink())
+                .placeholder("描述接口用途、参数与返回值…")
+                .placeholder_color(ui::muted().light)
+                .value(move || {
+                    ctx.rev.get();
+                    ctx.state
+                        .with(|s| s.ws.api(id).map(|a| a.description.clone()).unwrap_or_default())
+                })
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.description = text.to_string();
+                            s.touch();
+                        }
+                    });
+                }),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(18.0))
+                .child(doc_meta_item("责任人", "未设置".to_string()))
+                .child(doc_meta_item("标签", "无".to_string()))
+                .child(doc_meta_item(
+                    "目录",
+                    if folder.is_empty() {
+                        "未分组".to_string()
+                    } else {
+                        folder
+                    },
+                )),
+        )
+        .into_element()
+}
+
+/// The one address bar, placed directly under the mode switch. 编辑 shows a
+/// path that can be changed; 调试 shows the full resolved URL and its own
+/// send/save actions; other views have no address bar at all.
+fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
+    let id = api.id;
+    let method = api.method.clone();
+    let is_socket = api.kind == ApiKind::WebSocket;
+    let socket_connected = ctx.state.with(|s| {
+        s.ws_session(id)
+            .map(|x| x.status.connected())
+            .unwrap_or(false)
+    });
+    let prefix = ctx.state.with(|s| {
+        s.ws.active_environment()
+            .map(|e| e.base_url().to_string())
+            .unwrap_or_default()
+    });
+    let parts = split_prefixed_url(&api.url, &prefix);
+    let prefix_missing = parts.uses_prefix && prefix.trim().is_empty();
+    let path_uses_prefix = parts.uses_prefix;
+    let prefix_for_edit = prefix.clone();
+    let prefix_for_run = prefix.clone();
+    let prefix_anchor = element_ref();
+
+    let mut row = view()
+        .px(px(18.0))
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0));
+    row = row.child(if is_socket {
+        view()
+            .h(px(36.0))
+            .px(px(11.0))
+            .flex_row()
+            .items_center()
+            .rounded(px(7.0))
+            .bg(ui::tok("method-patch").opacity(0.12))
+            .border(px(1.0))
+            .border_color(ui::tok("method-patch").opacity(0.20))
+            .child(
+                text("WS")
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ui::tok("method-patch")),
+            )
+            .into_element()
+    } else {
+        method_select(ctx, id, &method).into_element()
+    });
+    if is_socket {
+        row = row
+            .child(
+                input()
+                    .flex_1()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::tok("input"))
+                    .text_size(px(12.5))
+                    .font_family(ui::mono())
+                    .text_color(ui::ink())
+                    .placeholder("ws://localhost:8080/ws")
+                    .placeholder_color(ui::muted().light)
+                    .value(move || {
+                        ctx.rev.get();
+                        ctx.state
+                            .with(|s| s.ws.api(id).map(|a| a.url.clone()).unwrap_or_default())
+                    })
+                    .on_change(move |text: &str| {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                a.url = text.to_string();
+                                s.touch();
+                            }
+                        });
+                    }),
+            )
+            .child(if socket_connected {
+                ui::primary_button("断开", move || disconnect_ws(ctx, id)).into_element()
+            } else {
+                ui::primary_button("连接", move || {
+                    ctx.api_mode.set(ApiMode::Messages);
+                    ctx.state.with(|s| s.api_mode = ApiMode::Messages);
+                    connect_ws(ctx, id);
+                })
+                .into_element()
+            });
+    } else if debug {
+        // The environment prefix is not editable here: it belongs to the
+        // chosen environment. Clicking it is the shortcut to switch to
+        // another environment's prefix, exactly like the original.
+        let prefix_display = if prefix.trim().is_empty() {
+            "未设置前置 URL".to_string()
+        } else {
+            prefix.clone()
+        };
+        // A prefix chip eats horizontal room the page buttons need. On a
+        // narrow window it shrinks and the secondary buttons step aside so
+        // 发送 always stays reachable.
+        let compact = window().width.0 < 1100.0;
+        let prefix_width = if compact { 150.0 } else { 250.0 };
+        row = row
+            .child(
+                view()
+                    .element_ref(&prefix_anchor)
+                    .h(px(36.0))
+                    .px(px(9.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(ui::tok("muted"))
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .hover(|s| s.bg(ui::card()))
+                    .on_press(move || {
+                        ctx.method_open.set(false);
+                        ctx.env_open.set(false);
+                        ctx.env_prefix_open.update(|v| *v = !*v);
+                        ctx.bump();
+                    })
+                    .child(
+                        view().max_w(px(prefix_width)).child(
+                            text(prefix_display)
+                                .text_size(px(11.5))
+                                .font_family(ui::mono())
+                                .text_color(ui::muted()),
+                        ),
+                    )
+                    .child(ui::icon(icons::ChevronDown, 10.0, ui::muted())),
+            )
+            .child(
+                input()
+                    .flex_1()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::tok("input"))
+                    .text_size(px(12.5))
+                    .font_family(ui::mono())
+                    .text_color(ui::ink())
+                    .placeholder("/users")
+                    .placeholder_color(ui::muted().light)
+                    .value(move || {
+                        ctx.rev.get();
+                        let (url, prefix) = ctx.state.with(|s| {
+                            (
+                                s.ws.api(id).map(|a| a.url.clone()).unwrap_or_default(),
+                                s.ws.active_environment()
+                                    .map(|e| e.base_url().to_string())
+                                    .unwrap_or_default(),
+                            )
+                        });
+                        split_prefixed_url(&url, &prefix).path
+                    })
+                    .on_change(move |text: &str| {
+                        let prefix = prefix_for_run.clone();
+                        let stored = if !prefix.is_empty() && text.starts_with(prefix.as_str()) {
+                            join_prefixed_url(&text[prefix.len()..], true, true)
+                        } else {
+                            join_prefixed_url(text, true, true)
+                        };
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                a.url = stored;
+                                s.touch();
+                            }
+                        });
+                    }),
+            )
+            .child(ui::primary_button("发送", move || {
+                send_request(ctx, id);
+            }))
+            .when(!compact, |v| {
+                v.child(ui::outline_button("暂存", move || {
+                    ctx.save();
+                    ctx.toast("已暂存当前请求", ToastKind::Success);
+                    ctx.bump();
+                }))
+            })
+            .when(!compact, |v| {
+                v.child(ui::outline_button("保存为用例", move || {
+                let case_id = ctx.state.with(|s| {
+                    let case_id = s.ws.alloc_id();
+                    if let Some(api) = s.ws.api_mut(id) {
+                        let name = format!("测试用例 {}", api.cases.len() + 1);
+                        let case = ApiCase::new(case_id, &name, api);
+                        api.cases.push(case);
+                        s.touch();
+                    }
+                    case_id
+                });
+                    ctx.selected_case.set(Some(case_id));
+                    ctx.state.with(|s| s.selected_case = Some(case_id));
+                    ctx.toast("已保存为测试用例", ToastKind::Success);
+                    ctx.bump();
+                }))
+            });
+    } else {
+        row = row
+            .child(
+                input()
+                    .flex_1()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::tok("input"))
+                    .text_size(px(12.5))
+                    .font_family(ui::mono())
+                    .text_color(ui::ink())
+                    .placeholder("/users")
+                    .placeholder_color(ui::muted().light)
+                    .value(move || {
+                        ctx.rev.get();
+                        let (url, prefix) = ctx.state.with(|s| {
+                            (
+                                s.ws.api(id).map(|a| a.url.clone()).unwrap_or_default(),
+                                s.ws.active_environment()
+                                    .map(|e| e.base_url().to_string())
+                                    .unwrap_or_default(),
+                            )
+                        });
+                        split_prefixed_url(&url, &prefix).path
+                    })
+                    .on_change(move |text: &str| {
+                        let prefix = prefix_for_edit.clone();
+                        let stored = if !prefix.is_empty() && text.starts_with(prefix.as_str()) {
+                            join_prefixed_url(&text[prefix.len()..], true, true)
+                        } else {
+                            join_prefixed_url(text, true, path_uses_prefix)
+                        };
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                a.url = stored;
+                                s.touch();
+                            }
+                        });
+                    }),
+            )
+            .child(ui::outline_button("保存", move || {
+                ctx.save();
+                ctx.toast("工作区已保存", ToastKind::Success);
+                ctx.bump();
+            }))
+            .child(ui::primary_button("调试", move || {
+                ctx.api_mode.set(ApiMode::Run);
+                ctx.state.with(|s| s.api_mode = ApiMode::Run);
+                ctx.method_open.set(false);
+                ctx.env_open.set(false);
+                ctx.assert_open.set(None);
+                ctx.bump();
+            }));
+    }
+    let prefix_popup = when(
+        move || ctx.env_prefix_open.get(),
+        move || {
+            vec![
+                dropdown_scrim(ctx.env_prefix_open),
+                prefix_env_menu(ctx, &prefix_anchor),
+            ]
+        },
+    );
+    view()
+        .flex_col()
+        .child(row)
+        .when(prefix_missing && !is_socket, |v| {
+            v.child(view().px(px(18.0)).pb(px(6.0)).child(ui::hint(
+                "当前环境还没有配置前置 URL。到左下角「环境」里填写，接口地址只填它后面的路径。",
+            )))
+        })
+        .child(prefix_popup)
+}
+
+/// The 文档 / 编辑 / 调试 / 测试用例 / Mock switch. It is the first thing on
+/// an interface page, above both the address bar and the content.
+fn api_mode_bar(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
+    let current = ctx.api_mode.get();
+    let api_id = api.id;
+    let mut row = view()
+        .h(px(40.0))
+        .px(px(16.0))
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line())
+        .bg(ui::card());
+    let modes: Vec<ApiMode> = if api.kind == ApiKind::WebSocket {
+        vec![
+            ApiMode::Docs,
+            ApiMode::Edit,
+            ApiMode::Messages,
+            ApiMode::Mock,
+        ]
+    } else {
+        vec![
+            ApiMode::Docs,
+            ApiMode::Edit,
+            ApiMode::Run,
+            ApiMode::Cases,
+            ApiMode::Mock,
+        ]
+    };
+    for mode in modes {
+        let selected = current == mode;
+        let count = match mode {
+            ApiMode::Cases => api.cases.len(),
+            ApiMode::Mock if api.mock_enabled => 1,
+            _ => 0,
+        };
+        row = row.child(
+            view()
+                .h(px(38.0))
+                .px(px(11.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .border_b(px(2.0))
+                .border_b_color(if selected {
+                    ui::primary()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.api_mode.set(mode);
+                    ctx.state.with(|s| s.api_mode = mode);
+                    ctx.method_open.set(false);
+                    ctx.env_open.set(false);
+                    ctx.env_prefix_open.set(false);
+                    ctx.assert_open.set(None);
+                    ctx.bump();
+                })
+                .child(ui::icon(
+                    mode.icon(),
+                    13.0,
+                    if selected { ui::primary() } else { ui::muted() },
+                ))
+                .child(
+                    text(mode.label())
+                        .text_size(px(12.5))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                )
+                .when(count > 0, |v| {
+                    v.child(
+                        text(count.to_string())
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(8.0))
+                            .bg(ui::primary().opacity(0.10))
+                            .text_size(px(9.5))
+                            .text_color(ui::primary()),
+                    )
+                }),
+        );
+    }
+    row = row.child(view().flex_1());
+    if window().width.0 >= 820.0 {
+        row = row.child(ui::icon_button(icons::Code, "查看请求代码", move || {
+            ctx.dialog.set(Dialog::Code(api_id));
+            ctx.bump();
+        }));
+    }
+    view()
+        .h(px(40.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line())
+        .bg(ui::card())
+        .child(scroll().horizontal().child(row))
+}
+
+/// A real drop-down (not a click that cycles) for the request method.
+fn method_select(ctx: Ctx, id: Id, method: &str) -> impl IntoElement {
+    let anchor = element_ref();
+    let open = ctx.method_open;
+    let current = method.to_string();
+    let color = method_color(&current);
+    view()
+        .child(
+            view()
+                .element_ref(&anchor)
+                .h(px(36.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(7.0))
+                .bg(color.opacity(0.12))
+                .border(px(1.0))
+                .border_color(color.opacity(0.20))
+                .hover(|s| s.bg(color.opacity(0.18)))
+                .on_press(move || {
+                    open.update(|v| *v = !*v);
+                    ctx.env_open.set(false);
+                    ctx.bump();
+                })
+                .child(
+                    text(current.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color),
+                )
+                .child(ui::icon(icons::ChevronDown, 11.0, color)),
+        )
+        .child(when(
+            move || ctx.method_open.get(),
+            move || {
+                vec![
+                    dropdown_scrim(ctx.method_open),
+                    method_menu(ctx, id, &anchor, &current),
+                ]
+            },
+        ))
+}
+
+fn method_menu(ctx: Ctx, id: Id, anchor: &ElementRef, current: &str) -> AnyElement {
+    const METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    for method in METHODS {
+        let selected = method.eq_ignore_ascii_case(current);
+        let color = method_color(method);
+        card = card.child(
+            view()
+                .h(px(30.0))
+                .px(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    color.opacity(0.10)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.method = method.to_string();
+                            s.touch();
+                        }
+                    });
+                    ctx.method_open.set(false);
+                    ctx.bump();
+                })
+                .child(
+                    text(method)
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color),
+                )
+                .when(selected, |v| {
+                    v.child(ui::icon(icons::Check, 12.0, ui::primary()))
+                }),
+        );
+    }
+    dropdown_panel(anchor, Align::Start, 150.0, card)
+}
+
+/// The environment choice in the page's top-right corner.
+fn env_switcher(ctx: Ctx) -> impl IntoElement {
+    let anchor = element_ref();
+    let open = ctx.env_open;
+    let name = ctx
+        .state
+        .with(|s| s.ws.active_environment().map(|e| e.name.clone()))
+        .unwrap_or_else(|| "未选择环境".to_string());
+    view()
+        .child(
+            view()
+                .element_ref(&anchor)
+                .h(px(30.0))
+                .px(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(7.0))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .bg(ui::card())
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    open.update(|v| *v = !*v);
+                    ctx.method_open.set(false);
+                    ctx.bump();
+                })
+                .child(ui::icon(icons::Globe, 12.0, ui::primary()))
+                .child(text(name).text_size(px(11.5)).text_color(ui::ink()))
+                .child(ui::icon(icons::ChevronDown, 10.0, ui::muted())),
+        )
+        .child(when(
+            move || ctx.env_open.get(),
+            move || vec![dropdown_scrim(ctx.env_open), env_menu(ctx, &anchor)],
+        ))
+}
+
+fn env_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
+    let (envs, active) = ctx
+        .state
+        .with(|s| (s.ws.environments.clone(), s.ws.active_env));
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    card = card.child(
+        view()
+            .px(px(8.0))
+            .py(px(4.0))
+            .child(ui::caption("选择环境")),
+    );
+    for env in &envs {
+        let id = env.id;
+        let selected = active == Some(id);
+        let label = env.name.clone();
+        card = card.child(menu_row(label, selected, move || {
+            ctx.state.with(|s| {
+                s.ws.active_env = Some(id);
+                s.env_selected = Some(id);
+                s.touch();
+            });
+            ctx.env_open.set(false);
+            ctx.toast("已切换环境", ToastKind::Success);
+            ctx.bump();
+        }));
+    }
+    if envs.is_empty() {
+        card = card.child(view().px(px(8.0)).py(px(5.0)).child(ui::hint("还没有环境")));
+    }
+    card = card
+        .child(ui::divider())
+        .child(menu_row("管理环境…", false, move || {
+            ctx.env_open.set(false);
+            ctx.open_tab(TabId::Env);
+        }));
+    dropdown_panel(anchor, Align::End, 210.0, card)
+}
+
+/// The list opened by clicking the read-only prefix on the 调试 address bar.
+/// Choosing an environment replaces the prefix; the interface path stays.
+fn prefix_env_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
+    let (envs, active) = ctx
+        .state
+        .with(|s| (s.ws.environments.clone(), s.ws.active_env));
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    card = card.child(
+        view()
+            .px(px(8.0))
+            .py(px(4.0))
+            .child(ui::caption("切换环境前缀")),
+    );
+    for env in &envs {
+        let id = env.id;
+        let selected = active == Some(id);
+        let name = env.name.clone();
+        let base = env.base_url().to_string();
+        card = card.child(
+            view()
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex_col()
+                .gap(px(2.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    ui::primary().opacity(0.08)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        s.ws.active_env = Some(id);
+                        s.env_selected = Some(id);
+                        s.touch();
+                    });
+                    ctx.env_prefix_open.set(false);
+                    ctx.toast("已切换环境前缀", ToastKind::Success);
+                    ctx.bump();
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(name)
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    ui::primary()
+                                } else {
+                                    ui::ink()
+                                }),
+                        )
+                        .when(selected, |v| {
+                            v.child(ui::icon(icons::Check, 12.0, ui::primary()))
+                        }),
+                )
+                .child(
+                    text(if base.trim().is_empty() {
+                        "（没有前置 URL）".to_string()
+                    } else {
+                        base
+                    })
+                    .text_size(px(10.0))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted()),
+                ),
+        );
+    }
+    if envs.is_empty() {
+        card = card.child(view().px(px(8.0)).py(px(5.0)).child(ui::hint("还没有环境")));
+    }
+    card = card
+        .child(ui::divider())
+        .child(menu_row("管理环境…", false, move || {
+            ctx.env_prefix_open.set(false);
+            ctx.open_tab(TabId::Env);
+        }));
+    dropdown_panel(anchor, Align::Start, 320.0, card)
+}
+
+fn dropdown_panel(anchor: &ElementRef, align: Align, width: f32, content: View) -> AnyElement {
+    overlay()
+        .anchor_content(anchor)
+        .placement(Placement::Bottom)
+        .align(align)
+        .offset(px(6.0))
+        .w(px(width))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .shadow_lg()
+        .child(content)
+        .into_element()
+}
+
+fn menu_row(label: impl Into<SharedString>, selected: bool, on_press: impl Fn() + 'static) -> View {
+    view()
+        .h(px(30.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(5.0))
+        .bg(if selected {
+            ui::primary().opacity(0.08)
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(|s| s.bg(ui::tok("muted")))
+        .on_press(on_press)
+        .child(
+            text(label.into())
+                .flex_1()
+                .text_size(px(12.0))
+                .text_color(if selected { ui::primary() } else { ui::ink() }),
+        )
+        .when(selected, |v| {
+            v.child(ui::icon(icons::Check, 12.0, ui::primary()))
+        })
+}
+
+/// A transparent full-window layer that closes a drop-down when pressed.
+fn dropdown_scrim(open: Signal<bool>) -> AnyElement {
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .on_press(move || open.set(false))
+        .into_element()
+}
+
+fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
+    let current = ctx.editor_tab.get();
+    let items: [(&'static str, EditorTab, usize); 6] = [
+        (
+            "参数",
+            EditorTab::Params,
+            api.params.iter().filter(|r| !r.key.is_empty()).count(),
+        ),
+        (
+            "请求体",
+            EditorTab::Body,
+            if api.body_mode == BodyMode::None {
+                0
+            } else {
+                1
+            },
+        ),
+        (
+            "请求头",
+            EditorTab::Headers,
+            api.headers.iter().filter(|r| !r.key.is_empty()).count(),
+        ),
+        (
+            "认证",
+            EditorTab::Auth,
+            if api.auth.kind == AuthKind::None {
+                0
+            } else {
+                1
+            },
+        ),
+        ("断言", EditorTab::Tests, api.tests.len()),
+        ("返回响应", EditorTab::Response, api.responses.len()),
+    ];
+    let mut row = view()
+        .h(px(38.0))
+        .px(px(18.0))
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line());
+    for (label, tab, count) in items {
+        let selected = current == tab;
+        row = row.child(
+            view()
+                .h(px(36.0))
+                .px(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .border_b(px(2.0))
+                .border_b_color(if selected {
+                    ui::primary()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .on_press(move || {
+                    ctx.editor_tab.set(tab);
+                    ctx.state.with(|s| s.editor_tab = tab);
+                    ctx.bump();
+                })
+                .child(
+                    text(label)
+                        .text_size(px(12.5))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                )
+                .when(count > 0, |v| {
+                    v.child(
+                        text(count.to_string())
+                            .text_size(px(9.5))
+                            .text_color(ui::muted()),
+                    )
+                }),
+        );
+    }
+    row = row.child(view().flex_1());
+    if window().width.0 >= 820.0 {
+        row = row.child(
+            text(format!("{} ms 超时", api.timeout_ms))
+                .text_size(px(10.5))
+                .text_color(ui::muted()),
+        );
+    }
+    scroll().horizontal().child(row)
+}
+
+fn request_params(ctx: Ctx, id: Id) -> AnyElement {
+    // The description lives in the editable header block above these tabs,
+    // exactly where Apifox keeps it; this tab only edits the parameters.
+    params_editor(ctx, id).into_element()
+}
+
+fn request_headers(ctx: Ctx, id: Id) -> AnyElement {
+    headers_editor(ctx, id)
+}
+
+fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
+    let rows = ctx
+        .state
+        .with(|s| s.ws.api(id).map(|a| a.headers.clone()).unwrap_or_default());
+    let mut list = view().flex_col().gap(px(5.0));
+    list = list.child(
+        view()
+            .h(px(26.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(4.0))
+            .child(view().w(px(24.0)))
+            .child(view().w(px(190.0)).child(ui::caption("参数名")))
+            .child(view().flex_1().child(ui::caption("值")))
+            .child(view().w(px(150.0)).child(ui::caption("说明")))
+            .child(view().w(px(24.0))),
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let enabled = row.enabled;
+        let key = row.key.clone();
+        let value = row.value.clone();
+        let desc = row.desc.clone();
+        list = list.child(
+            view()
+                .h(px(32.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view().w(px(24.0)).items_center().child(
+                        view()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(4.0))
+                            .items_center()
+                            .justify_center()
+                            .bg(if enabled {
+                                ui::primary()
+                            } else {
+                                AdaptiveColor::TRANSPARENT
+                            })
+                            .border(px(1.0))
+                            .border_color(if enabled {
+                                ui::primary()
+                            } else {
+                                ui::tok("input")
+                            })
+                            .on_press(move || {
+                                ctx.state.with(|s| {
+                                    if let Some(a) = s.ws.api_mut(id) {
+                                        let list = &mut a.headers;
+                                        if let Some(r) = list.get_mut(index) {
+                                            r.enabled = !r.enabled;
+                                            s.touch();
+                                        }
+                                    }
+                                });
+                                ctx.bump();
+                            })
+                            .child(if enabled {
+                                ui::icon(icons::Check, 9.0, ui::tok("primary-foreground"))
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            }),
+                    ),
+                )
+                .child(
+                    input()
+                        .w(px(190.0))
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .text_color(ui::ink())
+                        .value(key)
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    let list = &mut a.headers;
+                                    if let Some(r) = list.get_mut(index) {
+                                        r.key = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .text_color(ui::ink())
+                        .value(value)
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    let list = &mut a.headers;
+                                    if let Some(r) = list.get_mut(index) {
+                                        r.value = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    input()
+                        .w(px(150.0))
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(11.5))
+                        .text_color(ui::muted())
+                        .value(desc)
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    let list = &mut a.headers;
+                                    if let Some(r) = list.get_mut(index) {
+                                        r.desc = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(view().w(px(24.0)).items_center().child(ui::icon_button(
+                    icons::Close,
+                    "删除这一行",
+                    move || {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                let list = &mut a.headers;
+                                if index < list.len() {
+                                    list.remove(index);
+                                    s.touch();
+                                }
+                            }
+                        });
+                        ctx.bump();
+                    },
+                ))),
+        );
+    }
+    list = list.child(
+        view()
+            .h(px(30.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        let list = &mut a.headers;
+                        list.push(KvRow::empty());
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Plus, 12.0, ui::primary()))
+            .child(
+                text("添加一行")
+                    .text_size(px(12.0))
+                    .text_color(ui::primary()),
+            ),
+    );
+    if window().width.0 < 820.0 {
+        scroll()
+            .horizontal()
+            .child(list.min_w(px(600.0)))
+            .into_element()
+    } else {
+        list.into_element()
+    }
+}
+
+fn request_body(ctx: Ctx, id: Id) -> AnyElement {
+    let api = ctx.state.with(|s| s.ws.api(id).cloned());
+    let Some(api) = api else {
+        return view().into_element();
+    };
+    let mode = api.body_mode;
+    let mut row = view().flex_row().gap(px(4.0));
+    for kind in BodyMode::all() {
+        let selected = mode == kind;
+        row = row.child(
+            view()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    ui::primary().opacity(0.12)
+                } else {
+                    ui::tok("muted")
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            let previous = a.body_mode;
+                            a.body_mode = kind;
+                            if kind.is_form() && a.body_rows.is_empty() && !a.body.trim().is_empty()
+                            {
+                                for line in a.body.lines() {
+                                    let line = line.trim();
+                                    if line.is_empty() || line.starts_with('#') {
+                                        continue;
+                                    }
+                                    let (k, v) = line.split_once('=').unwrap_or((line, ""));
+                                    a.body_rows.push(KvRow::new(k.trim(), v.trim(), ""));
+                                }
+                            }
+                            if kind.is_form() && a.body_rows.is_empty() {
+                                a.body_rows.push(KvRow::empty());
+                            }
+                            if previous.is_form() && !kind.is_form() && a.body.trim().is_empty() {
+                                // Keep the last key/value input visible if
+                                // the person switches to a raw body.
+                                a.body = a
+                                    .body_rows
+                                    .iter()
+                                    .filter(|r| !r.key.trim().is_empty())
+                                    .map(|r| format!("{}={}", r.key, r.value))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                            }
+                            s.touch();
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(
+                    text(kind.label())
+                        .text_size(px(11.0))
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                ),
+        );
+    }
+
+    let content = if mode.is_form() {
+        body_form_editor(ctx, id, &api)
+    } else {
+        body_raw_editor(ctx, id, &api)
+    };
+
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(scroll().horizontal().child(row))
+        .child(content)
+        .into_element()
+}
+
+/// The request-parameter table: name, type, required, example value and
+/// description, matching the columns the original's editor and docs share.
+fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
+    let rows = ctx
+        .state
+        .with(|s| s.ws.api(id).map(|a| a.params.clone()).unwrap_or_default());
+    let mut list = view().flex_col().gap(px(4.0));
+    list = list.child(
+        view()
+            .h(px(26.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(view().w(px(34.0)).child(ui::caption("必填")))
+            .child(view().w(px(176.0)).child(ui::caption("参数名")))
+            .child(view().w(px(110.0)).child(ui::caption("类型")))
+            .child(view().flex_1().child(ui::caption("示例值")))
+            .child(view().w(px(160.0)).child(ui::caption("说明")))
+            .child(view().w(px(24.0))),
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let enabled = row.enabled;
+        let name = row.key.clone();
+        let value = row.value.clone();
+        let desc = row.desc.clone();
+        let kind = row.kind.clone();
+        list = list.child(
+            view()
+                .min_h(px(34.0))
+                .px(px(4.0))
+                .py(px(2.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(view().w(px(34.0)).items_center().child(required_checkbox(
+                    ctx,
+                    enabled,
+                    move || {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.params.get_mut(index) {
+                                    r.enabled = !r.enabled;
+                                    s.touch();
+                                }
+                            }
+                        });
+                        ctx.bump();
+                    },
+                )))
+                .child(
+                    input()
+                        .w(px(176.0))
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder("参数名")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || name.clone())
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.params.get_mut(index) {
+                                        r.key = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(kind_box(
+                    ctx,
+                    &kind,
+                    KindMenu::Row {
+                        api: id,
+                        area: RowArea::Params,
+                        path: vec![index],
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    110.0,
+                ))
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder("示例值")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || value.clone())
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.params.get_mut(index) {
+                                        r.value = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    input()
+                        .w(px(160.0))
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(11.5))
+                        .text_color(ui::muted())
+                        .placeholder("说明")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || desc.clone())
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.params.get_mut(index) {
+                                        r.desc = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(view().w(px(24.0)).items_center().child(ui::icon_button(
+                    icons::Close,
+                    "删除这一行",
+                    move || {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if index < a.params.len() {
+                                    a.params.remove(index);
+                                    s.touch();
+                                }
+                            }
+                        });
+                        ctx.bump();
+                    },
+                ))),
+        );
+    }
+    list = list.child(
+        view()
+            .h(px(30.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        a.params.push(KvRow::empty());
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Plus, 12.0, ui::primary()))
+            .child(
+                text("添加参数")
+                    .text_size(px(12.0))
+                    .text_color(ui::primary()),
+            ),
+    );
+    if window().width.0 < 900.0 {
+        scroll()
+            .horizontal()
+            .child(list.min_w(px(740.0)))
+            .into_element()
+    } else {
+        list.into_element()
+    }
+}
+
+/// A small square tick used for "必填" in the parameter/response tables.
+fn required_checkbox(ctx: Ctx, checked: bool, toggle: impl Fn() + 'static) -> View {
+    let _ = ctx;
+    view()
+        .w(px(15.0))
+        .h(px(15.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .bg(if checked {
+            ui::primary()
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .border(px(1.0))
+        .border_color(if checked {
+            ui::primary()
+        } else {
+            ui::tok("input")
+        })
+        .on_press(toggle)
+        .child(if checked {
+            ui::icon(icons::Check, 9.0, ui::tok("primary-foreground")).into_element()
+        } else {
+            view().into_element()
+        })
+}
+
+/// The chosen file's row: an Upload button, the file name and a clear button.
+/// The full path is stored as the parameter's value so the request can read
+/// the file, while the row only shows its name.
+fn file_value_cell(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>, value: String) -> AnyElement {
+    let picked = !value.trim().is_empty();
+    let name = std::path::Path::new(value.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| value.clone());
+    let clear_path = path.clone();
+    view()
+        .flex_1()
+        .h(px(28.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .rounded(px(5.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .child(
+            view()
+                .h(px(22.0))
+                .px(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .rounded(px(4.0))
+                .border(px(1.0))
+                .border_color(ui::primary().opacity(0.35))
+                .hover(|s| s.bg(ui::primary().opacity(0.08)))
+                .on_press(move || pick_value_file(ctx, id, area, path.clone()))
+                .child(ui::icon(icons::File, 10.0, ui::primary()))
+                .child(text("Upload").text_size(px(10.5)).text_color(ui::primary())),
+        )
+        .child(
+            text(if picked {
+                name
+            } else {
+                "选择文件…".to_string()
+            })
+            .flex_1()
+            .number_of_lines(1)
+            .text_size(px(11.0))
+            .font_family(ui::mono())
+            .text_color(if picked { ui::ink() } else { ui::muted() }),
+        )
+        .when(picked, |v| {
+            v.child(
+                view()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(ui::tok("muted")))
+                    .on_press(move || {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                let rows = match area {
+                                    RowArea::Params => &mut a.params,
+                                    RowArea::Body => &mut a.body_rows,
+                                };
+                                if let Some(r) = row_at_mut(rows, &clear_path) {
+                                    r.value.clear();
+                                    s.touch();
+                                }
+                            }
+                        });
+                        ctx.bump();
+                    })
+                    .child(ui::icon(icons::Close, 9.0, ui::muted())),
+            )
+        })
+        .into_element()
+}
+
+fn pick_value_file(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>) {
+    let picked = request_value_file();
+    Owner::detached().run(|| {
+        spawn(async move {
+            match picked.await {
+                Ok(Some(paths)) => {
+                    let Some(file) = paths.first() else { return };
+                    let text = file.to_string_lossy().to_string();
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            let rows = match area {
+                                RowArea::Params => &mut a.params,
+                                RowArea::Body => &mut a.body_rows,
+                            };
+                            if let Some(r) = row_at_mut(rows, &path) {
+                                r.value = text;
+                                s.touch();
+                            }
+                        }
+                    });
+                    ctx.bump();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    ctx.toast(format!("无法打开文件选择器：{error}"), ToastKind::Error);
+                }
+            }
+        });
+    });
+}
+
+/// Ask the system for a data file used by a form-data parameter. As with the
+/// import picker, the request is built in the press handler and the answer is
+/// awaited on a detached owner so a re-render cannot cancel it.
+fn request_value_file() -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<Vec<std::path::PathBuf>>, String>> + 'static,
+    >,
+> {
+    use nsh_core::file_dialog::OpenDialog;
+    if let Ok(path) = std::env::var("RUSTAPI_PICK_DATA_FILE") {
+        return Box::pin(async move { Ok(Some(vec![std::path::PathBuf::from(path)])) });
+    }
+    let request = OpenDialog::files()
+        .multiple(false)
+        .title("选择要上传的文件")
+        .button_label("选择");
+    Box::pin(pick_paths(request))
+}
+
+/// A body row's value editor, chosen by its type: a file picker for `file`,
+/// a count summary for `array` / `object` (their rows render underneath)
+/// and a plain field for the scalar types.
+fn body_value_cell(ctx: Ctx, id: Id, path: Vec<usize>, row: &KvRow) -> AnyElement {
+    let kind = if row.kind.trim().is_empty() {
+        "string".to_string()
+    } else {
+        row.kind.clone()
+    };
+    let value = row.value.clone();
+    let path_for_edit = path.clone();
+    match kind.as_str() {
+        "file" => file_value_cell(ctx, id, RowArea::Body, path, value),
+        "array" | "object" => {
+            let count = row.children.len();
+            let label = if kind == "array" {
+                format!("{count} 个元素")
+            } else {
+                format!("{count} 个字段")
+            };
+            view()
+                .flex_1()
+                .h(px(28.0))
+                .px(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(5.0))
+                .bg(ui::tok("muted"))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .child(ui::icon(
+                    if kind == "array" {
+                        icons::Sliders
+                    } else {
+                        icons::Layers
+                    },
+                    11.0,
+                    ui::muted(),
+                ))
+                .child(text(label).text_size(px(11.0)).text_color(ui::muted()))
+                .into_element()
+        }
+        _ => input()
+            .flex_1()
+            .h(px(28.0))
+            .px(px(7.0))
+            .rounded(px(5.0))
+            .bg(ui::card())
+            .border(px(1.0))
+            .border_color(ui::line())
+            .text_size(px(11.5))
+            .font_family(ui::mono())
+            .text_color(ui::ink())
+            .placeholder(if kind == "引用模型" {
+                "模型名称"
+            } else {
+                "参数值"
+            })
+            .placeholder_color(ui::muted().light)
+            .value(move || value.clone())
+            .on_change(move |text: &str| {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        if let Some(r) = row_at_mut(&mut a.body_rows, &path_for_edit) {
+                            r.value = text.to_string();
+                            s.touch();
+                        }
+                    }
+                });
+            })
+            .into_element(),
+    }
+}
+
+/// One form-data row plus, for array/object rows, its nested children and
+/// their add button.
+fn body_row_view(
+    ctx: Ctx,
+    id: Id,
+    path: Vec<usize>,
+    row: &KvRow,
+    depth: usize,
+    array_child: bool,
+) -> AnyElement {
+    let enabled = row.enabled;
+    let name = row.key.clone();
+    let desc = row.desc.clone();
+    let kind = row.kind.clone();
+    let index = *path.last().unwrap_or(&0);
+    let path_toggle = path.clone();
+    let path_key = path.clone();
+    let path_desc = path.clone();
+    let path_remove = path.clone();
+    let path_add = path.clone();
+    let is_nested = kind == "array" || kind == "object";
+    let child_kind = kind.clone();
+
+    let mut line = view()
+        .min_h(px(36.0))
+        .pl(px(depth as f32 * 16.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line());
+    line = line.child(
+        view()
+            .w(px(16.0))
+            .items_center()
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        if let Some(r) = row_at_mut(&mut a.body_rows, &path_toggle) {
+                            r.enabled = !r.enabled;
+                            s.touch();
+                        }
+                    }
+                });
+                ctx.bump();
+            })
+            .child(import_checkbox(enabled, false)),
+    );
+    line = line.child(if array_child {
+        view().w(px(188.0)).child(
+            text(format!("[{index}]"))
+                .text_size(px(11.0))
+                .font_family(ui::mono())
+                .text_color(ui::muted()),
+        )
+    } else {
+        view().w(px(188.0)).child(
+            input()
+                .h(px(28.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(11.5))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .placeholder("参数名")
+                .placeholder_color(ui::muted().light)
+                .value(move || name.clone())
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = row_at_mut(&mut a.body_rows, &path_key) {
+                                r.key = text.to_string();
+                                s.touch();
+                            }
+                        }
+                    });
+                }),
+        )
+    });
+    line = line.child(
+        view()
+            .w(px(218.0))
+            .child(body_value_cell(ctx, id, path.clone(), row)),
+    );
+    line = line.child(kind_box(
+        ctx,
+        &kind,
+        KindMenu::Row {
+            api: id,
+            area: RowArea::Body,
+            path: path.clone(),
+            x: 0.0,
+            y: 0.0,
+        },
+        122.0,
+    ));
+    line = line.child(
+        view().flex_1().child(
+            input()
+                .h(px(28.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(11.5))
+                .text_color(ui::ink())
+                .placeholder("说明")
+                .placeholder_color(ui::muted().light)
+                .value(move || desc.clone())
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = row_at_mut(&mut a.body_rows, &path_desc) {
+                                r.desc = text.to_string();
+                                s.touch();
+                            }
+                        }
+                    });
+                }),
+        ),
+    );
+    line = line.child(
+        view()
+            .w(px(24.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        if remove_row_at(&mut a.body_rows, &path_remove) {
+                            s.touch();
+                        }
+                    }
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Trash, 12.0, ui::muted())),
+    );
+
+    let mut col = view().flex_col().child(line);
+    if is_nested {
+        for (child_index, child) in row.children.iter().enumerate() {
+            let mut child_path = path.clone();
+            child_path.push(child_index);
+            col = col.child(body_row_view(
+                ctx,
+                id,
+                child_path,
+                child,
+                depth + 1,
+                child_kind == "array",
+            ));
+        }
+        let add_label = if child_kind == "array" {
+            "添加元素"
+        } else {
+            "添加字段"
+        };
+        col = col.child(
+            view()
+                .pl(px((depth + 1) as f32 * 16.0 + 16.0))
+                .h(px(30.0))
+                .child(
+                    view()
+                        .h(px(26.0))
+                        .px(px(5.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ui::tok("muted")))
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = row_at_mut(&mut a.body_rows, &path_add) {
+                                        r.children.push(KvRow::empty());
+                                        s.touch();
+                                    }
+                                }
+                            });
+                            ctx.bump();
+                        })
+                        .child(ui::icon(icons::Plus, 11.0, ui::primary()))
+                        .child(
+                            text(add_label)
+                                .text_size(px(11.5))
+                                .text_color(ui::primary()),
+                        ),
+                ),
+        );
+    }
+    col.into_element()
+}
+
+/// A body row table with per-row type, matching the original's form-data and
+/// x-www-form-urlencoded editors. Array rows get one dynamic value row per
+/// element; object rows get key/value rows whose value type can change.
+fn body_form_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
+    let mut list = view().flex_col();
+    list = list.child(
+        view()
+            .px(px(6.0))
+            .h(px(27.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .bg(ui::tok("muted"))
+            .child(view().w(px(16.0)))
+            .child(column_label("参数名", 188.0))
+            .child(column_label("参数值", 218.0))
+            .child(column_label("类型", 122.0))
+            .child(
+                text("说明")
+                    .flex_1()
+                    .text_size(px(9.5))
+                    .text_color(ui::muted()),
+            )
+            .child(view().w(px(24.0))),
+    );
+    for (index, row) in api.body_rows.iter().enumerate() {
+        list = list.child(body_row_view(ctx, id, vec![index], row, 0, false));
+    }
+    list = list.child(
+        view()
+            .h(px(30.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        a.body_rows.push(KvRow::empty());
+                    }
+                    s.touch();
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Plus, 12.0, ui::primary()))
+            .child(
+                text("添加参数")
+                    .text_size(px(12.0))
+                    .text_color(ui::primary()),
+            ),
+    );
+    let hint_text = if api.body_mode == BodyMode::Multipart {
+        "form-data：每个参数可以单独选择类型；file 类型选择一个文件后记录完整路径，发送时读取文件；array / object 可以逐项添加值并单独设置类型。"
+    } else {
+        "x-www-form-urlencoded：键值对会编码成 a=1&b=2 发送。"
+    };
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            view()
+                .rounded(px(8.0))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .bg(ui::card())
+                .p(px(4.0))
+                .child(if window().width.0 < 820.0 {
+                    scroll()
+                        .horizontal()
+                        .child(list.min_w(px(680.0)))
+                        .into_element()
+                } else {
+                    list.into_element()
+                }),
+        )
+        .child(ui::hint(hint_text))
+        .into_element()
+}
+
+fn body_raw_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
+    let placeholder = match api.body_mode {
+        BodyMode::Json => "{\n  \"name\": \"Ada\"\n}",
+        BodyMode::Xml => "<user>\n  <name>Ada</name>\n</user>",
+        BodyMode::GraphQL => "query {\n  users { id name }\n}",
+        BodyMode::Binary => "二进制内容以文本形式保存",
+        BodyMode::Msgpack => "msgpack 内容以文本形式保存",
+        _ => "请求体内容…",
+    };
+    let body = api.body.clone();
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui::caption("请求体"))
+                .child(view().flex_1())
+                .child(ui::hint(api.body_mode.content_type())),
+        )
+        .child(
+            input()
+                .multiline(true)
+                .h(px(220.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(12.5))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .placeholder(placeholder)
+                .placeholder_color(ui::muted().light)
+                .value(move || body.clone())
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.body = text.to_string();
+                            s.touch();
+                        }
+                    });
+                }),
+        )
+        .into_element()
+}
+
+fn request_auth(ctx: Ctx, id: Id) -> AnyElement {
+    let auth = ctx
+        .state
+        .with(|s| s.ws.api(id).map(|a| a.auth.clone()).unwrap_or_default());
+    let kinds = [
+        ("无认证", AuthKind::None),
+        ("Bearer", AuthKind::Bearer),
+        ("Basic", AuthKind::Basic),
+        ("API Key", AuthKind::ApiKey),
+    ];
+    let mut row = view().flex_row().gap(px(4.0));
+    for (label, kind) in kinds {
+        let selected = auth.kind == kind;
+        row = row.child(
+            view()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    ui::primary().opacity(0.12)
+                } else {
+                    ui::tok("muted")
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.auth.kind = kind;
+                            s.touch();
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(text(label).text_size(px(11.0)).text_color(if selected {
+                    ui::primary()
+                } else {
+                    ui::muted()
+                })),
+        );
+    }
+    let mut body = view().flex_col().gap(px(10.0)).child(row);
+    match auth.kind {
+        AuthKind::None => {
+            body = body.child(ui::hint("这个接口不发送认证信息。"));
+        }
+        AuthKind::Bearer => {
+            body = body.child(field_input(ctx, id, "Token", AuthField::Token, true));
+        }
+        AuthKind::Basic => {
+            body = body
+                .child(field_input(ctx, id, "用户名", AuthField::Username, false))
+                .child(field_input(ctx, id, "密码", AuthField::Password, true));
+        }
+        AuthKind::ApiKey => {
+            body = body
+                .child(field_input(ctx, id, "Key", AuthField::Key, false))
+                .child(field_input(ctx, id, "Value", AuthField::Value, true));
+        }
+    }
+    body.into_element()
+}
+
+#[derive(Clone, Copy)]
+enum AuthField {
+    Token,
+    Username,
+    Password,
+    Key,
+    Value,
+}
+
+fn field_input(ctx: Ctx, id: Id, label: &'static str, field: AuthField, secret: bool) -> View {
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .child(ui::caption(label))
+        .child(
+            input()
+                .h(px(32.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(12.5))
+                .text_color(ui::ink())
+                .masked(secret)
+                .value(move || {
+                    ctx.rev.get();
+                    ctx.state.with(|s| {
+                        s.ws.api(id)
+                            .map(|a| match field {
+                                AuthField::Token => a.auth.token.clone(),
+                                AuthField::Username => a.auth.username.clone(),
+                                AuthField::Password => a.auth.password.clone(),
+                                AuthField::Key => a.auth.key.clone(),
+                                AuthField::Value => a.auth.value.clone(),
+                            })
+                            .unwrap_or_default()
+                    })
+                })
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            match field {
+                                AuthField::Token => a.auth.token = text.to_string(),
+                                AuthField::Username => a.auth.username = text.to_string(),
+                                AuthField::Password => a.auth.password = text.to_string(),
+                                AuthField::Key => a.auth.key = text.to_string(),
+                                AuthField::Value => a.auth.value = text.to_string(),
+                            }
+                            s.touch();
+                        }
+                    });
+                }),
+        )
+}
+
+fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
+    let api = ctx.state.with(|s| s.ws.api(id).cloned());
+    let Some(api) = api else {
+        return view().into_element();
+    };
+    let mut list = view().flex_col().gap(px(6.0));
+    list = list.child(
+        view()
+            .h(px(28.0))
+            .px(px(10.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(6.0))
+            .bg(ui::tok("muted"))
+            .child(view().w(px(190.0)).child(ui::caption("校验方式")))
+            .child(view().w(px(220.0)).child(ui::caption("目标 / 值")))
+            .child(view().flex_1().child(ui::caption("期望")))
+            .child(view().w(px(110.0)).child(ui::caption("结果"))),
+    );
+    for (index, assertion) in api.tests.iter().enumerate() {
+        let kind = assertion.kind;
+        let target = assertion.target.clone();
+        let expected = assertion.expected.clone();
+        let kind_anchor = element_ref();
+        let open = ctx.assert_open.get() == Some(index);
+        let result = api
+            .last_response
+            .as_ref()
+            .map(|resp| evaluate(assertion, resp));
+        let kind_chip = view()
+            .w(px(190.0))
+            .h(px(30.0))
+            .px(px(9.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .bg(ui::card())
+            .border(px(1.0))
+            .border_color(if open { ui::primary() } else { ui::line() })
+            .element_ref(&kind_anchor)
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.assert_open
+                    .update(|v| *v = if *v == Some(index) { None } else { Some(index) });
+                ctx.bump();
+            })
+            .child(
+                text(kind.label())
+                    .flex_1()
+                    .text_size(px(11.5))
+                    .text_color(ui::ink()),
+            )
+            .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()));
+        list = list.child(
+            view()
+                .p(px(7.0))
+                .rounded(px(8.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(kind_chip)
+                        .child(
+                            input()
+                                .w(px(220.0))
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(ui::card())
+                                .border(px(1.0))
+                                .border_color(ui::line())
+                                .text_size(px(12.0))
+                                .text_color(ui::ink())
+                                .placeholder(kind.hint())
+                                .value(target)
+                                .on_change(move |text: &str| {
+                                    ctx.state.with(|s| {
+                                        if let Some(a) = s.ws.api_mut(id) {
+                                            if let Some(t) = a.tests.get_mut(index) {
+                                                t.target = text.to_string();
+                                                s.touch();
+                                            }
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            input()
+                                .flex_1()
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(ui::card())
+                                .border(px(1.0))
+                                .border_color(ui::line())
+                                .text_size(px(12.0))
+                                .text_color(ui::ink())
+                                .value(expected)
+                                .on_change(move |text: &str| {
+                                    ctx.state.with(|s| {
+                                        if let Some(a) = s.ws.api_mut(id) {
+                                            if let Some(t) = a.tests.get_mut(index) {
+                                                t.expected = text.to_string();
+                                                s.touch();
+                                            }
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(view().w(px(110.0)).child(match result {
+                            Some(r) if r.passed => ui::badge("通过", ui::tok("success")),
+                            Some(_) => ui::badge("失败", ui::tok("destructive")),
+                            None => ui::badge("未运行", ui::muted()),
+                        }))
+                        .child(ui::icon_button(icons::Close, "删除断言", move || {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if index < a.tests.len() {
+                                        a.tests.remove(index);
+                                        s.touch();
+                                    }
+                                }
+                            });
+                            ctx.bump();
+                        })),
+                )
+                .child(when(
+                    move || ctx.assert_open.get() == Some(index),
+                    move || {
+                        vec![
+                            assert_scrim(ctx),
+                            assert_kind_menu(ctx, id, index, &kind_anchor, kind),
+                        ]
+                    },
+                )),
+        );
+    }
+    list = list.child(
+        view()
+            .h(px(32.0))
+            .px(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        a.tests
+                            .push(Assertion::new(AssertKind::StatusEquals, "", "200"));
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Plus, 12.0, ui::primary()))
+            .child(
+                text("添加断言")
+                    .text_size(px(12.0))
+                    .text_color(ui::primary()),
+            ),
+    );
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(ui::hint(
+            "请求发送后，这里会按每条断言校验真实响应。校验方式可以下拉切换。",
+        ))
+        .child(list)
+        .into_element()
+}
+
+fn assert_scrim(ctx: Ctx) -> AnyElement {
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .on_press(move || {
+            ctx.assert_open.set(None);
+            ctx.bump();
+        })
+        .into_element()
+}
+
+fn assert_kind_menu(
+    ctx: Ctx,
+    id: Id,
+    index: usize,
+    anchor: &ElementRef,
+    current: AssertKind,
+) -> AnyElement {
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+    for kind in AssertKind::all() {
+        let selected = kind == current;
+        card = card.child(menu_row(kind.label(), selected, move || {
+            ctx.state.with(|s| {
+                if let Some(a) = s.ws.api_mut(id) {
+                    if let Some(t) = a.tests.get_mut(index) {
+                        t.kind = kind;
+                        s.touch();
+                    }
+                }
+            });
+            ctx.assert_open.set(None);
+            ctx.bump();
+        }));
+    }
+    dropdown_panel(anchor, Align::Start, 230.0, card)
+}
+
+/// One inline run of Markdown: bold, italic, inline code or a link label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdRun {
+    Plain,
+    Bold,
+    Italic,
+    Code,
+    Link,
+    BoldItalic,
+}
+
+/// Split a line of Markdown into styled runs. It is deliberately small: the
+/// person asked for headings, lists, bold, inline code, links and fenced
+/// code to read as formatted text instead of source.
+fn md_runs(line: &str) -> Vec<(String, MdRun)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<(String, MdRun)> = Vec::new();
+    let mut buf = String::new();
+    let mut bold = false;
+    let mut italic = false;
+    fn flush(buf: &mut String, out: &mut Vec<(String, MdRun)>, bold: bool, italic: bool) {
+        if buf.is_empty() {
+            return;
+        }
+        let style = match (bold, italic) {
+            (true, true) => MdRun::BoldItalic,
+            (true, false) => MdRun::Bold,
+            (false, true) => MdRun::Italic,
+            (false, false) => MdRun::Plain,
+        };
+        out.push((std::mem::take(buf), style));
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            flush(&mut buf, &mut out, bold, italic);
+            bold = !bold;
+            i += 2;
+            continue;
+        }
+        if c == '_' && i + 1 < chars.len() && chars[i + 1] == '_' {
+            flush(&mut buf, &mut out, bold, italic);
+            bold = !bold;
+            i += 2;
+            continue;
+        }
+        if c == '*' {
+            flush(&mut buf, &mut out, bold, italic);
+            italic = !italic;
+            i += 1;
+            continue;
+        }
+        if c == '`' {
+            flush(&mut buf, &mut out, bold, italic);
+            let mut code = String::new();
+            i += 1;
+            while i < chars.len() && chars[i] != '`' {
+                code.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            if !code.is_empty() {
+                out.push((code, MdRun::Code));
+            }
+            continue;
+        }
+        if c == '[' {
+            if let Some(close) = chars[i..].iter().position(|x| *x == ']') {
+                let close = i + close;
+                if close + 1 < chars.len() && chars[close + 1] == '(' {
+                    if let Some(end) = chars[close..].iter().position(|x| *x == ')') {
+                        let end = close + end;
+                        flush(&mut buf, &mut out, bold, italic);
+                        let label: String = chars[i + 1..close].iter().collect();
+                        out.push((label, MdRun::Link));
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        buf.push(c);
+        i += 1;
+    }
+    flush(&mut buf, &mut out, bold, italic);
+    out
+}
+
+/// One formatted line, with nested text spans for its runs.
+fn md_text(line: &str, size: f32, color: AdaptiveColor) -> Text {
+    let runs = md_runs(line);
+    let mut out = text("")
+        .text_size(px(size))
+        .text_color(color)
+        .line_height(px(size * 1.65));
+    for (text_value, style) in runs {
+        let span = text(text_value)
+            .text_size(px(size))
+            .text_color(match style {
+                MdRun::Code | MdRun::Link => ui::primary(),
+                _ => color,
+            });
+        let span = if matches!(style, MdRun::Bold | MdRun::BoldItalic) {
+            span.font_weight(FontWeight::BOLD)
+        } else {
+            span
+        };
+        let span = if matches!(style, MdRun::Italic | MdRun::BoldItalic) {
+            span.italic()
+        } else {
+            span
+        };
+        let span = if style == MdRun::Code {
+            span.font_family(ui::mono())
+        } else {
+            span
+        };
+        out = out.child(span);
+    }
+    out
+}
+
+/// Render Markdown as a stack of native blocks. Headings, paragraphs,
+/// bullet and numbered lists, quotes, rules and fenced code are enough for
+/// interface descriptions and Markdown documents in this workspace.
+fn markdown_blocks(markdown: &str) -> Vec<AnyElement> {
+    let normalized = markdown.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut out: Vec<AnyElement> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i];
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            let mut code = String::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                if !code.is_empty() {
+                    code.push('\n');
+                }
+                code.push_str(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            out.push(
+                view()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(ui::tok("muted"))
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .child(
+                        text(code)
+                            .font_family(ui::mono())
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(ui::ink()),
+                    )
+                    .into_element(),
+            );
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|c| *c == '#').count();
+            let heading = trimmed[level..].trim();
+            let size = match level {
+                1 => 21.0,
+                2 => 17.5,
+                3 => 15.5,
+                4 => 14.0,
+                _ => 13.0,
+            };
+            out.push(
+                view()
+                    .w_full()
+                    .pt(px(if level <= 2 { 8.0 } else { 4.0 }))
+                    .child(md_text(heading, size, ui::ink()).font_weight(FontWeight::BOLD))
+                    .into_element(),
+            );
+            i += 1;
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            out.push(ui::divider().into_element());
+            i += 1;
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix('>') {
+            out.push(
+                view()
+                    .w_full()
+                    .pl(px(10.0))
+                    .py(px(2.0))
+                    .border_l(px(2.0))
+                    .border_l_color(ui::primary().opacity(0.5))
+                    .child(md_text(quote.trim(), 12.5, ui::muted()))
+                    .into_element(),
+            );
+            i += 1;
+            continue;
+        }
+        let indent = (line.len() - trimmed.len()) / 2;
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            out.push(
+                view()
+                    .w_full()
+                    .pl(px(indent as f32 * 12.0))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(text("•").text_size(px(12.5)).text_color(ui::primary()))
+                    .child(md_text(item, 12.5, ui::ink()).flex_1().min_w(px(0.0)))
+                    .into_element(),
+            );
+            i += 1;
+            continue;
+        }
+        let ordered = trimmed
+            .find(". ")
+            .filter(|dot| trimmed[..*dot].chars().all(|c| c.is_ascii_digit()));
+        if let Some(dot) = ordered {
+            let number = &trimmed[..dot];
+            let item = &trimmed[dot + 2..];
+            out.push(
+                view()
+                    .w_full()
+                    .pl(px(indent as f32 * 12.0))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(
+                        text(format!("{number}."))
+                            .text_size(px(12.0))
+                            .text_color(ui::muted()),
+                    )
+                    .child(md_text(item, 12.5, ui::ink()).flex_1().min_w(px(0.0)))
+                    .into_element(),
+            );
+            i += 1;
+            continue;
+        }
+        // A paragraph runs until a blank line or another block.
+        let mut paragraph = String::new();
+        while i < lines.len() {
+            let piece = lines[i].trim();
+            if piece.is_empty()
+                || piece.starts_with('#')
+                || piece.starts_with("```")
+                || piece.starts_with("- ")
+                || piece.starts_with("* ")
+                || piece.starts_with("+ ")
+                || piece.starts_with('>')
+            {
+                break;
+            }
+            if !paragraph.is_empty() {
+                paragraph.push(' ');
+            }
+            paragraph.push_str(piece);
+            i += 1;
+        }
+        out.push(md_text(&paragraph, 12.8, ui::ink()).into_element());
+    }
+    out
+}
+
+/// The "返回响应" editor: status, body structure and any number of named
+/// example bodies. This is where the interface's response definition is
+/// actually written, rather than only previewed in the docs.
+fn response_definition_editor(ctx: Ctx, id: Id) -> AnyElement {
+    let responses = ctx.state.with(|s| {
+        s.ws.api(id)
+            .map(|a| a.responses.clone())
+            .unwrap_or_default()
+    });
+    let example_body = ctx.state.with(|s| {
+        s.ws.api(id)
+            .map(|a| {
+                if !a.response_example.trim().is_empty() {
+                    a.response_example.clone()
+                } else {
+                    a.last_response
+                        .as_ref()
+                        .map(|r| r.body.clone())
+                        .unwrap_or_else(|| {
+                            "{\n  \"code\": 0,\n  \"message\": \"ok\"\n}".to_string()
+                        })
+                }
+            })
+            .unwrap_or_default()
+    });
+    let mut col = view().flex_col().gap(px(12.0));
+    col = col.child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        text("返回响应")
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::hint(
+                        "定义状态码、响应头的格式、返回结构，并为同一个响应保存多组示例数据。",
+                    )),
+            )
+            .child(view().flex_1())
+            .child(ui::outline_button("从当前示例生成", move || {
+                let body = ctx.state.with(|s| {
+                    s.ws.api(id)
+                        .map(|a| {
+                            if !a.response_example.trim().is_empty() {
+                                a.response_example.clone()
+                            } else {
+                                a.last_response
+                                    .as_ref()
+                                    .map(|r| r.body.clone())
+                                    .unwrap_or_default()
+                            }
+                        })
+                        .unwrap_or_default()
+                });
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        a.responses = vec![ResponseDefinition::seeded(200, "成功响应", &body)];
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            }))
+            .child(ui::primary_button("添加响应", move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        let response = ResponseDefinition::new(
+                            200,
+                            &format!("响应 {}", a.responses.len() + 1),
+                        );
+                        a.responses.push(response);
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            })),
+    );
+    if responses.is_empty() {
+        col = col.child(
+            view()
+                .p(px(16.0))
+                .rounded(px(9.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text("还没有定义返回响应")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(ui::hint(
+                    "点「从当前示例生成」会按接口已有的示例响应创建 200 响应、字段结构和第一组示例数据；也可以从空白响应开始添加。",
+                )),
+        );
+    }
+    for (index, response) in responses.iter().enumerate() {
+        col = col.child(response_card(ctx, id, index, response, &example_body));
+    }
+    col.into_element()
+}
+
+fn response_card(
+    ctx: Ctx,
+    id: Id,
+    response_index: usize,
+    response: &ResponseDefinition,
+    fallback_body: &str,
+) -> AnyElement {
+    let status = response.status.to_string();
+    let name = response.name.clone();
+    let content_type = response.content_type.clone();
+    let fields = response.fields.clone();
+    let examples = response.examples.clone();
+    let selected = response
+        .selected_example
+        .min(examples.len().saturating_sub(1));
+    let body = response.selected_body().to_string();
+    let from_body = if body.trim().is_empty() {
+        fallback_body.to_string()
+    } else {
+        body.clone()
+    };
+    let mut card = view()
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col();
+
+    // Status, response name and content type.
+    card = card.child(
+        view()
+            .p(px(10.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .border_b(px(1.0))
+            .border_b_color(ui::line())
+            .child(
+                view().w(px(62.0)).child(
+                    input()
+                        .h(px(28.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .bg(ui::tok("muted"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(ui::mono())
+                        .text_color(ui::tok("success"))
+                        .value(move || status.clone())
+                        .on_change(move |text: &str| {
+                            if let Ok(code) = text.trim().parse::<u16>() {
+                                ctx.state.with(|s| {
+                                    if let Some(a) = s.ws.api_mut(id) {
+                                        if let Some(r) = a.responses.get_mut(response_index) {
+                                            r.status = code;
+                                            s.touch();
+                                        }
+                                    }
+                                });
+                            }
+                        }),
+                ),
+            )
+            .child(
+                input()
+                    .w(px(190.0))
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.0))
+                    .text_color(ui::ink())
+                    .placeholder("响应名称")
+                    .value(move || name.clone())
+                    .on_change(move |text: &str| {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    r.name = text.to_string();
+                                    s.touch();
+                                }
+                            }
+                        });
+                    }),
+            )
+            .child(
+                input()
+                    .w(px(210.0))
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(11.5))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted())
+                    .placeholder("application/json")
+                    .value(move || content_type.clone())
+                    .on_change(move |text: &str| {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    r.content_type = text.to_string();
+                                    s.touch();
+                                }
+                            }
+                        });
+                    }),
+            )
+            .child(view().flex_1())
+            .child(ui::icon_button(
+                icons::Trash,
+                "删除这个响应",
+                move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if response_index < a.responses.len() {
+                                a.responses.remove(response_index);
+                                s.touch();
+                            }
+                        }
+                    });
+                    ctx.bump();
+                },
+            )),
+    );
+
+    // Body structure.
+    let mut fields_col = view().flex_col().gap(px(4.0));
+    fields_col = fields_col.child(
+        view()
+            .h(px(30.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(ui::icon(icons::Layers, 12.0, ui::primary()))
+            .child(
+                text("根节点")
+                    .text_size(px(11.5))
+                    .font_family(ui::mono())
+                    .text_color(ui::ink()),
+            )
+            .child(ui::badge("Object", ui::muted()))
+            .child(view().flex_1())
+            .child(ui::hint(format!("{} 个字段", fields.len()))),
+    );
+    fields_col = fields_col.child(
+        view()
+            .h(px(26.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(view().w(px(34.0)).child(ui::caption("必填")))
+            .child(view().w(px(176.0)).child(ui::caption("字段名")))
+            .child(view().w(px(108.0)).child(ui::caption("类型")))
+            .child(view().flex_1().child(ui::caption("示例值")))
+            .child(view().w(px(170.0)).child(ui::caption("说明")))
+            .child(view().w(px(24.0))),
+    );
+    if fields.is_empty() {
+        fields_col = fields_col.child(view().px(px(6.0)).py(px(8.0)).child(ui::hint(
+            "还没有返回字段，可以手动添加，或用下面的示例生成结构。",
+        )));
+    }
+    for (field_index, field) in fields.iter().enumerate() {
+        fields_col = fields_col.child(response_field_row(
+            ctx,
+            id,
+            response_index,
+            vec![field_index],
+            field,
+            0,
+            false,
+        ));
+    }
+    fields_col = fields_col.child(
+        view()
+            .h(px(30.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        if let Some(r) = a.responses.get_mut(response_index) {
+                            r.fields.push(ResponseField::new("", "string"));
+                            s.touch();
+                        }
+                    }
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Plus, 12.0, ui::primary()))
+            .child(
+                text("添加字段")
+                    .text_size(px(12.0))
+                    .text_color(ui::primary()),
+            ),
+    );
+    card = card.child(
+        view()
+            .p(px(10.0))
+            .flex_col()
+            .gap(px(5.0))
+            .border_b(px(1.0))
+            .border_b_color(ui::line())
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::caption("Body 返回结构"))
+                    .child(view().flex_1())
+                    .child(ui::outline_button("用示例生成结构", move || {
+                        let body = ctx.state.with(|s| {
+                            s.ws.api(id)
+                                .and_then(|a| a.responses.get(response_index))
+                                .map(|r| r.selected_body().to_string())
+                                .unwrap_or_default()
+                        });
+                        if body.trim().is_empty() {
+                            return;
+                        }
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    r.fields = fields_from_json(&body);
+                                    s.touch();
+                                }
+                            }
+                        });
+                        ctx.bump();
+                    })),
+            )
+            .child(fields_col),
+    );
+
+    // Named example bodies.
+    let mut example_tabs = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+    for (example_index, example) in examples.iter().enumerate() {
+        let selected_here = example_index == selected;
+        let label = if example.name.trim().is_empty() {
+            format!("示例 {}", example_index + 1)
+        } else {
+            example.name.clone()
+        };
+        example_tabs = example_tabs.child(
+            view()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if selected_here {
+                    ui::primary().opacity(0.12)
+                } else {
+                    ui::tok("muted")
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = a.responses.get_mut(response_index) {
+                                r.selected_example = example_index;
+                                s.touch();
+                            }
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(
+                    text(label)
+                        .text_size(px(11.0))
+                        .text_color(if selected_here {
+                            ui::primary()
+                        } else {
+                            ui::muted()
+                        }),
+                ),
+        );
+    }
+    example_tabs = example_tabs.child(
+        view()
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        if let Some(r) = a.responses.get_mut(response_index) {
+                            let body = if r.selected_body().trim().is_empty() {
+                                "{\n  \n}".to_string()
+                            } else {
+                                r.selected_body().to_string()
+                            };
+                            let name = format!("示例 {}", r.examples.len() + 1);
+                            r.examples.push(ResponseExample::new(&name, &body));
+                            r.selected_example = r.examples.len() - 1;
+                            s.touch();
+                        }
+                    }
+                });
+                ctx.bump();
+            })
+            .child(
+                text("+ 新建示例")
+                    .text_size(px(11.0))
+                    .text_color(ui::primary()),
+            ),
+    );
+    let selected_name = examples
+        .get(selected)
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    let body_for_edit = body.clone();
+    let has_example = !examples.is_empty();
+    let mut example_section = view().p(px(10.0)).flex_col().gap(px(7.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(ui::caption("示例数据"))
+            .child(ui::hint("可以保存多组示例，调试和文档会一起使用"))
+            .child(view().flex_1()),
+    );
+    example_section = example_section.child(example_tabs);
+    if has_example {
+        example_section = example_section
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        input()
+                            .w(px(200.0))
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .bg(ui::card())
+                            .border(px(1.0))
+                            .border_color(ui::line())
+                            .text_size(px(11.5))
+                            .text_color(ui::ink())
+                            .placeholder("示例名称")
+                            .value(move || selected_name.clone())
+                            .on_change(move |text: &str| {
+                                ctx.state.with(|s| {
+                                    if let Some(a) = s.ws.api_mut(id) {
+                                        if let Some(r) = a.responses.get_mut(response_index) {
+                                            if let Some(e) = r.examples.get_mut(r.selected_example)
+                                            {
+                                                e.name = text.to_string();
+                                                s.touch();
+                                            }
+                                        }
+                                    }
+                                });
+                            }),
+                    )
+                    .child(ui::outline_button("使用当前响应", {
+                        let body = from_body.clone();
+                        move || {
+                            let body = body.clone();
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        let name = format!("示例 {}", r.examples.len() + 1);
+                                        r.examples.push(ResponseExample::new(&name, &body));
+                                        r.selected_example = r.examples.len() - 1;
+                                        s.touch();
+                                    }
+                                }
+                            });
+                            ctx.bump();
+                        }
+                    }))
+                    .child(view().flex_1())
+                    .child(ui::icon_button(
+                        icons::Trash,
+                        "删除这组示例",
+                        move || {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        if r.examples.len() > 1
+                                            && r.selected_example < r.examples.len()
+                                        {
+                                            r.examples.remove(r.selected_example);
+                                            r.selected_example =
+                                                r.selected_example.min(r.examples.len() - 1);
+                                            s.touch();
+                                        }
+                                    }
+                                }
+                            });
+                            ctx.bump();
+                        },
+                    )),
+            )
+            .child(
+                input()
+                    .multiline(true)
+                    .h(px(190.0))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(ui::tok("muted"))
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.0))
+                    .font_family(ui::mono())
+                    .text_color(ui::ink())
+                    .placeholder("{\n  \"code\": 0\n}")
+                    .placeholder_color(ui::muted().light)
+                    .value(move || body_for_edit.clone())
+                    .on_change(move |text: &str| {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    if let Some(e) = r.examples.get_mut(r.selected_example) {
+                                        e.body = text.to_string();
+                                    }
+                                    if response_index == 0 {
+                                        a.response_example = text.to_string();
+                                        a.mock_body = text.to_string();
+                                    }
+                                    s.touch();
+                                }
+                            }
+                        });
+                    }),
+            );
+    } else {
+        example_section = example_section.child(
+            view()
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .bg(ui::tok("muted"))
+                .child(ui::hint(
+                    "还没有示例数据。新建一组，或点“使用当前响应”把调试得到的响应存进来。",
+                )),
+        );
+    }
+    card = card.child(example_section);
+    card.into_element()
+}
+
+fn response_field_row(
+    ctx: Ctx,
+    id: Id,
+    response_index: usize,
+    path: Vec<usize>,
+    field: &ResponseField,
+    depth: usize,
+    array_child: bool,
+) -> AnyElement {
+    let required = field.required;
+    let name = field.name.clone();
+    let example = field.example.clone();
+    let desc = field.description.clone();
+    let kind = field.kind.clone();
+    let index = *path.last().unwrap_or(&0);
+    let path_required = path.clone();
+    let path_name = path.clone();
+    let path_example = path.clone();
+    let path_desc = path.clone();
+    let path_remove = path.clone();
+    let path_add = path.clone();
+    let nested = kind == "array" || kind == "object";
+    let child_kind = kind.clone();
+
+    let mut line = view()
+        .min_h(px(34.0))
+        .pl(px(depth as f32 * 16.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line());
+    line = line.child(view().w(px(34.0)).items_center().child(required_checkbox(
+        ctx,
+        required,
+        move || {
+            ctx.state.with(|s| {
+                if let Some(a) = s.ws.api_mut(id) {
+                    if let Some(r) = a.responses.get_mut(response_index) {
+                        if let Some(f) = response_field_at_mut(&mut r.fields, &path_required) {
+                            f.required = !f.required;
+                            s.touch();
+                        }
+                    }
+                }
+            });
+            ctx.bump();
+        },
+    )));
+    line = line.child(if array_child {
+        view().w(px(176.0)).child(
+            text(format!("[{index}]"))
+                .text_size(px(11.0))
+                .font_family(ui::mono())
+                .text_color(ui::muted()),
+        )
+    } else {
+        view().w(px(176.0)).child(
+            input()
+                .h(px(28.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(11.5))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .placeholder("字段名")
+                .placeholder_color(ui::muted().light)
+                .value(move || name.clone())
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = a.responses.get_mut(response_index) {
+                                if let Some(f) = response_field_at_mut(&mut r.fields, &path_name) {
+                                    f.name = text.to_string();
+                                    s.touch();
+                                }
+                            }
+                        }
+                    });
+                }),
+        )
+    });
+    line = line.child(kind_box(
+        ctx,
+        &kind,
+        KindMenu::Response {
+            api: id,
+            response: response_index,
+            path: path.clone(),
+            x: 0.0,
+            y: 0.0,
+        },
+        108.0,
+    ));
+    line = line.child(
+        view().flex_1().child(
+            input()
+                .h(px(28.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(11.5))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .placeholder("示例值")
+                .placeholder_color(ui::muted().light)
+                .value(move || example.clone())
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = a.responses.get_mut(response_index) {
+                                if let Some(f) = response_field_at_mut(&mut r.fields, &path_example)
+                                {
+                                    f.example = text.to_string();
+                                    s.touch();
+                                }
+                            }
+                        }
+                    });
+                }),
+        ),
+    );
+    line = line.child(
+        view().w(px(170.0)).child(
+            input()
+                .h(px(28.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(11.5))
+                .text_color(ui::muted())
+                .placeholder("说明")
+                .placeholder_color(ui::muted().light)
+                .value(move || desc.clone())
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = a.responses.get_mut(response_index) {
+                                if let Some(f) = response_field_at_mut(&mut r.fields, &path_desc) {
+                                    f.description = text.to_string();
+                                    s.touch();
+                                }
+                            }
+                        }
+                    });
+                }),
+        ),
+    );
+    line = line.child(
+        view()
+            .w(px(24.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        if let Some(r) = a.responses.get_mut(response_index) {
+                            if remove_response_field(&mut r.fields, &path_remove) {
+                                s.touch();
+                            }
+                        }
+                    }
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Trash, 12.0, ui::muted())),
+    );
+
+    let mut col = view().flex_col().child(line);
+    if nested {
+        for (child_index, child) in field.children.iter().enumerate() {
+            let mut child_path = path.clone();
+            child_path.push(child_index);
+            col = col.child(response_field_row(
+                ctx,
+                id,
+                response_index,
+                child_path,
+                child,
+                depth + 1,
+                child_kind == "array",
+            ));
+        }
+        let add_label = if child_kind == "array" {
+            "添加数组元素"
+        } else {
+            "添加子字段"
+        };
+        col = col.child(
+            view()
+                .pl(px((depth + 1) as f32 * 16.0 + 34.0))
+                .h(px(28.0))
+                .child(
+                    view()
+                        .h(px(24.0))
+                        .px(px(5.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(ui::tok("muted")))
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        if let Some(f) =
+                                            response_field_at_mut(&mut r.fields, &path_add)
+                                        {
+                                            f.children.push(ResponseField::new("", "string"));
+                                            s.touch();
+                                        }
+                                    }
+                                }
+                            });
+                            ctx.bump();
+                        })
+                        .child(ui::icon(icons::Plus, 10.0, ui::primary()))
+                        .child(
+                            text(add_label)
+                                .text_size(px(10.5))
+                                .text_color(ui::primary()),
+                        ),
+                ),
+        );
+    }
+    col.into_element()
+}
+
+/// The response definitions a docs page should show. Older interfaces have
+/// only an example string, so a 200 response and its fields are derived from
+/// it without changing the stored data.
+fn effective_responses(api: &ApiDef) -> Vec<ResponseDefinition> {
+    if !api.responses.is_empty() {
+        return api.responses.clone();
+    }
+    let body = if !api.response_example.trim().is_empty() {
+        api.response_example.clone()
+    } else {
+        api.last_response
+            .as_ref()
+            .map(|r| r.body.clone())
+            .unwrap_or_else(|| "{\n  \"code\": 0,\n  \"message\": \"ok\"\n}".to_string())
+    };
+    let status = api.last_response.as_ref().map(|r| r.status).unwrap_or(200);
+    vec![ResponseDefinition::seeded(status, "成功响应", &body)]
+}
+
+fn flatten_response_fields(
+    fields: &[ResponseField],
+    depth: usize,
+    out: &mut Vec<(usize, String, String, bool, String, String)>,
+) {
+    for field in fields {
+        out.push((
+            depth,
+            field.name.clone(),
+            field.kind.clone(),
+            field.required,
+            field.example.clone(),
+            field.description.clone(),
+        ));
+        flatten_response_fields(&field.children, depth + 1, out);
+    }
+}
+
+fn flatten_kv_rows(
+    rows: &[KvRow],
+    depth: usize,
+    out: &mut Vec<(usize, String, String, bool, String, String)>,
+) {
+    for row in rows {
+        out.push((
+            depth,
+            row.key.clone(),
+            row.kind.clone(),
+            row.enabled,
+            row.value.clone(),
+            row.desc.clone(),
+        ));
+        flatten_kv_rows(&row.children, depth + 1, out);
+    }
+}
+
+/// The rendered documentation view: what the interface is, what it takes
+/// and what it returns. This is Apifox's "文档" preview.
+fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let description = if api.description.trim().is_empty() {
+        "暂无接口说明。切换到「编辑」补充接口用途、参数和返回值。".to_string()
+    } else {
+        api.description.clone()
+    };
+    let rendered_description = markdown_blocks(&description);
+    let prefix = ctx.state.with(|s| {
+        s.ws.active_environment()
+            .map(|e| e.base_url().to_string())
+            .unwrap_or_default()
+    });
+    let parts = split_prefixed_url(&api.url, &prefix);
+    // The docs preview is read-only: it shows the path as text, never an
+    // editable address field. Editing is done on the 编辑 page.
+    let path_display = if api.kind == ApiKind::WebSocket {
+        resolve_prefixed_url(&api.url, &prefix)
+    } else if parts.path.trim().is_empty() {
+        "/".to_string()
+    } else {
+        parts.path.clone()
+    };
+    let folder_name = ctx.state.with(|s| {
+        s.ws.folder(api.folder)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "未分组".to_string())
+    });
+    let updated = ctx.state.with(|s| {
+        if s.last_saved.trim().is_empty() {
+            "刚刚".to_string()
+        } else {
+            s.last_saved.clone()
+        }
+    });
+
+    let mut col = view().flex_col().gap(px(16.0)).max_w(px(980.0));
+
+    col = col.child(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(api.name.clone())
+                            .flex_1()
+                            .number_of_lines(1)
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::outline_button("编辑接口", move || {
+                        ctx.api_mode.set(ApiMode::Edit);
+                        ctx.state.with(|s| s.api_mode = ApiMode::Edit);
+                        ctx.bump();
+                    }))
+                    .child(ui::outline_button("去调试", move || {
+                        ctx.api_mode.set(ApiMode::Run);
+                        ctx.state.with(|s| s.api_mode = ApiMode::Run);
+                        ctx.bump();
+                    })),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(ui::method_tag(&api.method))
+                    .child(
+                        text(path_display)
+                            .text_size(px(13.0))
+                            .font_family(ui::mono())
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::badge("已发布", ui::tok("success")))
+                    .child(ui::badge("共享", ui::tok("info"))),
+            )
+            .child(ui::divider())
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(28.0))
+                    .child(doc_meta_item("创建者", "本地用户".to_string()))
+                    .child(doc_meta_item("责任人", "未设置".to_string()))
+                    .child(doc_meta_item("创建时间", "本地创建".to_string()))
+                    .child(doc_meta_item("修改时间", updated))
+                    .child(doc_meta_item("修改者", "本地用户".to_string()))
+                    .child(doc_meta_item("目录", folder_name)),
+            )
+            .when(!api.cases.is_empty() || !api.tests.is_empty(), |v| {
+                let mut meta = view().flex_row().items_center().gap(px(8.0));
+                if !api.tests.is_empty() {
+                    meta = meta.child(ui::badge(
+                        format!("{} 条断言", api.tests.len()),
+                        ui::primary(),
+                    ));
+                }
+                if !api.cases.is_empty() {
+                    meta = meta.child(ui::badge(
+                        format!("{} 个测试用例", api.cases.len()),
+                        ui::tok("info"),
+                    ));
+                }
+                if api.mock_enabled {
+                    meta = meta.child(ui::badge("Mock 已启用", ui::tok("success")));
+                }
+                v.child(meta)
+            }),
+    );
+    col = col.child(
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(5.0))
+            .child(doc_section_heading("接口说明"))
+            .children(rendered_description),
+    );
+
+    // The docs page shows the interface's Mock address too, exactly where
+    // Apifox puts it: between 接口说明 and 请求参数.
+    let mock_url = ctx
+        .state
+        .with(|s| s.ws.api(id).map(|a| s.mock_url(a)).unwrap_or_default());
+    col = col.child(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(doc_section_heading("Mock"))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(ui::tok("muted"))
+                    .w(px(210.0))
+                    .child(segmented_label("本地", true))
+                    .child(segmented_label("云端", false))
+                    .child(segmented_label("自托管", false)),
+            )
+            .child(plain_table(
+                vec![
+                    ("名称", Some(150.0)),
+                    ("来源", Some(130.0)),
+                    ("URL/参数", None),
+                ],
+                vec![vec![
+                    format!("{} 成功", api.mock_status),
+                    "接口响应".to_string(),
+                    mock_url.clone(),
+                ]],
+                "还没有 Mock 地址",
+                Some(2),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("复制链接", {
+                        let mock_url = mock_url.clone();
+                        move || {
+                            let _ = set_clipboard(mock_url.clone());
+                            ctx.toast("Mock 链接已复制", ToastKind::Success);
+                        }
+                    }))
+                    .child(ui::outline_button("打开链接", {
+                        let mock_url = mock_url.clone();
+                        move || {
+                            let _ = open_url(mock_url.clone());
+                        }
+                    }))
+                    .child(ui::hint("打开地址即可返回这里的 Mock 响应")),
+            ),
+    );
+
+    let params: Vec<Vec<String>> = api
+        .params
+        .iter()
+        .filter(|r| !r.key.trim().is_empty())
+        .map(|r| {
+            vec![
+                r.key.clone(),
+                if r.kind.trim().is_empty() {
+                    "string".to_string()
+                } else {
+                    r.kind.clone()
+                },
+                if r.required { "是" } else { "否" }.to_string(),
+                if r.value.is_empty() {
+                    "—".to_string()
+                } else {
+                    r.value.clone()
+                },
+                if r.desc.is_empty() {
+                    "—".to_string()
+                } else {
+                    r.desc.clone()
+                },
+            ]
+        })
+        .collect();
+    col = col.child(doc_table(
+        "请求参数",
+        "query / path",
+        vec![
+            ("参数名", Some(190.0)),
+            ("类型", Some(72.0)),
+            ("必填", Some(58.0)),
+            ("示例", Some(190.0)),
+            ("说明", None),
+        ],
+        params,
+        "这个接口没有请求参数",
+    ));
+
+    let headers: Vec<Vec<String>> = api
+        .headers
+        .iter()
+        .filter(|r| !r.key.trim().is_empty())
+        .map(|r| {
+            vec![
+                r.key.clone(),
+                r.value.clone(),
+                if r.desc.is_empty() {
+                    "—".to_string()
+                } else {
+                    r.desc.clone()
+                },
+            ]
+        })
+        .collect();
+    col = col.child(doc_table(
+        "请求头",
+        "headers",
+        vec![
+            ("名称", Some(190.0)),
+            ("示例值", Some(260.0)),
+            ("说明", None),
+        ],
+        headers,
+        "没有额外的请求头",
+    ));
+
+    let doc_body: AnyElement = if api.body_mode == BodyMode::None {
+        ui::hint("该接口没有请求体").into_element()
+    } else if api.body_mode.is_form() && !api.body_rows.is_empty() {
+        let mut rows: Vec<(usize, String, String, bool, String, String)> = Vec::new();
+        flatten_kv_rows(&api.body_rows, 0, &mut rows);
+        let mut table = view().flex_col();
+        table = table.child(
+            view()
+                .h(px(27.0))
+                .px(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .bg(ui::tok("muted"))
+                .child(view().flex_1().child(ui::caption("参数名")))
+                .child(view().w(px(92.0)).child(ui::caption("类型")))
+                .child(view().w(px(54.0)).child(ui::caption("启用")))
+                .child(view().w(px(180.0)).child(ui::caption("示例值")))
+                .child(view().w(px(140.0)).child(ui::caption("说明"))),
+        );
+        for (depth, name, kind, required, example, description) in rows {
+            table = table.child(
+                view()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_b(px(1.0))
+                    .border_b_color(ui::line())
+                    .child(
+                        view().flex_1().pl(px(depth as f32 * 16.0)).child(
+                            text(name)
+                                .text_size(px(11.5))
+                                .font_family(ui::mono())
+                                .text_color(ui::ink()),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .w(px(92.0))
+                            .child(text(kind).text_size(px(11.0)).text_color(ui::primary())),
+                    )
+                    .child(
+                        view().w(px(54.0)).child(
+                            text(if required { "是" } else { "否" })
+                                .text_size(px(11.0))
+                                .text_color(ui::muted()),
+                        ),
+                    )
+                    .child(
+                        view().w(px(180.0)).child(
+                            text(if example.is_empty() {
+                                "—".to_string()
+                            } else {
+                                example
+                            })
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .font_family(ui::mono())
+                            .text_color(ui::muted()),
+                        ),
+                    )
+                    .child(
+                        view().w(px(140.0)).child(
+                            text(if description.is_empty() {
+                                "—".to_string()
+                            } else {
+                                description
+                            })
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .text_color(ui::muted()),
+                        ),
+                    ),
+            );
+        }
+        view()
+            .rounded(px(7.0))
+            .border(px(1.0))
+            .border_color(ui::line())
+            .child(table)
+            .into_element()
+    } else if api.body.trim().is_empty() {
+        ui::hint("请求体还是空的").into_element()
+    } else if serde_json::from_str::<serde_json::Value>(&api.body).is_ok() {
+        json_view(&api.body).into_element()
+    } else {
+        text(api.body.clone())
+            .text_size(px(12.0))
+            .font_family(ui::mono())
+            .text_color(ui::ink())
+            .into_element()
+    };
+
+    col = col.child(
+        view()
+            .rounded(px(10.0))
+            .bg(ui::card())
+            .border(px(1.0))
+            .border_color(ui::line())
+            .flex_col()
+            .child(
+                view()
+                    .h(px(36.0))
+                    .px(px(12.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .border_b(px(1.0))
+                    .border_b_color(ui::line())
+                    .child(
+                        text("请求体")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::badge(api.body_mode.label(), ui::muted())),
+            )
+            .child(view().p(px(12.0)).child(doc_body)),
+    );
+
+    let responses = effective_responses(&api);
+    for (response_index, response) in responses.iter().enumerate() {
+        let status = response.status;
+        let content_type = response.content_type.clone();
+        let response_name = if response.name.trim().is_empty() {
+            "响应".to_string()
+        } else {
+            response.name.clone()
+        };
+        let selected = response
+            .selected_example
+            .min(response.examples.len().saturating_sub(1));
+        let body = response.selected_body().to_string();
+        let mut fields: Vec<(usize, String, String, bool, String, String)> = Vec::new();
+        flatten_response_fields(&response.fields, 0, &mut fields);
+        let field_count = fields.len();
+        let mut field_rows = view().flex_col();
+        field_rows = field_rows.child(
+            view()
+                .h(px(30.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui::icon(icons::Layers, 12.0, ui::primary()))
+                .child(
+                    text("根节点")
+                        .text_size(px(11.5))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                )
+                .child(ui::badge("Object", ui::muted()))
+                .child(view().flex_1())
+                .child(ui::hint(format!("{field_count} 个字段"))),
+        );
+        field_rows = field_rows.child(
+            view()
+                .h(px(27.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .bg(ui::tok("muted"))
+                .child(view().flex_1().child(ui::caption("字段名")))
+                .child(view().w(px(82.0)).child(ui::caption("类型")))
+                .child(view().w(px(54.0)).child(ui::caption("必填")))
+                .child(view().w(px(150.0)).child(ui::caption("示例值")))
+                .child(view().w(px(150.0)).child(ui::caption("说明"))),
+        );
+        if fields.is_empty() {
+            field_rows = field_rows.child(view().px(px(10.0)).py(px(9.0)).child(ui::hint(
+                "还没有定义返回结构。到「编辑 → 返回响应」里添加字段或按示例生成。",
+            )));
+        }
+        for (depth, name, kind, required, example, description) in fields {
+            field_rows = field_rows.child(
+                view()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_b(px(1.0))
+                    .border_b_color(ui::line())
+                    .child(
+                        view().flex_1().pl(px(depth as f32 * 16.0)).child(
+                            text(name)
+                                .text_size(px(11.5))
+                                .font_family(ui::mono())
+                                .text_color(ui::ink()),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .w(px(82.0))
+                            .child(text(kind).text_size(px(11.0)).text_color(ui::primary())),
+                    )
+                    .child(
+                        view().w(px(54.0)).child(
+                            text(if required { "是" } else { "否" })
+                                .text_size(px(11.0))
+                                .text_color(ui::muted()),
+                        ),
+                    )
+                    .child(
+                        view().w(px(150.0)).child(
+                            text(if example.is_empty() {
+                                "—".to_string()
+                            } else {
+                                example
+                            })
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .font_family(ui::mono())
+                            .text_color(ui::muted()),
+                        ),
+                    )
+                    .child(
+                        view().w(px(150.0)).child(
+                            text(if description.is_empty() {
+                                "—".to_string()
+                            } else {
+                                description
+                            })
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .text_color(ui::muted()),
+                        ),
+                    ),
+            );
+        }
+
+        let mut example_row = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+        if !api.responses.is_empty() && response.examples.len() > 1 {
+            for (example_index, example) in response.examples.iter().enumerate() {
+                let label = if example.name.trim().is_empty() {
+                    format!("示例 {}", example_index + 1)
+                } else {
+                    example.name.clone()
+                };
+                let selected_here = example_index == selected;
+                example_row = example_row.child(
+                    view()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(if selected_here {
+                            ui::primary().opacity(0.12)
+                        } else {
+                            ui::tok("muted")
+                        })
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        r.selected_example = example_index;
+                                        s.touch();
+                                    }
+                                }
+                            });
+                            ctx.bump();
+                        })
+                        .child(
+                            text(label)
+                                .text_size(px(10.5))
+                                .text_color(if selected_here {
+                                    ui::primary()
+                                } else {
+                                    ui::muted()
+                                }),
+                        ),
+                );
+            }
+        }
+        if response.examples.len() > 1 {
+            example_row =
+                example_row.child(ui::hint(format!("共 {} 组示例", response.examples.len())));
+        }
+        col = col.child(
+            view()
+                .rounded(px(10.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .flex_col()
+                .child(
+                    view()
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .border_b(px(1.0))
+                        .border_b_color(ui::line())
+                        .child(
+                            text("返回响应")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(ui::badge(
+                            status.to_string(),
+                            if status < 400 {
+                                ui::tok("success")
+                            } else {
+                                ui::tok("destructive")
+                            },
+                        ))
+                        .child(
+                            text(response_name)
+                                .text_size(px(11.5))
+                                .text_color(ui::muted()),
+                        )
+                        .child(ui::badge(content_type, ui::muted()))
+                        .child(view().flex_1())
+                        .child(ui::hint(format!("{field_count} 个字段"))),
+                )
+                .child(
+                    view()
+                        .p(px(10.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(ui::caption("Body 返回结构"))
+                                .child(view().flex_1())
+                                .child(ui::outline_button("编辑结构", move || {
+                                    ctx.editor_tab.set(EditorTab::Response);
+                                    ctx.state.with(|s| s.editor_tab = EditorTab::Response);
+                                    ctx.api_mode.set(ApiMode::Edit);
+                                    ctx.state.with(|s| s.api_mode = ApiMode::Edit);
+                                    ctx.bump();
+                                })),
+                        )
+                        .child(
+                            view()
+                                .rounded(px(7.0))
+                                .border(px(1.0))
+                                .border_color(ui::line())
+                                .child(field_rows),
+                        ),
+                )
+                .child(
+                    view()
+                        .p(px(10.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(ui::caption("示例数据"))
+                                .child(example_row)
+                                .child(view().flex_1()),
+                        )
+                        .child(if body.trim().is_empty() {
+                            ui::hint("这组示例还是空的。").into_element()
+                        } else if serde_json::from_str::<serde_json::Value>(&body).is_ok() {
+                            json_view(&body).into_element()
+                        } else {
+                            text(body)
+                                .text_size(px(12.0))
+                                .font_family(ui::mono())
+                                .text_color(ui::ink())
+                                .into_element()
+                        }),
+                ),
+        );
+    }
+
+    if !api.tests.is_empty() {
+        let mut list = view().flex_col().gap(px(4.0));
+        for assertion in &api.tests {
+            list = list.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::dot(ui::primary()))
+                    .child(
+                        text(assertion.kind.label())
+                            .text_size(px(12.0))
+                            .text_color(ui::ink()),
+                    )
+                    .child(
+                        text(format!("期望：{}", assertion.expected))
+                            .text_size(px(11.0))
+                            .text_color(ui::muted()),
+                    ),
+            );
+        }
+        col = col.child(
+            view()
+                .rounded(px(10.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .p(px(12.0))
+                .flex_col()
+                .gap(px(6.0))
+                .child(ui::caption("断言"))
+                .child(list),
+        );
+    }
+
+    col.into_element()
+}
+
+fn doc_meta_item(label: &'static str, value: String) -> View {
+    view()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            text(label)
+                .text_size(px(10.5))
+                .text_color(ui::muted()),
+        )
+        .child(
+            text(value)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ui::ink()),
+        )
+}
+
+fn doc_section_heading(label: &'static str) -> Text {
+    text(label)
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ui::ink())
+}
+
+/// A small segmented switch like Apifox's 本地 / 云端 / 自托管.
+fn segmented_label(label: &'static str, selected: bool) -> View {
+    view()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .bg(if selected {
+            ui::card()
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .when(selected, |v| v.shadow_sm())
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { ui::ink() } else { ui::muted() }),
+        )
+}
+
+/// A table header + rows without a card title, used by the Mock page.
+fn plain_table(
+    columns: Vec<(&'static str, Option<f32>)>,
+    rows: Vec<Vec<String>>,
+    empty: &'static str,
+    link_col: Option<usize>,
+) -> View {
+    let mut head = view()
+        .h(px(30.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .bg(ui::tok("muted"));
+    for (label, width) in &columns {
+        let cell = match width {
+            Some(width) => view().w(px(*width)),
+            None => view().flex_1(),
+        };
+        head = head.child(cell.child(ui::caption(*label)));
+    }
+    let mut card = view()
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col()
+        .child(head);
+    if rows.is_empty() {
+        card = card.child(view().px(px(12.0)).py(px(16.0)).child(ui::hint(empty)));
+    } else {
+        for row in rows {
+            let mut line = view()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line());
+            for (index, (_, width)) in columns.iter().enumerate() {
+                let value = row.get(index).cloned().unwrap_or_default();
+                let cell = match width {
+                    Some(width) => view().w(px(*width)),
+                    None => view().flex_1(),
+                };
+                if link_col == Some(index) {
+                    let target = value.clone();
+                    line = line.child(
+                        cell.child(
+                            text(value)
+                                .text_size(px(11.5))
+                                .font_family(ui::mono())
+                                .text_color(ui::primary())
+                                .hover(|s| s.opacity(0.75))
+                                .on_press(move || {
+                                    let _ = open_url(target.clone());
+                                }),
+                        ),
+                    );
+                } else {
+                    line = line.child(cell.child(
+                        text(value).text_size(px(11.5)).text_color(if index == 0 {
+                            ui::ink()
+                        } else {
+                            ui::muted()
+                        }),
+                    ));
+                }
+            }
+            card = card.child(line);
+        }
+    }
+    view()
+        .w_full()
+        .child(scroll().horizontal().child(card.min_w(px(620.0))))
+}
+
+fn doc_table(
+    title: &'static str,
+    group: &'static str,
+    columns: Vec<(&'static str, Option<f32>)>,
+    rows: Vec<Vec<String>>,
+    empty: &'static str,
+) -> View {
+    let mut head = view()
+        .h(px(30.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .bg(ui::tok("muted"));
+    for (label, width) in &columns {
+        let cell = match width {
+            Some(width) => view().w(px(*width)),
+            None => view().flex_1(),
+        };
+        head = head.child(cell.child(ui::caption(*label)));
+    }
+    let mut card = view()
+        .rounded(px(10.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col()
+        .child(
+            view()
+                .h(px(36.0))
+                .px(px(12.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    text(title)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(ui::hint(group))
+                .child(view().flex_1())
+                .child(ui::badge(rows.len().to_string(), ui::muted())),
+        )
+        .child(head);
+    if rows.is_empty() {
+        card = card.child(view().px(px(12.0)).py(px(14.0)).child(ui::hint(empty)));
+    } else {
+        for row in rows {
+            let mut line = view()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line());
+            for (index, (_, width)) in columns.iter().enumerate() {
+                let value = row.get(index).cloned().unwrap_or_default();
+                let cell = match width {
+                    Some(width) => view().w(px(*width)),
+                    None => view().flex_1(),
+                };
+                line = line.child(cell.child(
+                    text(value).text_size(px(11.5)).text_color(if index == 0 {
+                        ui::ink()
+                    } else {
+                        ui::muted()
+                    }),
+                ));
+            }
+            card = card.child(line);
+        }
+    }
+    view()
+        .w_full()
+        .child(scroll().horizontal().child(card.min_w(px(620.0))))
+}
+
+// ---------------------------------------------------------------------------
+// Per-interface test cases
+// ---------------------------------------------------------------------------
+
+fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let selected = ctx
+        .selected_case
+        .get()
+        .filter(|case_id| api.cases.iter().any(|c| c.id == *case_id));
+    let mut col = view().flex_col().gap(px(12.0)).max_w(px(980.0));
+    col = col.child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        text("测试用例")
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::hint(
+                        "为一个接口保存多组参数、请求体与断言，运行后逐条校验。",
+                    )),
+            )
+            .child(view().flex_1())
+            .child(ui::outline_button("全部运行", move || {
+                run_all_cases(ctx, id);
+            }))
+            .child(ui::primary_button("新建用例", move || {
+                let case_id = ctx.state.with(|s| {
+                    let case_id = s.ws.alloc_id();
+                    if let Some(api) = s.ws.api_mut(id) {
+                        let name = format!("测试用例 {}", api.cases.len() + 1);
+                        let case = ApiCase::new(case_id, &name, api);
+                        api.cases.push(case);
+                        s.touch();
+                    }
+                    case_id
+                });
+                ctx.selected_case.set(Some(case_id));
+                ctx.state.with(|s| s.selected_case = Some(case_id));
+                ctx.bump();
+            })),
+    );
+    if api.cases.is_empty() {
+        col = col.child(
+            view()
+                .p(px(28.0))
+                .rounded(px(10.0))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .bg(ui::card())
+                .items_center()
+                .justify_center()
+                .flex_col()
+                .gap(px(6.0))
+                .child(ui::icon(icons::Check, 26.0, ui::primary()))
+                .child(
+                    text("还没有测试用例")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::ink()),
+                )
+                .child(ui::hint(
+                    "新建一个用例，保存这组参数和请求体，之后可以随时重跑。",
+                )),
+        );
+        return col.into_element();
+    }
+    for case in &api.cases {
+        let case = case.clone();
+        let open = selected == Some(case.id);
+        let case_id = case.id;
+        let mut card = view()
+            .rounded(px(9.0))
+            .bg(ui::card())
+            .border(px(1.0))
+            .border_color(if open {
+                ui::primary().opacity(0.35)
+            } else {
+                ui::line()
+            })
+            .flex_col()
+            .child(
+                view()
+                    .h(px(42.0))
+                    .px(px(10.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(ui::icon_button(icons::Play, "运行用例", move || {
+                        run_case(ctx, id, case_id);
+                    }))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                text(case.name.clone())
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::ink()),
+                            )
+                            .child(
+                                text(format!("{}  {}", api.method, api.url))
+                                    .text_size(px(10.5))
+                                    .text_color(ui::muted())
+                                    .font_family(ui::mono()),
+                            ),
+                    )
+                    .child(view().flex_1())
+                    .child(match (case.last_passed, window().width.0 >= 620.0) {
+                        (Some(true), true) => {
+                            ui::badge(format!("通过 · {}", case.last_checked), ui::tok("success"))
+                        }
+                        (Some(false), true) => ui::badge(
+                            format!("未通过 · {}", case.last_checked),
+                            ui::tok("destructive"),
+                        ),
+                        (Some(true), false) => ui::badge("通过", ui::tok("success")),
+                        (Some(false), false) => ui::badge("未通过", ui::tok("destructive")),
+                        (None, _) => ui::badge("未运行", ui::muted()),
+                    })
+                    .child(
+                        view()
+                            .h(px(26.0))
+                            .w(px(26.0))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(ui::tok("muted")))
+                            .on_press(move || {
+                                let next = if open { None } else { Some(case_id) };
+                                ctx.selected_case.set(next);
+                                ctx.state.with(|s| s.selected_case = next);
+                                ctx.bump();
+                            })
+                            .child(ui::icon(
+                                if open {
+                                    icons::ChevronDown
+                                } else {
+                                    icons::ChevronRight
+                                },
+                                12.0,
+                                ui::muted(),
+                            )),
+                    )
+                    .child(ui::icon_button(icons::Trash, "删除用例", move || {
+                        ctx.state.with(|s| {
+                            if let Some(api) = s.ws.api_mut(id) {
+                                api.cases.retain(|c| c.id != case_id);
+                                s.touch();
+                            }
+                        });
+                        ctx.selected_case.set(None);
+                        ctx.bump();
+                    })),
+            );
+        if open {
+            card = card.child(case_editor(ctx, id, &case));
+        }
+        col = col.child(card);
+    }
+    col.into_element()
+}
+
+fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
+    let case_id = case.id;
+    let mut body = view()
+        .p(px(12.0))
+        .border_t(px(1.0))
+        .border_t_color(ui::line())
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .flex_1()
+                        .child(ui::caption("用例名称"))
+                        .child(
+                            input()
+                                .h(px(30.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(ui::card())
+                                .border(px(1.0))
+                                .border_color(ui::line())
+                                .text_size(px(12.0))
+                                .text_color(ui::ink())
+                                .value(case.name.clone())
+                                .on_change(move |text: &str| {
+                                    ctx.state.with(|s| {
+                                        if let Some(c) = s.ws.api_mut(api_id).and_then(|a| {
+                                            a.cases.iter_mut().find(|c| c.id == case_id)
+                                        }) {
+                                            c.name = text.to_string();
+                                            s.touch();
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .flex_1()
+                        .child(ui::caption("请求地址（留空则用接口地址）"))
+                        .child(
+                            input()
+                                .h(px(30.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(ui::card())
+                                .border(px(1.0))
+                                .border_color(ui::line())
+                                .text_size(px(12.0))
+                                .font_family(ui::mono())
+                                .text_color(ui::ink())
+                                .placeholder("{{baseUrl}}/users")
+                                .value(case.url.clone())
+                                .on_change(move |text: &str| {
+                                    ctx.state.with(|s| {
+                                        if let Some(c) = s.ws.api_mut(api_id).and_then(|a| {
+                                            a.cases.iter_mut().find(|c| c.id == case_id)
+                                        }) {
+                                            c.url = text.to_string();
+                                            s.touch();
+                                        }
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        .child(ui::caption("参数"))
+        .child(case_kv_editor(ctx, api_id, case_id, CaseKv::Params))
+        .child(ui::caption("请求头"))
+        .child(case_kv_editor(ctx, api_id, case_id, CaseKv::Headers))
+        .child(ui::caption("请求体"))
+        .child(
+            input()
+                .multiline(true)
+                .h(px(130.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .text_size(px(12.0))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .value(case.body.clone())
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(c) =
+                            s.ws.api_mut(api_id)
+                                .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
+                        {
+                            c.body = text.to_string();
+                            s.touch();
+                        }
+                    });
+                }),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(ui::primary_button("运行这个用例", move || {
+                    run_case(ctx, api_id, case_id);
+                }))
+                .child(ui::hint(if case.assertions.is_empty() {
+                    "运行后按接口里的断言校验"
+                } else {
+                    "运行后按用例自己的断言校验"
+                })),
+        );
+    if let Some(response) = &case.last_response {
+        body = body.child(
+            view()
+                .rounded(px(8.0))
+                .bg(ui::tok("muted"))
+                .p(px(10.0))
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::badge(
+                            format!("{} {}", response.status, response.status_text),
+                            if response.status < 400 {
+                                ui::tok("success")
+                            } else {
+                                ui::tok("destructive")
+                            },
+                        ))
+                        .child(ui::hint(format!(
+                            "{} ms · {}",
+                            response.time_ms,
+                            bytes(response.size)
+                        ))),
+                )
+                .child(
+                    text(response.body.clone())
+                        .text_size(px(11.0))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                ),
+        );
+    }
+    body
+}
+
+#[derive(Clone, Copy)]
+enum CaseKv {
+    Params,
+    Headers,
+}
+
+fn case_kv_editor(ctx: Ctx, api_id: Id, case_id: Id, target: CaseKv) -> AnyElement {
+    let rows = ctx.state.with(|s| {
+        s.ws.api(api_id)
+            .and_then(|a| a.cases.iter().find(|c| c.id == case_id))
+            .map(|c| match target {
+                CaseKv::Params => c.params.clone(),
+                CaseKv::Headers => c.headers.clone(),
+            })
+            .unwrap_or_default()
+    });
+    let mut list = view().flex_col().gap(px(4.0));
+    for (index, row) in rows.iter().enumerate() {
+        let key = row.key.clone();
+        let value = row.value.clone();
+        list = list.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    input()
+                        .w(px(190.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(11.5))
+                        .text_color(ui::ink())
+                        .placeholder("参数名")
+                        .value(key)
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(c) =
+                                    s.ws.api_mut(api_id)
+                                        .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
+                                {
+                                    let rows = match target {
+                                        CaseKv::Params => &mut c.params,
+                                        CaseKv::Headers => &mut c.headers,
+                                    };
+                                    if let Some(r) = rows.get_mut(index) {
+                                        r.key = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(11.5))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder("值")
+                        .value(value)
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(c) =
+                                    s.ws.api_mut(api_id)
+                                        .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
+                                {
+                                    let rows = match target {
+                                        CaseKv::Params => &mut c.params,
+                                        CaseKv::Headers => &mut c.headers,
+                                    };
+                                    if let Some(r) = rows.get_mut(index) {
+                                        r.value = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(ui::icon_button(icons::Close, "删除", move || {
+                    ctx.state.with(|s| {
+                        if let Some(c) =
+                            s.ws.api_mut(api_id)
+                                .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
+                        {
+                            let rows = match target {
+                                CaseKv::Params => &mut c.params,
+                                CaseKv::Headers => &mut c.headers,
+                            };
+                            if index < rows.len() {
+                                rows.remove(index);
+                                s.touch();
+                            }
+                        }
+                    });
+                    ctx.bump();
+                })),
+        );
+    }
+    list = list.child(
+        view()
+            .h(px(28.0))
+            .px(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(5.0))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .on_press(move || {
+                ctx.state.with(|s| {
+                    if let Some(c) =
+                        s.ws.api_mut(api_id)
+                            .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
+                    {
+                        let rows = match target {
+                            CaseKv::Params => &mut c.params,
+                            CaseKv::Headers => &mut c.headers,
+                        };
+                        rows.push(KvRow::empty());
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Plus, 11.0, ui::primary()))
+            .child(text("添加").text_size(px(11.5)).text_color(ui::primary())),
+    );
+    list.into_element()
+}
+
+/// Open the 新建期望 drawer seeded from the interface's default Mock
+/// response, or the 编辑期望 drawer from an existing row.
+fn open_expectation_drawer(ctx: Ctx, api: &ApiDef, expectation: Option<&MockExpectation>) {
+    let draft = match expectation {
+        Some(expectation) => ExpectDraft::from_expectation(api.id, expectation),
+        None => {
+            let mut draft = ExpectDraft::new(api.id, MockCondition::empty());
+            draft.body = if !api.mock_body.trim().is_empty() {
+                api.mock_body.clone()
+            } else if !api.response_example.trim().is_empty() {
+                api.response_example.clone()
+            } else {
+                crate::mock::example_body(api)
+            };
+            draft.status = api.mock_status.to_string();
+            draft
+        }
+    };
+    ctx.expect_drawer.set(Some(draft));
+    ctx.expect_open.set(true);
+    bump_expectation_shape(ctx);
+    ctx.method_open.set(false);
+    ctx.env_open.set(false);
+    ctx.env_prefix_open.set(false);
+    ctx.bump();
+}
+
+/// The 名称 / 条件 / 创建者 table on the Mock tab. Each row opens the drawer.
+fn mock_expectations_table(ctx: Ctx, api: &ApiDef) -> View {
+    let mut card = view()
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col()
+        .child(
+            view()
+                .h(px(30.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .bg(ui::tok("muted"))
+                .child(view().w(px(180.0)).child(ui::caption("名称")))
+                .child(view().flex_1().child(ui::caption("条件")))
+                .child(view().w(px(110.0)).child(ui::caption("创建者")))
+                .child(view().w(px(64.0)).child(ui::caption("状态"))),
+        );
+    if api.mock_expectations.is_empty() {
+        card = card.child(view().px(px(12.0)).py(px(16.0)).child(ui::hint("暂无数据")));
+    }
+    for expectation in &api.mock_expectations {
+        let api_snapshot = api.clone();
+        let expectation_snapshot = expectation.clone();
+        let enabled = expectation.enabled;
+        card = card.child(
+            view()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    open_expectation_drawer(ctx, &api_snapshot, Some(&expectation_snapshot))
+                })
+                .child(
+                    view().w(px(180.0)).child(
+                        text(expectation.name.clone())
+                            .text_size(px(11.5))
+                            .text_color(ui::ink()),
+                    ),
+                )
+                .child(
+                    view().flex_1().child(
+                        text(expectation.condition_summary())
+                            .text_size(px(11.0))
+                            .font_family(ui::mono())
+                            .text_color(ui::muted()),
+                    ),
+                )
+                .child(
+                    view()
+                        .w(px(110.0))
+                        .child(ui::hint("本地用户")),
+                )
+                .child(view().w(px(64.0)).child(ui::badge(
+                    if enabled { "启用" } else { "停用" },
+                    if enabled {
+                        ui::tok("success")
+                    } else {
+                        ui::muted()
+                    },
+                ))),
+        );
+    }
+    card
+}
+
+fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let url = ctx
+        .state
+        .with(|s| s.ws.api(id).map(|a| s.mock_url(a)).unwrap_or_default());
+    let enabled = api.mock_enabled;
+    // Like Apifox's Mock page: a Mock address table, then expectations, then
+    // the optional Mock script switch. There is no request address bar here.
+    view()
+        .flex_col()
+        .gap(px(16.0))
+        .max_w(px(980.0))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(doc_section_heading("Mock 地址"))
+                        .child(view().flex_1())
+                        .child(
+                            view()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(if enabled {
+                                    ui::tok("success").opacity(0.12)
+                                } else {
+                                    ui::tok("muted")
+                                })
+                                .hover(|s| s.opacity(0.8))
+                                .on_press(move || {
+                                    ctx.state.with(|s| {
+                                        if let Some(a) = s.ws.api_mut(id) {
+                                            a.mock_enabled = !a.mock_enabled;
+                                            s.touch();
+                                        }
+                                        s.sync_mock();
+                                    });
+                                    ctx.bump();
+                                })
+                                .child(
+                                    text(if enabled {
+                                        "Mock 已启用"
+                                    } else {
+                                        "启用 Mock"
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if enabled {
+                                        ui::tok("success")
+                                    } else {
+                                        ui::muted()
+                                    }),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(ui::tok("muted"))
+                        .w(px(210.0))
+                        .child(segmented_label("本地", true))
+                        .child(segmented_label("云端", false))
+                        .child(segmented_label("自托管", false)),
+                )
+                .child(plain_table(
+                    vec![("名称", Some(150.0)), ("来源", Some(130.0)), ("URL/参数", None)],
+                    vec![vec![
+                        api.mock_status.to_string(),
+                        "接口响应".to_string(),
+                        url.clone(),
+                    ]],
+                    "还没有 Mock 地址",
+                    Some(2),
+                ))
+                .child(ui::hint("点击地址即可在新浏览器页面打开。")),
+        )
+        .child(
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(doc_section_heading("Mock 期望"))
+                        .when(!api.mock_expectations.is_empty(), |v| {
+                            v.child(ui::badge(
+                                api.mock_expectations.len().to_string(),
+                                ui::primary(),
+                            ))
+                        })
+                        .child(view().flex_1())
+                        .child(ui::outline_button("+ 新建期望", {
+                            let api = api.clone();
+                            move || open_expectation_drawer(ctx, &api, None)
+                        })),
+                )
+                .child(mock_expectations_table(ctx, &api))
+                .child(ui::hint(
+                    "点击一行可编辑；条件全部匹配时期望响应优先于下面的默认 Mock 响应。",
+                )),
+        )
+        .child(
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(doc_section_heading("Mock 脚本"))
+                        .child(ui::badge("关闭", ui::muted()))
+                        .child(view().flex_1())
+                        .child(ui::hint("脚本执行将在后续版本提供")),
+                )
+                .child(
+                    view()
+                        .p(px(12.0))
+                        .rounded(px(9.0))
+                        .bg(ui::tok("muted"))
+                        .child(ui::hint(
+                            "启用 Mock 后，打开上方地址即可返回这里的响应；无需启动后端服务。",
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .flex_col()
+                .gap(px(10.0))
+                .child(doc_section_heading("Mock 响应"))
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(ui::caption("状态码"))
+                                .child(
+                                    input()
+                                        .w(px(100.0))
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(ui::card())
+                                        .border(px(1.0))
+                                        .border_color(ui::line())
+                                        .text_size(px(12.0))
+                                        .text_color(ui::ink())
+                                        .value(move || {
+                                            ctx.rev.get();
+                                            ctx.state.with(|s| {
+                                                s.ws.api(id)
+                                                    .map(|a| a.mock_status.to_string())
+                                                    .unwrap_or_default()
+                                            })
+                                        })
+                                        .on_change(move |text: &str| {
+                                            ctx.state.with(|s| {
+                                                if let Some(a) = s.ws.api_mut(id) {
+                                                    a.mock_status = text.parse().unwrap_or(200);
+                                                    s.touch();
+                                                }
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(ui::caption("延迟 (ms)"))
+                                .child(
+                                    input()
+                                        .w(px(100.0))
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(ui::card())
+                                        .border(px(1.0))
+                                        .border_color(ui::line())
+                                        .text_size(px(12.0))
+                                        .text_color(ui::ink())
+                                        .value(move || {
+                                            ctx.rev.get();
+                                            ctx.state.with(|s| {
+                                                s.ws.api(id)
+                                                    .map(|a| a.mock_delay_ms.to_string())
+                                                    .unwrap_or_default()
+                                            })
+                                        })
+                                        .on_change(move |text: &str| {
+                                            ctx.state.with(|s| {
+                                                if let Some(a) = s.ws.api_mut(id) {
+                                                    a.mock_delay_ms =
+                                                        text.parse().unwrap_or(0);
+                                                    s.touch();
+                                                }
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(view().flex_1()),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(ui::caption("响应体"))
+                                .child(view().flex_1())
+                                .child(ui::outline_button("使用响应示例", move || {
+                                    ctx.state.with(|s| {
+                                        if let Some(a) = s.ws.api_mut(id) {
+                                            a.mock_body = a.response_example.clone();
+                                            s.touch();
+                                        }
+                                    });
+                                    ctx.save();
+                                    ctx.bump();
+                                })),
+                        )
+                        .child(
+                            input()
+                                .multiline(true)
+                                .h(px(170.0))
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(ui::card())
+                                .border(px(1.0))
+                                .border_color(ui::line())
+                                .text_size(px(12.5))
+                                .text_color(ui::ink())
+                                .placeholder("留空时会自动根据接口示例生成 Mock 数据")
+                                .placeholder_color(ui::muted().light)
+                                .value(move || {
+                                    ctx.rev.get();
+                                    ctx.state.with(|s| {
+                                        s.ws.api(id)
+                                            .map(|a| a.mock_body.clone())
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .on_change(move |text: &str| {
+                                    ctx.state.with(|s| {
+                                        if let Some(a) = s.ws.api_mut(id) {
+                                            a.mock_body = text.to_string();
+                                            s.touch();
+                                        }
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        .into_element()
+}
+
+fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
+    let id = api.id;
+    let response = api.last_response.clone();
+    let send_error = api.last_error.clone();
+    let in_flight = ctx.state.with(|s| s.is_sending(id));
+    let error = ctx.state.with(|s| {
+        s.ws.api(id).and_then(|a| {
+            a.tests.iter().find_map(|t| {
+                a.last_response
+                    .as_ref()
+                    .map(|r| evaluate(t, r))
+                    .filter(|c| !c.passed)
+                    .map(|c| c.label)
+            })
+        })
+    });
+    view()
+        .h(px(300.0))
+        .flex_shrink_0()
+        .flex_col()
+        .border_t(px(1.0))
+        .border_t_color(ui::line())
+        .bg(ui::card())
+        .child(
+            view()
+                .h(px(36.0))
+                .px(px(14.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    text("响应")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(match &response {
+                    _ if in_flight => ui::badge("请求发送中…", ui::tok("info")),
+                    _ if send_error.is_some() => ui::badge("发送失败", ui::tok("destructive")),
+                    Some(resp) => ui::badge(
+                        format!("{} {}", resp.status, resp.status_text),
+                        if resp.status < 400 {
+                            ui::tok("success")
+                        } else {
+                            ui::tok("destructive")
+                        },
+                    ),
+                    None => ui::badge("未发送", ui::muted()),
+                })
+                .child(
+                    text(match &response {
+                        _ if in_flight => "正在等待响应…".to_string(),
+                        Some(resp) => format!("{} ms · {}", resp.time_ms, bytes(resp.size)),
+                        None => "点击发送运行这个请求".to_string(),
+                    })
+                    .text_size(px(10.5))
+                    .text_color(ui::muted()),
+                )
+                .child(view().flex_1())
+                .child(match &response {
+                    Some(resp) if resp.is_json() => ui::badge("JSON", ui::tok("info")),
+                    Some(resp) => ui::badge(
+                        resp.content_type
+                            .split(';')
+                            .next()
+                            .unwrap_or("text")
+                            .to_string(),
+                        ui::muted(),
+                    ),
+                    None => ui::badge("—", ui::muted()),
+                }),
+        )
+        .child(
+            when(send_error.is_some(), move || {
+                view()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(ui::tok("destructive").opacity(0.08))
+                    .child(
+                        text(send_error.clone().unwrap_or_default())
+                            .text_size(px(11.5))
+                            .text_color(ui::tok("destructive")),
+                    )
+            })
+            .otherwise(move || Vec::<AnyElement>::new()),
+        )
+        .child(response_body(ctx, id, response, error))
+}
+
+fn response_body(
+    ctx: Ctx,
+    id: Id,
+    response: Option<ResponseData>,
+    error: Option<String>,
+) -> AnyElement {
+    let current = ctx.response_tab.get();
+    let mut tabs = view()
+        .h(px(32.0))
+        .px(px(14.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0));
+    for (tab, label) in [
+        (ResponseTab::Body, "响应体"),
+        (ResponseTab::Headers, "响应头"),
+        (ResponseTab::Tests, "断言"),
+    ] {
+        let selected = current == tab;
+        tabs = tabs.child(
+            view()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    ui::primary().opacity(0.12)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .on_press(move || {
+                    ctx.response_tab.set(tab);
+                    ctx.bump();
+                })
+                .child(text(label).text_size(px(11.5)).text_color(if selected {
+                    ui::primary()
+                } else {
+                    ui::muted()
+                })),
+        );
+    }
+    let content = match current {
+        ResponseTab::Body => {
+            let body_view: AnyElement = match &response {
+                Some(resp) if resp.is_json() => json_view(&resp.body).into_element(),
+                Some(resp) => text(pretty_body(&resp.body))
+                    .text_size(px(12.0))
+                    .font_family(ui::mono())
+                    .text_color(ui::ink())
+                    .into_element(),
+                None => text(
+                    "还没有响应。\n\n发送请求后，这里会显示状态码、耗时、大小和格式化后的响应体。",
+                )
+                .text_size(px(12.0))
+                .text_color(ui::muted())
+                .into_element(),
+            };
+            view()
+                .flex_1()
+                .p(px(12.0))
+                .child(scroll().flex_1().child(body_view))
+                .into_element()
+        }
+        ResponseTab::Headers => {
+            let mut list = view().flex_col().gap(px(3.0)).p(px(12.0));
+            if let Some(resp) = &response {
+                for (key, value) in &resp.headers {
+                    list = list.child(
+                        view()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                text(key.clone())
+                                    .w(px(190.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ui::muted()),
+                            )
+                            .child(
+                                text(value.clone())
+                                    .flex_1()
+                                    .text_size(px(11.5))
+                                    .text_color(ui::ink()),
+                            ),
+                    );
+                }
+            } else {
+                list = list.child(ui::hint("暂无响应头"));
+            }
+            scroll().flex_1().child(list).into_element()
+        }
+        ResponseTab::Tests => {
+            let checks = response
+                .as_ref()
+                .map(|resp| {
+                    ctx.state.with(|s| {
+                        s.ws.api(id)
+                            .map(|a| {
+                                a.tests
+                                    .iter()
+                                    .map(|t| evaluate(t, resp))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                })
+                .unwrap_or_default();
+            let mut list = view().flex_col().gap(px(4.0)).p(px(12.0));
+            if checks.is_empty() {
+                list = list.child(ui::hint("这个接口还没有断言，发送一次请求即可校验。"));
+            }
+            for check in checks {
+                list = list.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::icon(
+                            if check.passed {
+                                icons::Check
+                            } else {
+                                icons::Close
+                            },
+                            12.0,
+                            if check.passed {
+                                ui::tok("success")
+                            } else {
+                                ui::tok("destructive")
+                            },
+                        ))
+                        .child(
+                            text(check.label)
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(ui::ink()),
+                        )
+                        .child(
+                            text(check.actual)
+                                .text_size(px(11.0))
+                                .text_color(ui::muted()),
+                        ),
+                );
+            }
+            scroll().flex_1().child(list).into_element()
+        }
+    };
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .child(tabs)
+        .child(
+            when(error.is_some(), move || {
+                view()
+                    .px(px(14.0))
+                    .py(px(4.0))
+                    .bg(ui::tok("destructive").opacity(0.08))
+                    .child(
+                        text("有断言未通过，请检查响应")
+                            .text_size(px(10.5))
+                            .text_color(ui::tok("destructive")),
+                    )
+            })
+            .otherwise(move || Vec::<AnyElement>::new()),
+        )
+        .child(content)
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// Suite / history / mock / environment pages
+// ---------------------------------------------------------------------------
+
+fn render_suite(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(suite) = ctx.state.with(|s| s.ws.suite(id).cloned()) else {
+        return empty_state("测试场景不存在", "它可能已被删除").into_element();
+    };
+    let apis = ctx.state.with(|s| {
+        suite
+            .api_ids
+            .iter()
+            .filter_map(|api_id| s.ws.api(*api_id).cloned())
+            .collect::<Vec<_>>()
+    });
+    let report = suite
+        .last_run_id
+        .and_then(|run_id| ctx.state.with(|s| s.ws.run(run_id).cloned()));
+    let running = ctx.state.with(|s| s.running == Some(id));
+
+    let mut steps = view().flex_col().gap(px(5.0));
+    for (index, api) in apis.iter().enumerate() {
+        let step = report.as_ref().and_then(|r| r.steps.get(index)).cloned();
+        steps = steps.child(
+            view()
+                .p(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(7.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .child(
+                    text(format!("{}", index + 1))
+                        .text_size(px(10.5))
+                        .text_color(ui::muted()),
+                )
+                .child(ui::method_tag(&api.method))
+                .child(
+                    text(api.name.clone())
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .text_color(ui::ink()),
+                )
+                .child(match &step {
+                    Some(s) if s.passed() => {
+                        ui::badge(format!("{} ms", s.time_ms), ui::tok("success"))
+                    }
+                    Some(s) => ui::badge(
+                        s.status
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "ERR".to_string()),
+                        ui::tok("destructive"),
+                    ),
+                    None => ui::badge("待运行", ui::muted()),
+                })
+                .child(ui::icon_button(icons::Close, "移除步骤", {
+                    let aid = api.id;
+                    move || {
+                        ctx.state.with(|s| {
+                            if let Some(suite) = s.ws.suite_mut(id) {
+                                suite.api_ids.retain(|x| *x != aid);
+                                s.touch();
+                            }
+                        });
+                        ctx.save();
+                        ctx.bump();
+                    }
+                })),
+        );
+    }
+
+    let available = ctx.state.with(|s| {
+        s.ws.apis
+            .iter()
+            .filter(|a| !suite.api_ids.contains(&a.id))
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let mut add_list = view().flex_col().gap(px(3.0));
+    for api in &available {
+        let aid = api.id;
+        add_list = add_list.child(
+            view()
+                .h(px(32.0))
+                .px(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(6.0))
+                .bg(ui::tok("muted"))
+                .hover(|s| s.bg(ui::tok("accent")))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(suite) = s.ws.suite_mut(id) {
+                            suite.api_ids.push(aid);
+                            s.touch();
+                        }
+                    });
+                    ctx.save();
+                    ctx.bump();
+                })
+                .child(ui::method_tag(&api.method))
+                .child(
+                    text(api.name.clone())
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .text_color(ui::ink()),
+                )
+                .child(ui::icon(icons::Plus, 12.0, ui::primary())),
+        );
+    }
+
+    view()
+        .flex_col()
+        .h_full()
+        .child(
+            view()
+                .p(px(20.0))
+                .flex_col()
+                .gap(px(10.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(suite.name.clone())
+                                .text_size(px(19.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(match report.as_ref().map(|r| r.status) {
+                            Some(RunStatus::Passed) => {
+                                ui::badge("最近一次通过", ui::tok("success"))
+                            }
+                            Some(RunStatus::Failed) => {
+                                ui::badge("最近一次失败", ui::tok("destructive"))
+                            }
+                            _ => ui::badge("尚未运行", ui::muted()),
+                        })
+                        .child(view().flex_1())
+                        .child(ui::primary_button(
+                            if running {
+                                "运行中…"
+                            } else {
+                                "运行场景"
+                            },
+                            move || run_suite(ctx, id),
+                        )),
+                )
+                .child(ui::hint(suite.description.clone()))
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(14.0))
+                        .child(ui::hint(format!("{} 个步骤", apis.len())))
+                        .child(ui::hint(format!("{} 条场景断言", suite.assertions.len())))
+                        .child(ui::hint(format!(
+                            "{}",
+                            if suite.stop_on_failure {
+                                "失败即停止"
+                            } else {
+                                "失败后继续"
+                            }
+                        ))),
+                ),
+        )
+        .child(
+            scroll().flex_1().p(px(20.0)).child(
+                view()
+                    .max_w(px(900.0))
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(ui::caption("测试步骤"))
+                            .child(steps),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(ui::caption("添加步骤"))
+                            .child(if available.is_empty() {
+                                view()
+                                    .child(ui::hint("所有接口都已加入这个场景。"))
+                                    .into_element()
+                            } else {
+                                add_list.into_element()
+                            }),
+                    )
+                    .child(run_report_view(report)),
+            ),
+        )
+        .into_element()
+}
+
+fn run_report_view(report: Option<RunReport>) -> AnyElement {
+    let Some(report) = report else {
+        return view()
+            .p(px(14.0))
+            .rounded(px(8.0))
+            .bg(ui::tok("muted"))
+            .child(ui::hint(
+                "运行一次后，这里会显示每一步的状态、耗时与断言结果。",
+            ))
+            .into_element();
+    };
+    let mut list = view().flex_col().gap(px(3.0));
+    for step in &report.steps {
+        list = list.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui::icon(
+                    if step.passed() {
+                        icons::Check
+                    } else {
+                        icons::Close
+                    },
+                    11.0,
+                    if step.passed() {
+                        ui::tok("success")
+                    } else {
+                        ui::tok("destructive")
+                    },
+                ))
+                .child(
+                    text(step.name.clone())
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    text(format!("{} ms", step.time_ms))
+                        .text_size(px(10.5))
+                        .text_color(ui::muted()),
+                ),
+        );
+    }
+    view()
+        .p(px(14.0))
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text("运行报告")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(match report.status {
+                    RunStatus::Passed => ui::badge("全部通过", ui::tok("success")),
+                    RunStatus::Failed => ui::badge("存在失败", ui::tok("destructive")),
+                    RunStatus::Running => ui::badge("运行中", ui::tok("warning")),
+                })
+                .child(view().flex_1())
+                .child(ui::hint(format!(
+                    "{} · {} ms · {}/{} 断言通过",
+                    report.started_at,
+                    report.duration_ms,
+                    report.passed_checks(),
+                    report.passed_checks() + report.failed_checks()
+                ))),
+        )
+        .child(list)
+        .into_element()
+}
+
+fn render_history(ctx: Ctx) -> AnyElement {
+    let entry = ctx.state.with(|s| {
+        s.selected_history
+            .and_then(|id| s.ws.history.iter().find(|h| h.id == id).cloned())
+            .or_else(|| s.ws.history.first().cloned())
+    });
+    let Some(entry) = entry else {
+        return empty_state("还没有请求历史", "发送一个请求后，这里会留下记录").into_element();
+    };
+    view()
+        .flex_1()
+        .flex_col()
+        .child(
+            view()
+                .p(px(18.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(ui::method_tag(&entry.method))
+                .child(
+                    text(entry.name.clone())
+                        .flex_1()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(match entry.status {
+                    Some(code) => ui::badge(
+                        code.to_string(),
+                        if code < 400 {
+                            ui::tok("success")
+                        } else {
+                            ui::tok("destructive")
+                        },
+                    ),
+                    None => ui::badge("ERR", ui::tok("destructive")),
+                })
+                .child(ui::hint(format!("{} ms", entry.time_ms))),
+        )
+        .child(
+            view()
+                .p(px(18.0))
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    text(entry.url.clone())
+                        .text_size(px(12.0))
+                        .text_color(ui::muted()),
+                )
+                .child(
+                    view().flex_1().child(
+                        scroll().flex_1().child(
+                            text(
+                                entry
+                                    .response
+                                    .as_ref()
+                                    .map(|r| pretty_body(&r.body))
+                                    .unwrap_or_else(|| {
+                                        entry
+                                            .error
+                                            .clone()
+                                            .unwrap_or_else(|| "没有响应".to_string())
+                                    }),
+                            )
+                            .text_size(px(12.0))
+                            .text_color(ui::ink()),
+                        ),
+                    ),
+                ),
+        )
+        .into_element()
+}
+
+fn render_mock(ctx: Ctx) -> AnyElement {
+    let (running, port, api_count, hits, apis, log, modules) = ctx.state.with(|s| {
+        (
+            s.mock.is_some(),
+            s.mock_port.clone(),
+            s.ws.apis.len(),
+            s.mock.as_ref().map(|m| m.hits().len()).unwrap_or(0),
+            s.ws.apis.clone(),
+            s.mock.as_ref().map(|m| m.hits()).unwrap_or_default(),
+            s.ws
+                .modules
+                .iter()
+                .map(|m| (m.name.clone(), m.mock_id.clone()))
+                .collect::<Vec<_>>(),
+        )
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let project_base = base.clone();
+
+    let mut project_row = view().flex_col().gap(px(5.0));
+    if modules.is_empty() {
+        project_row =
+            project_row.child(view().child(ui::hint("还没有模块，Mock 地址暂不包含模块 ID。")));
+    }
+    for (name, mock_id) in &modules {
+        project_row = project_row.child(
+            view()
+                .h(px(32.0))
+                .px(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .rounded(px(6.0))
+                .bg(ui::tok("muted"))
+                .child(ui::icon(icons::Database, 12.0, ui::primary()))
+                .child(
+                    text(name.clone())
+                        .w(px(150.0))
+                        .text_size(px(11.5))
+                        .text_color(ui::ink()),
+                )
+                .child(ui::hint("/m1/"))
+                .child(
+                    text(if mock_id.trim().is_empty() {
+                        "未生成".to_string()
+                    } else {
+                        mock_id.clone()
+                    })
+                    .flex_1()
+                    .text_size(px(11.0))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted()),
+                )
+                .child(ui::icon_button(icons::Copy, "复制模块 Mock ID", {
+                    let mock_id = mock_id.clone();
+                    move || {
+                        let _ = set_clipboard(mock_id.clone());
+                        ctx.toast("模块 Mock ID 已复制", ToastKind::Success);
+                    }
+                })),
+        );
+    }
+    let mut routes = view().flex_col().gap(px(5.0));
+    for api in &apis {
+        let id = api.id;
+        let url = ctx
+            .state
+            .with(|s| s.ws.api(id).map(|a| s.mock_url(a)).unwrap_or_default());
+        let enabled = api.mock_enabled;
+        routes = routes.child(
+            view()
+                .min_h(px(38.0))
+                .px(px(9.0))
+                .py(px(5.0))
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .rounded(px(6.0))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(ui::line())
+                .child(ui::method_tag(&api.method))
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text(api.name.clone())
+                                .text_size(px(12.0))
+                                .text_color(ui::ink()),
+                        )
+                        .child(
+                            text(url.clone())
+                                .text_size(px(10.0))
+                                .font_family(ui::mono())
+                                .text_color(ui::primary())
+                                .hover(|s| s.opacity(0.75))
+                                .on_press({
+                                    let url = url.clone();
+                                    move || {
+                                        let _ = open_url(url.clone());
+                                    }
+                                }),
+                        ),
+                )
+                .child(ui::badge(
+                    if enabled {
+                        "Mock 已启用"
+                    } else {
+                        "未启用"
+                    },
+                    if enabled {
+                        ui::tok("success")
+                    } else {
+                        ui::muted()
+                    },
+                ))
+                .child(ui::badge(api.mock_status.to_string(), ui::tok("success")))
+                .child(ui::icon_button(icons::Copy, "复制 Mock 链接", {
+                    let url = url.clone();
+                    move || {
+                        let _ = set_clipboard(url.clone());
+                        ctx.toast("Mock 链接已复制", ToastKind::Success);
+                    }
+                }))
+                .child(ui::outline_button("打开", {
+                    let url = url.clone();
+                    move || {
+                        let _ = open_url(url.clone());
+                    }
+                })),
+        );
+    }
+    let mut recent = view().flex_col().gap(px(3.0));
+    for hit in log.iter().take(6) {
+        recent = recent.child(
+            view()
+                .h(px(26.0))
+                .px(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .rounded(px(5.0))
+                .bg(ui::tok("muted"))
+                .child(ui::badge(hit.status.to_string(), ui::tok("success")))
+                .child(
+                    text(format!("{} {}", hit.method, hit.path))
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    text(hit.at.clone())
+                        .text_size(px(9.5))
+                        .text_color(ui::muted()),
+                ),
+        );
+    }
+    view()
+        .p(px(20.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text("本地 Mock 服务")
+                        .text_size(px(19.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(ui::badge(
+                    if running { "运行中" } else { "已停止" },
+                    if running {
+                        ui::tok("success")
+                    } else {
+                        ui::muted()
+                    },
+                ))
+                .child(view().flex_1())
+                .child(ui::outline_button("复制地址", {
+                    let base = project_base.clone();
+                    move || {
+                        let _ = set_clipboard(base.clone());
+                        ctx.toast("Mock 服务地址已复制", ToastKind::Success);
+                    }
+                }))
+                .child(ui::outline_button("打开地址", {
+                    let base = project_base.clone();
+                    move || {
+                        let _ = open_url(base.clone());
+                    }
+                }))
+                .child(ui::primary_button(
+                    if running {
+                        "停止服务"
+                    } else {
+                        "启动服务"
+                    },
+                    move || {
+                        let is_running = ctx.state.with(|s| s.mock.is_some());
+                        if is_running {
+                            ctx.state.with(|s| {
+                                s.mock_manual_stop = true;
+                                s.mock = None;
+                            });
+                            ctx.toast("Mock 服务已停止", ToastKind::Info);
+                            ctx.bump();
+                            return;
+                        }
+                        let actual = ctx.state.with(|s| {
+                            s.mock_manual_stop = false;
+                            s.start_mock();
+                            s.mock.as_ref().map(|m| m.port)
+                        });
+                        match actual {
+                            Some(port) => ctx.toast(
+                                format!("Mock 服务已在 127.0.0.1:{port} 启动"),
+                                ToastKind::Success,
+                            ),
+                            None => ctx.toast("Mock 服务启动失败，请换一个端口", ToastKind::Error),
+                        }
+                        ctx.bump();
+                    },
+                )),
+        )
+        .child(ui::hint(format!(
+            "服务随应用自动启动，每个接口都有一个可直接打开的 Mock 链接，共 {api_count} 个。"
+        )))
+        .child(project_row)
+        .child(
+            view()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(ui::tok("muted"))
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    view()
+                        .h(px(34.0))
+                        .px(px(9.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(ui::card())
+                        .on_press({
+                            let base = project_base.clone();
+                            move || {
+                                let _ = open_url(base.clone());
+                            }
+                        })
+                        .child(ui::icon(icons::Globe, 13.0, ui::primary()))
+                        .child(
+                            text(project_base.clone())
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .font_family(ui::mono())
+                                .text_color(ui::primary()),
+                        )
+                        .child(ui::icon(icons::Send, 12.0, ui::muted())),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(text("端口").text_size(px(11.0)).text_color(ui::muted()))
+                        .child(
+                            input()
+                                .w(px(90.0))
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(ui::card())
+                                .border(px(1.0))
+                                .border_color(ui::line())
+                                .text_size(px(12.0))
+                                .text_color(ui::ink())
+                                .value(port.clone())
+                                .on_change(move |text: &str| {
+                                    ctx.state.with(|s| s.mock_port = text.to_string());
+                                }),
+                        )
+                        .child(ui::outline_button("应用并重启", move || {
+                            let actual = ctx.state.with(|s| {
+                                s.mock = None;
+                                s.mock_manual_stop = false;
+                                s.start_mock();
+                                s.mock.as_ref().map(|m| m.port)
+                            });
+                            match actual {
+                                Some(port) => ctx.toast(
+                                    format!("Mock 服务已切换到端口 {port}"),
+                                    ToastKind::Success,
+                                ),
+                                None => ctx.toast("端口不可用，请换一个端口", ToastKind::Error),
+                            }
+                            ctx.bump();
+                        }))
+                        .child(ui::hint(format!(
+                            "运行中 · {hits} 次命中 · {} 个接口已启用 Mock",
+                            ctx.state
+                                .with(|s| s.ws.apis.iter().filter(|a| a.mock_enabled).count())
+                        ))),
+                ),
+        )
+        .child(ui::caption("接口 Mock 地址"))
+        .child(routes)
+        .child(ui::caption("最近请求"))
+        .child(if hits == 0 {
+            view()
+                .child(ui::hint("还没有请求。打开上面的链接就会返回 Mock 数据。"))
+                .into_element()
+        } else {
+            recent.into_element()
+        })
+        .into_element()
+}
+
+fn render_env(ctx: Ctx) -> AnyElement {
+    let envs = ctx.state.with(|s| s.ws.environments.clone());
+    let selected = ctx
+        .state
+        .with(|s| s.env_selected.or(s.ws.environments.first().map(|e| e.id)));
+    let Some(env) = envs.iter().find(|e| Some(e.id) == selected).cloned() else {
+        return view()
+            .p(px(20.0))
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                text("还没有环境")
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ui::ink()),
+            )
+            .child(ui::hint(
+                "环境保存前置 URL 和 token 等变量；每个接口的地址都拼在环境的前置 URL 后面。",
+            ))
+            .child(ui::primary_button("新建环境", move || {
+                ctx.state.with(|s| {
+                    let id = s.ws.alloc_id();
+                    s.ws.environments.push(crate::model::Environment {
+                        id,
+                        name: "新环境".to_string(),
+                        vars: vec![KvRow::new(
+                            "baseUrl",
+                            "https://api.example.com",
+                            "接口根地址",
+                        )],
+                    });
+                    s.ws.active_env = Some(id);
+                    s.env_selected = Some(id);
+                    s.touch();
+                });
+                ctx.bump();
+            }))
+            .into_element();
+    };
+    let is_active = ctx.state.with(|s| s.ws.active_env == Some(env.id));
+    let mut vars = view().flex_col().gap(px(5.0));
+    for (index, row) in env.vars.iter().enumerate() {
+        // The 前置 URL has its own field above; it is not an ordinary variable.
+        if is_base_url_key(&row.key) {
+            continue;
+        }
+        let key = row.key.clone();
+        let value = row.value.clone();
+        vars = vars.child(
+            view()
+                .h(px(34.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    input()
+                        .w(px(200.0))
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .text_color(ui::ink())
+                        .value(key)
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(e) =
+                                    s.ws.environments.iter_mut().find(|e| e.id == env.id)
+                                {
+                                    if let Some(r) = e.vars.get_mut(index) {
+                                        r.key = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .text_color(ui::ink())
+                        .value(value)
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(e) =
+                                    s.ws.environments.iter_mut().find(|e| e.id == env.id)
+                                {
+                                    if let Some(r) = e.vars.get_mut(index) {
+                                        r.value = text.to_string();
+                                        s.touch();
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(ui::icon_button(icons::Close, "删除变量", move || {
+                    ctx.state.with(|s| {
+                        if let Some(e) = s.ws.environments.iter_mut().find(|e| e.id == env.id) {
+                            if index < e.vars.len() {
+                                e.vars.remove(index);
+                                s.touch();
+                            }
+                        }
+                    });
+                    ctx.bump();
+                })),
+        );
+    }
+    view()
+        .p(px(20.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(env.name.clone())
+                        .text_size(px(19.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(if is_active {
+                    ui::badge("当前环境", ui::tok("success"))
+                } else {
+                    ui::badge("未启用", ui::muted())
+                })
+                .child(view().flex_1())
+                .child(ui::outline_button("设为当前环境", move || {
+                    ctx.state.with(|s| {
+                        s.ws.active_env = Some(env.id);
+                        s.touch();
+                    });
+                    ctx.toast("已切换当前环境", ToastKind::Success);
+                    ctx.bump();
+                })),
+        )
+        .child(
+            // The only place the prefix can be changed. Every interface shows
+            // it read-only and appends its own path.
+            view()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(ui::tok("muted"))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::icon(icons::Globe, 13.0, ui::primary()))
+                        .child(
+                            text("前置 URL")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(ui::badge("环境级", ui::primary()))
+                        .child(view().flex_1())
+                        .child(ui::hint("切换环境时所有接口一起更新")),
+                )
+                .child(
+                    input()
+                        .h(px(34.0))
+                        .w_full()
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::tok("input"))
+                        .text_size(px(12.5))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder("https://api.example.com")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || {
+                            ctx.rev.get();
+                            ctx.state.with(|s| {
+                                s.ws.env(env.id)
+                                    .map(|e| e.base_url().to_string())
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(e) =
+                                    s.ws.environments.iter_mut().find(|e| e.id == env.id)
+                                {
+                                    e.set_base_url(text);
+                                    s.touch();
+                                }
+                            });
+                        }),
+                )
+                .child(ui::hint(
+                    "所有接口的地址都拼在它后面。这里改完立即生效，接口页只显示、不能修改它。",
+                )),
+        )
+        .child(ui::caption("变量"))
+        .child(vars)
+        .child(
+            view()
+                .h(px(30.0))
+                .px(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(e) = s.ws.environments.iter_mut().find(|e| e.id == env.id) {
+                            e.vars.push(KvRow::empty());
+                            s.touch();
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(ui::icon(icons::Plus, 12.0, ui::primary()))
+                .child(
+                    text("添加变量")
+                        .text_size(px(12.0))
+                        .text_color(ui::primary()),
+                ),
+        )
+        .into_element()
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs
+// ---------------------------------------------------------------------------
+
+fn dialog_host(ctx: Ctx) -> impl IntoElement {
+    dynamic(move || {
+        ctx.rev.get();
+        match ctx.dialog.get() {
+            Dialog::None => Vec::new(),
+            Dialog::Import => vec![import_dialog(ctx)],
+            Dialog::Environments => vec![env_dialog(ctx)],
+            Dialog::NewApi(folder) => vec![new_api_dialog(ctx, folder)],
+            Dialog::NewFolder { module, parent } => {
+                vec![new_folder_dialog(ctx, module, parent)]
+            }
+            Dialog::NewModule => vec![new_module_dialog(ctx)],
+            Dialog::NewModel(module) => vec![new_model_dialog(ctx, module)],
+            Dialog::NewComponent(module) => vec![new_component_dialog(ctx, module)],
+            Dialog::DeleteModel(id) => vec![confirm_dialog(
+                ctx,
+                "删除数据模型",
+                "引用这个模型的接口不会删除，但会失去模型结构。",
+                "删除模型",
+                move || {
+                    ctx.state.with(|s| {
+                        s.ws.data_models.retain(|m| m.id != id);
+                        s.tabs.retain(|t| *t != TabId::DataModel(id));
+                        if s.active == TabId::DataModel(id) {
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                        }
+                        s.touch();
+                    });
+                    let active = ctx.state.with(|s| s.active);
+                    ctx.active.set(active);
+                    ctx.dialog.set(Dialog::None);
+                    ctx.toast("数据模型已删除", ToastKind::Info);
+                    ctx.bump();
+                },
+            )],
+            Dialog::DeleteComponent(id) => vec![confirm_dialog(
+                ctx,
+                "删除组件",
+                "引用这个组件的接口不会删除，但需要重新选择组件。",
+                "删除组件",
+                move || {
+                    ctx.state.with(|s| {
+                        s.ws.components.retain(|c| c.id != id);
+                        s.tabs.retain(|t| *t != TabId::Component(id));
+                        if s.active == TabId::Component(id) {
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                        }
+                        s.touch();
+                    });
+                    let active = ctx.state.with(|s| s.active);
+                    ctx.active.set(active);
+                    ctx.dialog.set(Dialog::None);
+                    ctx.toast("组件已删除", ToastKind::Info);
+                    ctx.bump();
+                },
+            )],
+            Dialog::RenameModule(id) => vec![rename_module_dialog(ctx, id)],
+            Dialog::DeleteModule(id) => vec![confirm_dialog(
+                ctx,
+                "删除模块",
+                "模块里的所有目录和接口都会一起删除，此操作无法恢复。",
+                "删除模块",
+                move || {
+                    ctx.state.with(|s| {
+                        let folder_ids: Vec<Id> =
+                            s.ws.folders
+                                .iter()
+                                .filter(|f| f.module == id)
+                                .map(|f| f.id)
+                                .collect();
+                        let api_ids: Vec<Id> =
+                            s.ws.apis
+                                .iter()
+                                .filter(|a| folder_ids.contains(&a.folder))
+                                .map(|a| a.id)
+                                .collect();
+                        s.ws.apis.retain(|a| !folder_ids.contains(&a.folder));
+                        s.ws.folders.retain(|f| f.module != id);
+                        s.ws.modules.retain(|m| m.id != id);
+                        s.tabs
+                            .retain(|t| !matches!(t, TabId::Api(i) if api_ids.contains(i)));
+                        if matches!(s.active, TabId::Api(i) if api_ids.contains(&i)) {
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                        }
+                        s.touch();
+                    });
+                    let active = ctx.state.with(|s| s.active);
+                    ctx.active.set(active);
+                    ctx.dialog.set(Dialog::None);
+                    ctx.toast("模块已删除", ToastKind::Info);
+                    ctx.bump();
+                },
+            )],
+            Dialog::RenameFolder(id) => vec![rename_folder_dialog(ctx, id)],
+            Dialog::RenameApi(id) => vec![rename_api_dialog(ctx, id)],
+            Dialog::MoveApi(id) => vec![move_api_dialog(ctx, id)],
+            Dialog::DeleteApi(id) => vec![confirm_dialog(
+                ctx,
+                "删除接口",
+                "删除后无法恢复，相关的请求历史会保留。",
+                "删除",
+                move || {
+                    ctx.state.with(|s| {
+                        s.ws.apis.retain(|a| a.id != id);
+                        s.tabs.retain(|t| *t != TabId::Api(id));
+                        if s.active == TabId::Api(id) {
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                        }
+                        s.touch();
+                    });
+                    let active = ctx.state.with(|s| s.active);
+                    ctx.active.set(active);
+                    ctx.dialog.set(Dialog::None);
+                    ctx.toast("接口已删除", ToastKind::Info);
+                    ctx.bump();
+                },
+            )],
+            Dialog::DeleteFolder(id) => vec![confirm_dialog(
+                ctx,
+                "删除目录",
+                "目录里的子目录和接口会一起删除，此操作无法恢复。",
+                "删除目录",
+                move || {
+                    ctx.state.with(|s| {
+                        let folder_ids = s.ws.folder_and_descendants(id);
+                        let ids: Vec<Id> =
+                            s.ws.apis
+                                .iter()
+                                .filter(|a| folder_ids.contains(&a.folder))
+                                .map(|a| a.id)
+                                .collect();
+                        s.ws.apis.retain(|a| !folder_ids.contains(&a.folder));
+                        s.ws.folders.retain(|f| !folder_ids.contains(&f.id));
+                        s.tabs
+                            .retain(|t| !matches!(t, TabId::Api(i) if ids.contains(i)));
+                        if matches!(s.active, TabId::Api(i) if ids.contains(&i)) {
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                        }
+                        s.touch();
+                    });
+                    let active = ctx.state.with(|s| s.active);
+                    ctx.active.set(active);
+                    ctx.dialog.set(Dialog::None);
+                    ctx.toast("目录已删除", ToastKind::Info);
+                    ctx.bump();
+                },
+            )],
+            Dialog::DeleteSuite(id) => vec![confirm_dialog(
+                ctx,
+                "删除测试场景",
+                "场景和它的运行报告会一起删除。",
+                "删除",
+                move || {
+                    ctx.state.with(|s| {
+                        s.ws.suites.retain(|x| x.id != id);
+                        s.ws.runs.retain(|r| r.suite_id != id);
+                        s.tabs.retain(|t| *t != TabId::Suite(id));
+                        s.touch();
+                    });
+                    ctx.dialog.set(Dialog::None);
+                    ctx.toast("测试场景已删除", ToastKind::Info);
+                    ctx.bump();
+                },
+            )],
+            Dialog::NewSuite => vec![new_suite_dialog(ctx)],
+            Dialog::Code(id) => vec![code_dialog(ctx, id)],
+            Dialog::Settings => vec![settings_dialog(ctx)],
+            Dialog::About => vec![about_dialog(ctx)],
+        }
+    })
+}
+
+/// A dialog card: the caller fills it, and `into_element` puts it over a
+/// dimmed backdrop. Filling the card (not the backdrop) is what gives the
+/// dialog its background and shadow.
+struct DialogCard {
+    width: f32,
+    content: View,
+}
+
+impl DialogCard {
+    fn child(mut self, child: impl IntoElement) -> Self {
+        self.content = self.content.child(child);
+        self
+    }
+
+    fn into_element(self) -> AnyElement {
+        // A fixed width (not a percentage) keeps the card on screen when a
+        // long path or a row of buttons would otherwise widen it past the
+        // window on a phone.
+        let available = (window().width.0 - 48.0).max(280.0);
+        let dialog_width = available.min(self.width).max(280.0);
+        let card = self
+            .content
+            .w(px(dialog_width))
+            .min_w(px(0.0))
+            .max_w(px(self.width))
+            .p(px(18.0))
+            .rounded(px(12.0))
+            .bg(ui::card())
+            .border(px(1.0))
+            .border_color(ui::line())
+            .shadow_lg();
+        overlay()
+            .absolute()
+            .inset(px(0.0))
+            .w_full()
+            .h_full()
+            .bg(rgba(0x0F172A80))
+            .child(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .child(card),
+            )
+            .into_element()
+    }
+}
+
+fn overlay_card(width: f32) -> DialogCard {
+    DialogCard {
+        width,
+        content: view().flex_col(),
+    }
+}
+
+fn settings_dialog(ctx: Ctx) -> AnyElement {
+    let workspace = workspace_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "尚未选择工作区".to_string());
+    let env_name = ctx
+        .state
+        .with(|s| s.ws.active_environment().map(|e| e.name.clone()))
+        .unwrap_or_else(|| "未选择".to_string());
+    let api_count = ctx.state.with(|s| s.ws.apis.len());
+    let card = overlay_card(600.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(12.0))
+            .child(dialog_title("设置", "工作区、请求与外观", ctx))
+            .child(settings_section(
+                "外观",
+                vec![
+                    settings_line("主题", "跟随系统浅色 / 深色", None),
+                    settings_line("界面", "原生组件与主题令牌", Some("NSH")),
+                ],
+            ))
+            .child(settings_section(
+                "请求",
+                vec![
+                    settings_line("自动保存", "修改后 5 秒写入本地", Some("已开启")),
+                    settings_line("当前环境", env_name, None),
+                    settings_line("接口数量", format!("{api_count} 个接口"), None),
+                ],
+            ))
+            .child(settings_section(
+                "数据",
+                vec![
+                    settings_line("工作区文件", workspace, None),
+                    settings_line("备份", "导出 OpenAPI 到剪贴板", None),
+                ],
+            ))
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        text("关于")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::hint(
+                        "RustAPI Studio 1.0 · 用 Native Shell 与 Rust 构建，本地优先，数据只保存在这台电脑上。",
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(ui::outline_button("查看关于", move || {
+                                ctx.dialog.set(Dialog::About);
+                                ctx.bump();
+                            }))
+                            .child(view().flex_1())
+                            .child(ui::outline_button("立即保存", move || {
+                                ctx.save();
+                                ctx.toast("工作区已保存", ToastKind::Success);
+                                ctx.bump();
+                            }))
+                            .child(ui::outline_button("复制 OpenAPI", move || {
+                                let value =
+                                    ctx.state.with(|s| crate::exporter::to_openapi(&s.ws));
+                                if let Ok(text) = serde_json::to_string_pretty(&value) {
+                                    let _ = set_clipboard(text);
+                                    ctx.toast("OpenAPI 文档已复制", ToastKind::Success);
+                                }
+                            }))
+                            .child(ui::primary_button("完成", move || {
+                                ctx.dialog.set(Dialog::None);
+                                ctx.bump();
+                            })),
+                    ),
+            ),
+    )
+    .into_element()
+}
+
+fn settings_section(title: &'static str, lines: Vec<View>) -> View {
+    let mut section = view().flex_col().gap(px(6.0)).child(
+        text(title)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ui::ink()),
+    );
+    for line in lines {
+        section = section.child(line);
+    }
+    section
+}
+
+fn settings_line(
+    label: &'static str,
+    value: impl Into<SharedString>,
+    badge: Option<&'static str>,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(label)
+                .w(px(110.0))
+                .text_size(px(11.5))
+                .text_color(ui::muted()),
+        )
+        .child(
+            text(value.into())
+                .flex_1()
+                .text_size(px(11.5))
+                .text_color(ui::ink()),
+        )
+        .child(match badge {
+            Some(badge) => ui::badge(badge, ui::tok("success")).into_element(),
+            None => view().into_element(),
+        })
+}
+
+fn dialog_title(title: &'static str, subtitle: &'static str, ctx: Ctx) -> View {
+    view()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            text(title)
+                .text_size(px(16.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(ui::ink()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(ui::hint(subtitle))
+                .child(view().flex_1())
+                .child(ui::icon_button(icons::Close, "关闭", move || {
+                    ctx.dialog.set(Dialog::None);
+                    ctx.bump();
+                })),
+        )
+}
+
+/// Show the import prompt. `destination` preselects a module/directory when
+/// the import starts from that module's right-click menu; `None` means no
+/// module was chosen, so the preview offers to create one.
+///
+/// This never opens the system panel: a click on "导入接口" must always show
+/// the prompt, even if an earlier panel request never answered.
+fn open_import_prompt(ctx: Ctx, destination: Option<(Id, Option<Id>)>) {
+    ctx.state.with(|s| {
+        if let Some((module, folder)) = destination {
+            s.import_module = module;
+            s.import_folder = folder;
+        } else {
+            s.import_module = 0;
+            s.import_folder = None;
+        }
+        s.import_preview = None;
+        s.import_status = None;
+        s.import_kind = "OpenAPI/Swagger".to_string();
+        s.dialog = Dialog::Import;
+    });
+    ctx.dialog.set(Dialog::Import);
+    ctx.bump();
+}
+
+/// Open the system file picker from the import prompt. The request is built
+/// in the click handler and the answer is awaited on the engine thread.
+fn pick_import_file(ctx: Ctx, destination: Option<(Id, Option<Id>)>) {
+    // The prompt is already open: this is only ever called from its
+    // "选择文件…" button. Re-opening it would invalidate the button's view
+    // and with it the task waiting for the panel's answer, so the chosen
+    // file would never reach the preview.
+    // A very short guard stops a double click from stacking two panels. It
+    // expires, so a panel that failed to appear can never wedge the import
+    // flow: the next click tries again.
+    let request_now = ctx.state.with(|s| {
+        let fresh = s
+            .picking_since
+            .map_or(true, |at| at.elapsed() > Duration::from_secs(5));
+        if s.picking_file && !fresh {
+            return false;
+        }
+        s.picking_file = true;
+        s.picking_since = Some(Instant::now());
+        true
+    });
+    if !request_now {
+        return;
+    }
+    let picked = request_import_file();
+    // The wait must outlive the dialog's view: a re-render while the system
+    // panel is open would otherwise cancel the task and drop the chosen
+    // path before it reaches the preview. A detached owner keeps it.
+    Owner::detached().run(|| {
+        spawn(async move {
+            let picked = picked.await;
+            ctx.state.with(|s| {
+                s.picking_file = false;
+                s.picking_since = None;
+            });
+            match picked {
+                Ok(Some(paths)) => {
+                    let Some(path) = paths.first() else { return };
+                    let path_text = path.to_string_lossy().to_string();
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path_text.clone());
+                    match crate::importer::import_file(&path_text) {
+                        Ok(outcome) => open_import_preview(ctx, outcome, file_name, destination),
+                        Err(error) => {
+                            ctx.state.with(|s| {
+                                s.import_status =
+                                    Some((format!("无法识别这个文件：{error}"), false));
+                            });
+                            ctx.bump();
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    ctx.state.with(|s| {
+                        s.import_status = Some((format!("无法打开文件选择器：{error}"), false));
+                    });
+                    ctx.bump();
+                }
+            }
+        });
+    });
+}
+
+/// The interface document types the open panel offers.
+const IMPORT_EXTENSIONS: [&str; 6] = ["json", "yaml", "yml", "txt", "har", "md"];
+
+/// Ask the system for an interface document.
+///
+/// The request is created in the click handler, so the engine dispatches it
+/// while it is still handling the press; a request created later inside a
+/// spawned task never reaches the platform. The returned answer is awaited
+/// off the UI thread.
+fn request_import_file() -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<Vec<std::path::PathBuf>>, String>> + 'static,
+    >,
+> {
+    use nsh_core::file_dialog::{FileFilter, OpenDialog};
+    // A headless UI test can stand in for the person's choice in the system
+    // panel, so the whole select-parse-preview chain is exercised end to end.
+    if let Ok(path) = std::env::var("RUSTAPI_PICK_FILE") {
+        return Box::pin(async move { Ok(Some(vec![std::path::PathBuf::from(path)])) });
+    }
+    let request = OpenDialog::files()
+        .multiple(false)
+        .filter(FileFilter::new("接口文档", IMPORT_EXTENSIONS))
+        .title("选择要导入的接口文件")
+        .button_label("导入");
+    Box::pin(pick_paths(request))
+}
+
+fn build_import_preview(
+    ws: &mut Workspace,
+    outcome: crate::importer::ImportOutcome,
+    file_name: String,
+    destination: Option<(Id, Option<Id>)>,
+) -> ImportPreview {
+    if ws.modules.is_empty() {
+        ws.add_module("默认模块");
+    }
+    let chosen = destination
+        .map(|(module, _)| module)
+        .filter(|module| ws.module(*module).is_some());
+    let target_module = chosen
+        .or_else(|| ws.modules.first().map(|m| m.id))
+        .unwrap_or(0);
+    let source_title = if outcome.source.trim().is_empty() {
+        file_name
+            .rsplit_once('.')
+            .map(|(name, _)| name.to_string())
+            .unwrap_or_else(|| file_name.clone())
+    } else {
+        outcome.source.trim().to_string()
+    };
+    let candidates: Vec<ImportCandidate> = outcome
+        .apis
+        .iter()
+        .cloned()
+        .map(|api| ImportCandidate {
+            folder: api.folder,
+            selected: true,
+            api,
+        })
+        .collect();
+    ImportPreview {
+        source_name: file_name,
+        source_title: source_title.clone(),
+        candidates,
+        folder_names: outcome.folders,
+        models: outcome.models,
+        components: outcome.components,
+        variables: outcome.variables,
+        warnings: outcome.warnings,
+        search: String::new(),
+        create_new_module: chosen.is_none(),
+        new_module_name: source_title,
+        target_module,
+        target_folder: destination
+            .and_then(|(_, folder)| folder)
+            .filter(|folder| ws.folder(*folder).map(|f| f.module) == Some(target_module)),
+    }
+}
+
+fn open_import_preview(
+    ctx: Ctx,
+    outcome: crate::importer::ImportOutcome,
+    file_name: String,
+    destination: Option<(Id, Option<Id>)>,
+) {
+    ctx.state.with(|s| {
+        s.set_import_preview(outcome, file_name, destination);
+    });
+    // The overlay is driven by this signal. The start screen sets it too, so
+    // a preview never depends on which entry point happened to open the
+    // dialog first (file panel, pasted text or the toolbar).
+    ctx.dialog.set(Dialog::Import);
+    ctx.bump();
+}
+
+fn import_checkbox(checked: bool, partial: bool) -> View {
+    let active = checked || partial;
+    view()
+        .w(px(15.0))
+        .h(px(15.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.5))
+        .border(px(1.0))
+        .border_color(if active {
+            ui::primary()
+        } else {
+            ui::tok("input")
+        })
+        .bg(if active { ui::primary() } else { ui::card() })
+        .child(if partial && !checked {
+            view()
+                .w(px(7.0))
+                .h(px(1.8))
+                .rounded(px(1.0))
+                .bg(ui::tok("primary-foreground"))
+                .into_element()
+        } else if checked {
+            ui::icon(icons::Check, 10.0, ui::tok("primary-foreground")).into_element()
+        } else {
+            view().into_element()
+        })
+}
+
+fn toggle_import_candidate(ctx: Ctx, index: usize) {
+    ctx.state.with(|s| {
+        if let Some(preview) = s.import_preview.as_mut() {
+            if let Some(candidate) = preview.candidates.get_mut(index) {
+                candidate.selected = !candidate.selected;
+            }
+        }
+    });
+    ctx.bump();
+}
+
+fn toggle_import_folder(ctx: Ctx, folder: u64) {
+    ctx.state.with(|s| {
+        if let Some(preview) = s.import_preview.as_mut() {
+            preview.toggle_folder(folder);
+        }
+    });
+    ctx.bump();
+}
+
+fn import_dialog(ctx: Ctx) -> AnyElement {
+    let preview = ctx.state.with(|s| s.import_preview.clone());
+    let status = ctx.state.with(|s| s.import_status.clone());
+    match preview {
+        None => import_start_dialog(ctx, status),
+        Some(preview) => import_preview_dialog(ctx, preview, status),
+    }
+}
+
+/// Step one: a file picker, not a path field. Pasting cURL or a document
+/// body is kept as a secondary option.
+fn import_start_dialog(ctx: Ctx, status: Option<(String, bool)>) -> AnyElement {
+    let paste_mode = ctx.state.with(|s| s.import_kind == "粘贴文本");
+    let card = overlay_card(640.0);
+    let mut body = view().flex_col().gap(px(12.0)).child(dialog_title(
+        "导入接口",
+        "选择本地文件，先预览再决定导入哪些接口",
+        ctx,
+    ));
+    if paste_mode {
+        body = body
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::icon_button(
+                        icons::ArrowLeft,
+                        "返回选择文件",
+                        move || {
+                            ctx.state
+                                .with(|s| s.import_kind = "OpenAPI/Swagger".to_string());
+                            ctx.bump();
+                        },
+                    ))
+                    .child(
+                        text("粘贴 cURL 命令或接口文档")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::ink()),
+                    ),
+            )
+            .child(
+                input()
+                    .multiline(true)
+                    .h(px(230.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.0))
+                    .text_color(ui::ink())
+                    .placeholder(
+                        "curl 'https://api.example.com/users' -H 'Accept: application/json'…",
+                    )
+                    .placeholder_color(ui::muted().light)
+                    .value(move || {
+                        ctx.rev.get();
+                        ctx.state.with(|s| s.import_text.clone())
+                    })
+                    .on_change(move |text: &str| {
+                        ctx.state.with(|s| s.import_text = text.to_string());
+                    }),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("解析文本", move || {
+                        let text = ctx.state.with(|s| s.import_text.clone());
+                        match crate::importer::import_text(&text) {
+                            Ok(outcome) => {
+                                open_import_preview(ctx, outcome, "粘贴的文本".to_string(), None)
+                            }
+                            Err(error) => {
+                                ctx.state.with(|s| {
+                                    s.import_status =
+                                        Some((format!("无法识别这段文本：{error}"), false))
+                                });
+                                ctx.bump();
+                            }
+                        }
+                    })),
+            );
+    } else {
+        body = body
+            .child(
+                view()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .p(px(28.0))
+                    .rounded(px(10.0))
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .bg(ui::tok("muted"))
+                    .child(ui::icon(icons::Import, 30.0, ui::primary()))
+                    .child(
+                        text("选择要导入的接口文件")
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::hint(
+                        "支持 OpenAPI / Swagger、Postman Collection、cURL 文本、Markdown",
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(ui::primary_button("选择文件…", move || {
+                                let destination = ctx.state.with(|s| {
+                                    (s.import_module != 0)
+                                        .then_some((s.import_module, s.import_folder))
+                                });
+                                pick_import_file(ctx, destination);
+                            }))
+                            .child(ui::outline_button("粘贴 cURL / 文本", move || {
+                                ctx.state.with(|s| {
+                                    s.import_kind = "粘贴文本".to_string();
+                                });
+                                ctx.bump();
+                            })),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(ui::hint("或者直接粘贴这台电脑上的文件路径"))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                input()
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(ui::card())
+                                    .border(px(1.0))
+                                    .border_color(ui::line())
+                                    .text_size(px(12.0))
+                                    .text_color(ui::ink())
+                                    .placeholder("/Users/我/Downloads/openapi.json")
+                                    .placeholder_color(ui::muted().light)
+                                    .value(move || {
+                                        ctx.rev.get();
+                                        ctx.state.with(|s| s.import_file.clone())
+                                    })
+                                    .on_change(move |text: &str| {
+                                        ctx.state.with(|s| s.import_file = text.to_string());
+                                    }),
+                            )
+                            .child(ui::outline_button("读取并预览", move || {
+                                let path = ctx.state.with(|s| s.import_file.clone());
+                                let destination = ctx.state.with(|s| {
+                                    (s.import_module != 0)
+                                        .then_some((s.import_module, s.import_folder))
+                                });
+                                let file_name = std::path::Path::new(&path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| path.clone());
+                                match crate::importer::import_file(&path) {
+                                    Ok(outcome) => {
+                                        open_import_preview(ctx, outcome, file_name, destination)
+                                    }
+                                    Err(error) => {
+                                        ctx.state.with(|s| {
+                                            s.import_status =
+                                                Some((format!("无法读取这个文件：{error}"), false));
+                                        });
+                                        ctx.bump();
+                                    }
+                                }
+                            })),
+                    ),
+            );
+    }
+    body = body
+        .child(match status {
+            Some((message, ok)) => import_status_banner(message, ok),
+            None => view().into_element(),
+        })
+        .child(ui::hint(
+            "文件只在这台电脑上读取。选择后会出现导入预览，可勾选接口并指定模块。",
+        ));
+    card.child(body).into_element()
+}
+
+fn import_status_banner(message: String, ok: bool) -> AnyElement {
+    view()
+        .px(px(9.0))
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .bg(if ok {
+            ui::tok("success").opacity(0.10)
+        } else {
+            ui::tok("destructive").opacity(0.10)
+        })
+        .child(text(message).text_size(px(11.5)).text_color(if ok {
+            ui::tok("success")
+        } else {
+            ui::tok("destructive")
+        }))
+        .into_element()
+}
+
+/// Step two: the "导入预览 & 配置" screen from the reference: a tickable API
+/// tree on the left, destination options on the right.
+fn import_preview_dialog(
+    ctx: Ctx,
+    preview: ImportPreview,
+    status: Option<(String, bool)>,
+) -> AnyElement {
+    let search = signal(String::new());
+    let modules = ctx.state.with(|s| s.ws.modules.clone());
+    let folder_paths = ctx.state.with(|s| {
+        s.ws.folders
+            .iter()
+            .map(|f| (f.id, f.module, s.ws.folder_path(f.id)))
+            .collect::<Vec<_>>()
+    });
+    let selected = preview.selected_count();
+    let total = preview.candidates.len();
+
+    // -- left: preview tree ------------------------------------------------
+    let preview_rows = preview.clone();
+    let tree_rows = dynamic(move || {
+        let preview = &preview_rows;
+        let query = search.get().to_ascii_lowercase();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut folders: Vec<(u64, String)> = Vec::new();
+        for (index, candidate) in preview.candidates.iter().enumerate() {
+            let folder_name = preview
+                .folder_names
+                .get(candidate.folder as usize)
+                .cloned()
+                .unwrap_or_else(|| "导入的接口".to_string());
+            if !folders.iter().any(|(id, _)| *id == candidate.folder) {
+                folders.push((candidate.folder, folder_name));
+            }
+            let _ = index;
+        }
+        for (folder, name) in folders {
+            let rows_in_folder: Vec<(usize, &ImportCandidate)> = preview
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.folder == folder)
+                .collect();
+            let visible: Vec<(usize, &ImportCandidate)> = rows_in_folder
+                .iter()
+                .filter(|(_, c)| {
+                    query.is_empty()
+                        || c.api.name.to_ascii_lowercase().contains(&query)
+                        || c.api.url.to_ascii_lowercase().contains(&query)
+                })
+                .copied()
+                .collect();
+            if visible.is_empty() {
+                continue;
+            }
+            let chosen = rows_in_folder.iter().filter(|(_, c)| c.selected).count();
+            let all = rows_in_folder.len();
+            let folder_for_toggle = folder;
+            rows.push(
+                view()
+                    .h(px(29.0))
+                    .px(px(4.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(5.0))
+                    .hover(|s| s.bg(ui::tok("muted")))
+                    .on_press(move || toggle_import_folder(ctx, folder_for_toggle))
+                    .child(import_checkbox(chosen == all, chosen > 0 && chosen < all))
+                    .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()))
+                    .child(ui::icon(icons::Folder, 12.0, ui::tok("primary")))
+                    .child(
+                        text(name)
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(
+                        text(format!("{chosen}/{all}"))
+                            .text_size(px(9.5))
+                            .text_color(ui::muted()),
+                    )
+                    .into_element(),
+            );
+            for (index, candidate) in visible {
+                let checked = candidate.selected;
+                rows.push(
+                    view()
+                        .h(px(29.0))
+                        .pl(px(24.0))
+                        .pr(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(ui::tok("muted")))
+                        .on_press(move || toggle_import_candidate(ctx, index))
+                        .child(import_checkbox(checked, false))
+                        .child(ui::method_tag(&candidate.api.method))
+                        .child(
+                            text(candidate.api.name.clone())
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .number_of_lines(1)
+                                .text_color(ui::ink()),
+                        )
+                        .child(
+                            text(candidate.api.url.clone())
+                                .max_w(px(180.0))
+                                .text_size(px(9.5))
+                                .number_of_lines(1)
+                                .text_color(ui::muted()),
+                        )
+                        .into_element(),
+                );
+            }
+            rows.push(view().h(px(3.0)).into_element());
+        }
+        if rows.is_empty() {
+            rows.push(
+                view()
+                    .p(px(18.0))
+                    .child(ui::hint("没有匹配的接口"))
+                    .into_element(),
+            );
+        }
+        rows
+    });
+
+    // -- right: destination ------------------------------------------------
+    let mut module_rows = view().flex_col().gap(px(2.0));
+    for module in &modules {
+        let id = module.id;
+        let active = !preview.create_new_module && preview.target_module == id;
+        module_rows = module_rows.child(
+            view()
+                .h(px(27.0))
+                .px(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    ui::primary().opacity(0.10)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(p) = s.import_preview.as_mut() {
+                            p.create_new_module = false;
+                            p.target_module = id;
+                            p.target_folder = None;
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(import_checkbox(active, false))
+                .child(
+                    text(module.name.clone())
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .text_color(if active { ui::primary() } else { ui::ink() }),
+                )
+                .child(
+                    text(ctx.state.with(|s| s.ws.module_api_count(id)).to_string())
+                        .text_size(px(9.5))
+                        .text_color(ui::muted()),
+                )
+                .into_element(),
+        );
+    }
+
+    let mut folder_rows = view().flex_row().flex_wrap().gap(px(4.0));
+    if !preview.create_new_module {
+        let target = preview.target_module;
+        let root = ctx
+            .state
+            .with(|s| s.ws.module(target).map(|m| m.root_folder))
+            .unwrap_or(0);
+        let root_selected = preview.target_folder.is_none();
+        folder_rows = folder_rows.child(
+            view()
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if root_selected {
+                    ui::primary().opacity(0.12)
+                } else {
+                    ui::tok("muted")
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(p) = s.import_preview.as_mut() {
+                            p.target_folder = None;
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(
+                    text("根目录")
+                        .text_size(px(10.5))
+                        .text_color(if root_selected {
+                            ui::primary()
+                        } else {
+                            ui::muted()
+                        }),
+                ),
+        );
+        for (id, module, path) in &folder_paths {
+            if *module != target || *id == root {
+                continue;
+            }
+            let id = *id;
+            let selected = preview.target_folder == Some(id);
+            let label = if path.is_empty() {
+                "未命名目录".to_string()
+            } else {
+                path.clone()
+            };
+            folder_rows = folder_rows.child(
+                view()
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        ui::primary().opacity(0.12)
+                    } else {
+                        ui::tok("muted")
+                    })
+                    .on_press(move || {
+                        ctx.state.with(|s| {
+                            if let Some(p) = s.import_preview.as_mut() {
+                                p.target_folder = Some(id);
+                            }
+                        });
+                        ctx.bump();
+                    })
+                    .child(text(label).text_size(px(10.5)).text_color(if selected {
+                        ui::primary()
+                    } else {
+                        ui::muted()
+                    })),
+            );
+        }
+    }
+
+    let mut right = view()
+        .w(px(306.0))
+        .flex_shrink_0()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(11.0))
+        .rounded(px(9.0))
+        .bg(ui::tok("muted"))
+        .child(
+            text("导入到：")
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::ink()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap(px(14.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(p) = s.import_preview.as_mut() {
+                                    p.create_new_module = true;
+                                    p.target_folder = None;
+                                }
+                            });
+                            ctx.bump();
+                        })
+                        .child(import_checkbox(preview.create_new_module, false))
+                        .child(text("创建新模块").text_size(px(11.5)).text_color(ui::ink())),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(p) = s.import_preview.as_mut() {
+                                    p.create_new_module = false;
+                                    p.target_folder = None;
+                                }
+                            });
+                            ctx.bump();
+                        })
+                        .child(import_checkbox(!preview.create_new_module, false))
+                        .child(text("已有模块").text_size(px(11.5)).text_color(ui::ink())),
+                ),
+        );
+    if preview.create_new_module {
+        right = right
+            .child(field_label("新模块名称"))
+            .child(
+                input()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.0))
+                    .text_color(ui::ink())
+                    .value({
+                        let name = preview.new_module_name.clone();
+                        move || name.clone()
+                    })
+                    .on_change(move |text: &str| {
+                        ctx.state.with(|s| {
+                            if let Some(p) = s.import_preview.as_mut() {
+                                p.new_module_name = text.to_string();
+                            }
+                        });
+                    }),
+            )
+            .child(ui::hint(
+                "新模块会出现在左侧接口树，并自动展开「接口」部分。",
+            ));
+    } else {
+        right = right
+            .child(field_label("选择模块"))
+            .child(scroll().max_h(px(130.0)).child(module_rows))
+            .child(field_label("指定目标目录"))
+            .child(scroll().max_h(px(92.0)).child(folder_rows))
+            .child(ui::hint("不选目录时，接口放在模块的「接口」根下。"));
+    }
+    right = right.child(ui::divider()).child(
+        view()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                text("导入说明")
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::ink()),
+            )
+            .child(ui::hint("• 每个接口自动生成一个调试用例"))
+            .child(ui::hint("• OpenAPI Servers 导入为环境变量"))
+            .child(ui::hint(
+                "• components/schemas 导入为数据模型，responses 导入为响应组件",
+            ))
+            .child(ui::hint("• 只导入左侧勾选的接口"))
+            .child(ui::hint("• 新建接口统一放进「接口」部分")),
+    );
+
+    // -- footer ------------------------------------------------------------
+    let card = overlay_card(900.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                text("导入预览 & 配置")
+                                    .text_size(px(16.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ui::ink()),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} · {} 个接口",
+                                    preview.source_name,
+                                    preview.candidates.len()
+                                ))
+                                .text_size(px(11.0))
+                                .text_color(ui::muted()),
+                            ),
+                    )
+                    .child(ui::icon_button(icons::Close, "关闭", move || {
+                        ctx.state.with(|s| s.import_preview = None);
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    })),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                view()
+                                    .h(px(30.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(ui::tok("muted"))
+                                    .child(ui::icon(icons::Search, 12.0, ui::muted()))
+                                    .child(
+                                        input()
+                                            .flex_1()
+                                            .text_size(px(11.5))
+                                            .text_color(ui::ink())
+                                            .placeholder("搜索接口名或路径…")
+                                            .placeholder_color(ui::muted().light)
+                                            .value(move || search.get())
+                                            .on_change(move |text: &str| {
+                                                search.set(text.to_string())
+                                            }),
+                                    )
+                                    .child(ui::hint(format!("已选 {selected} / {total}"))),
+                            )
+                            .child(
+                                scroll()
+                                    .h(px(348.0))
+                                    .rounded(px(7.0))
+                                    .border(px(1.0))
+                                    .border_color(ui::line())
+                                    .p(px(4.0))
+                                    .child(tree_rows),
+                            ),
+                    )
+                    .child(right),
+            )
+            .child(match status {
+                Some((message, ok)) => import_status_banner(message, ok),
+                None => view().into_element(),
+            })
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::hint(format!(
+                        "将把 {selected} 个接口{}导入到{}",
+                        if preview.models.is_empty() && preview.components.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "、{} 个数据模型、{} 个组件",
+                                preview.models.len(),
+                                preview.components.len()
+                            )
+                        },
+                        if preview.create_new_module {
+                            format!("新模块「{}」", preview.new_module_name)
+                        } else {
+                            modules
+                                .iter()
+                                .find(|m| m.id == preview.target_module)
+                                .map(|m| m.name.clone())
+                                .unwrap_or_else(|| "所选模块".to_string())
+                        }
+                    )))
+                    .child(view().flex_1())
+                    .child(ui::outline_button("取消", move || {
+                        ctx.state.with(|s| s.import_preview = None);
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("确定导入", move || {
+                        apply_import_preview(ctx);
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn apply_import_to_workspace(
+    ws: &mut Workspace,
+    preview: &ImportPreview,
+) -> (Option<Id>, usize, usize) {
+    let (module, base_parent) = if preview.create_new_module {
+        let name = if preview.new_module_name.trim().is_empty() {
+            "导入的模块".to_string()
+        } else {
+            preview.new_module_name.trim().to_string()
+        };
+        let (module, root) = ws.add_module(&name);
+        (module, root)
+    } else {
+        let module = if ws.module(preview.target_module).is_some() {
+            preview.target_module
+        } else {
+            ws.modules.first().map(|m| m.id).unwrap_or(0)
+        };
+        if module == 0 {
+            let (module, root) = ws.add_module("默认模块");
+            (module, root)
+        } else {
+            let parent = preview
+                .target_folder
+                .filter(|id| ws.folder(*id).map(|f| f.module) == Some(module))
+                .or_else(|| ws.module(module).map(|m| m.root_folder))
+                .unwrap_or(0);
+            (module, parent)
+        }
+    };
+
+    // Only the folders used by ticked interfaces are created, below the
+    // chosen target directory.
+    let mut folder_ids = vec![0u64; preview.folder_names.len()];
+    for candidate in preview.candidates.iter().filter(|c| c.selected) {
+        let index = candidate.folder as usize;
+        if index >= folder_ids.len() || folder_ids[index] != 0 {
+            continue;
+        }
+        let raw = preview
+            .folder_names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| "导入的接口".to_string());
+        let name = if raw.trim().is_empty() {
+            "导入的接口".to_string()
+        } else {
+            raw.trim().to_string()
+        };
+        let existing = ws
+            .folders
+            .iter()
+            .find(|f| f.name == name && f.module == module && f.parent == Some(base_parent))
+            .map(|f| f.id);
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = ws.alloc_id();
+                ws.folders.push(Folder {
+                    id,
+                    name,
+                    expanded: true,
+                    description: String::new(),
+                    parent: Some(base_parent),
+                    module,
+                });
+                id
+            }
+        };
+        folder_ids[index] = id;
+    }
+
+    if let Some(m) = ws.module_mut(module) {
+        m.expanded = true;
+        m.show_apis = true;
+    }
+    if let Some(folder) = ws.folder_mut(base_parent) {
+        folder.expanded = true;
+    }
+
+    // The imported server becomes the environment's 前置 URL when the
+    // environment does not already have a meaningful one. Interfaces then
+    // store only their paths, so switching environment moves them together.
+    let imported_base = preview
+        .variables
+        .iter()
+        .find(|(key, _)| is_base_url_key(key))
+        .map(|(_, value)| value.trim().trim_end_matches('/').to_string());
+    let env_current = ws
+        .active_environment()
+        .map(|env| env.base_url().trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    let adopt_base = imported_base.is_some()
+        && (env_current.is_empty()
+            || env_current.contains("example.com")
+            || env_current.contains("localhost:8080"));
+
+    let mut first_api = None;
+    let mut imported = 0usize;
+    for candidate in preview.candidates.iter().filter(|c| c.selected) {
+        let mut api = candidate.api.clone();
+        if let Some(base) = &imported_base {
+            if api.url.starts_with('/') {
+                if adopt_base || env_current == *base {
+                    api.url = format!("{{{{baseUrl}}}}{}", api.url);
+                } else {
+                    // The target environment points somewhere else; keep the
+                    // document's own server on these interfaces.
+                    api.url = format!("{base}{}", api.url);
+                }
+            }
+        }
+        let folder = folder_ids
+            .get(candidate.folder as usize)
+            .copied()
+            .filter(|id| *id != 0)
+            .unwrap_or(base_parent);
+        api.id = ws.alloc_id();
+        api.folder = folder;
+        api.last_response = None;
+        api.last_error = None;
+        api.mock_enabled = true;
+        if first_api.is_none() {
+            first_api = Some(api.id);
+        }
+        imported += 1;
+        ws.apis.push(api);
+    }
+
+    // Data models and components parsed from the document live beside the
+    // imported interfaces in the same module.
+    if let Some(m) = ws.module_mut(module) {
+        m.show_apis = true;
+        if !preview.models.is_empty() {
+            m.show_models = true;
+        }
+        if !preview.components.is_empty() {
+            m.show_components = true;
+        }
+    }
+    for imported_model in &preview.models {
+        if let Some(existing) = ws
+            .data_models
+            .iter_mut()
+            .find(|m| m.module == module && m.name == imported_model.name)
+        {
+            existing.description = imported_model.description.clone();
+            existing.fields = imported_model.fields.clone();
+            existing.expanded = true;
+        } else {
+            let mut model = imported_model.clone();
+            model.id = ws.alloc_id();
+            model.module = module;
+            ws.data_models.push(model);
+        }
+    }
+    for imported_component in &preview.components {
+        if let Some(existing) = ws
+            .components
+            .iter_mut()
+            .find(|c| c.module == module && c.name == imported_component.name)
+        {
+            existing.group = imported_component.group.clone();
+            existing.description = imported_component.description.clone();
+            existing.body = imported_component.body.clone();
+        } else {
+            let mut component = imported_component.clone();
+            component.id = ws.alloc_id();
+            component.module = module;
+            ws.components.push(component);
+        }
+    }
+
+    if !preview.variables.is_empty() {
+        if adopt_base {
+            if let Some(base) = &imported_base {
+                if ws.environments.is_empty() {
+                    let env_id = ws.alloc_id();
+                    ws.environments.push(crate::model::Environment {
+                        id: env_id,
+                        name: "导入的环境".to_string(),
+                        vars: vec![KvRow::new("baseUrl", base, "前置 URL")],
+                    });
+                    ws.active_env = Some(env_id);
+                } else {
+                    let env_id = ws
+                        .active_env
+                        .or_else(|| ws.environments.first().map(|e| e.id));
+                    if let Some(env) =
+                        env_id.and_then(|id| ws.environments.iter_mut().find(|e| e.id == id))
+                    {
+                        env.set_base_url(base);
+                    }
+                }
+            }
+        }
+        let env_id = ws
+            .active_env
+            .or_else(|| ws.environments.first().map(|e| e.id));
+        if let Some(env) = env_id.and_then(|id| ws.environments.iter_mut().find(|e| e.id == id)) {
+            for (key, value) in &preview.variables {
+                if is_base_url_key(key) {
+                    continue;
+                }
+                if !env.vars.iter().any(|v| &v.key == key) {
+                    env.vars.push(KvRow::new(key, value, "导入的变量"));
+                }
+            }
+        }
+    }
+
+    (first_api, imported, preview.warnings.len())
+}
+
+fn apply_import_preview(ctx: Ctx) {
+    let preview = ctx.state.with(|s| s.import_preview.clone());
+    let Some(preview) = preview else { return };
+    if preview.selected_count() == 0 {
+        ctx.toast("请至少勾选一个接口", ToastKind::Info);
+        return;
+    }
+    let (first_api, imported, warnings) = ctx
+        .state
+        .with(|s| apply_import_to_workspace(&mut s.ws, &preview));
+    let model_count = preview.models.len();
+    let component_count = preview.components.len();
+    ctx.state.with(|s| {
+        s.import_preview = None;
+        s.import_kind = "OpenAPI/Swagger".to_string();
+        s.import_status = Some((
+            format!(
+                "已导入 {} 个接口{}{}{}",
+                imported,
+                if model_count > 0 {
+                    format!("、{model_count} 个数据模型")
+                } else {
+                    String::new()
+                },
+                if component_count > 0 {
+                    format!("、{component_count} 个组件")
+                } else {
+                    String::new()
+                },
+                if warnings > 0 {
+                    format!("，{} 条提示", warnings)
+                } else {
+                    String::new()
+                }
+            ),
+            true,
+        ));
+        s.dialog = Dialog::None;
+        s.touch();
+        if let Some(id) = first_api {
+            s.active = TabId::Api(id);
+            s.editor_tab = EditorTab::Params;
+            s.rail = Rail::Apis;
+            if !s.tabs.contains(&TabId::Api(id)) {
+                s.tabs.push(TabId::Api(id));
+            }
+        }
+    });
+    let active = ctx.state.with(|s| s.active);
+    ctx.active.set(active);
+    ctx.editor_tab.set(EditorTab::Params);
+    ctx.rail.set(Rail::Apis);
+    ctx.dialog.set(Dialog::None);
+    ctx.toast(
+        format!(
+            "已导入 {imported} 个接口{}{}",
+            if model_count > 0 {
+                format!("、{model_count} 个数据模型")
+            } else {
+                String::new()
+            },
+            if component_count > 0 {
+                format!("、{component_count} 个组件")
+            } else {
+                String::new()
+            }
+        ),
+        ToastKind::Success,
+    );
+    ctx.save();
+    ctx.bump();
+}
+
+fn env_dialog(ctx: Ctx) -> AnyElement {
+    let envs = ctx.state.with(|s| s.ws.environments.clone());
+    let selected = ctx.state.with(|s| s.env_selected);
+    let mut list = view().flex_col().gap(px(4.0));
+    for env in &envs {
+        let id = env.id;
+        let name = env.name.clone();
+        let base = env.base_url().to_string();
+        let is_sel = selected == Some(id);
+        list = list.child(
+            view()
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .bg(if is_sel {
+                    ui::primary().opacity(0.10)
+                } else {
+                    ui::tok("muted")
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| s.env_selected = Some(id));
+                    ctx.bump();
+                })
+                .child(text(name).text_size(px(12.5)).text_color(ui::ink()))
+                .child(
+                    text(if base.is_empty() {
+                        "未配置前置 URL".to_string()
+                    } else {
+                        base
+                    })
+                    .number_of_lines(1)
+                    .text_size(px(10.5))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted()),
+                ),
+        );
+    }
+    let card = overlay_card(480.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "环境管理",
+                "选择当前环境；前置 URL 和环境变量都在环境页修改",
+                ctx,
+            ))
+            .child(list)
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("新建环境", move || {
+                        ctx.state.with(|s| {
+                            let id = s.ws.alloc_id();
+                            s.ws.environments.push(crate::model::Environment {
+                                id,
+                                name: format!("环境 {}", s.ws.environments.len() + 1),
+                                vars: vec![KvRow::new(
+                                    "baseUrl",
+                                    "https://api.example.com",
+                                    "接口根地址",
+                                )],
+                            });
+                            s.env_selected = Some(id);
+                            s.touch();
+                        });
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("完成", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.open_tab(TabId::Env);
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn new_api_dialog(ctx: Ctx, folder: Id) -> AnyElement {
+    let (folders, name, method) = ctx.state.with(|s| {
+        (
+            s.ws.folders.clone(),
+            "新建接口".to_string(),
+            "GET".to_string(),
+        )
+    });
+    let input_name = signal(name);
+    let input_method = signal(method);
+    let input_folder = signal(folder);
+    let card = overlay_card(460.0);
+    let mut folder_row = view().flex_row().gap(px(4.0));
+    for f in &folders {
+        let id = f.id;
+        let path = ctx.state.with(|s| s.ws.folder_path(id));
+        let label = if path.is_empty() {
+            f.name.clone()
+        } else {
+            path
+        };
+        folder_row = folder_row.child(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(move || {
+                    if input_folder.get() == id {
+                        ui::primary().opacity(0.12)
+                    } else {
+                        ui::tok("muted")
+                    }
+                })
+                .on_press(move || input_folder.set(id))
+                .child(text(label).text_size(px(11.0)).text_color(move || {
+                    if input_folder.get() == id {
+                        ui::primary()
+                    } else {
+                        ui::muted()
+                    }
+                })),
+        );
+    }
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "新建接口",
+                "给它一个名字，稍后可以继续编辑",
+                ctx,
+            ))
+            .child(field_label("名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || input_name.get())
+                    .on_change(move |text: &str| input_name.set(text.to_string())),
+            )
+            .child(field_label("请求方法"))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(method_chip(input_method, "GET"))
+                    .child(method_chip(input_method, "POST"))
+                    .child(method_chip(input_method, "PUT"))
+                    .child(method_chip(input_method, "DELETE")),
+            )
+            .child(field_label("分组"))
+            .child(folder_row)
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("创建", move || {
+                        let name = input_name.get();
+                        let method = input_method.get();
+                        let folder = input_folder.get();
+                        let mut new_id = 0;
+                        ctx.state.with(|s| {
+                            if s.ws.modules.is_empty() {
+                                s.ws.add_module("默认模块");
+                            }
+                            let folder = ensure_folder(s, folder);
+                            let id = s.ws.alloc_id();
+                            new_id = id;
+                            let mut api = ApiDef::empty(
+                                id,
+                                folder,
+                                if name.trim().is_empty() {
+                                    "新建接口"
+                                } else {
+                                    name.trim()
+                                },
+                            );
+                            api.method = method;
+                            s.ws.apis.push(api);
+                            s.tabs.push(TabId::Api(id));
+                            s.active = TabId::Api(id);
+                            s.rail = Rail::Apis;
+                            s.dialog = Dialog::None;
+                            s.touch();
+                        });
+                        ctx.active.set(TabId::Api(new_id));
+                        ctx.rail.set(Rail::Apis);
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn method_chip(signal: Signal<String>, method: &'static str) -> View {
+    view()
+        .px(px(9.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .bg(move || {
+            if signal.get() == method {
+                ui::primary().opacity(0.12)
+            } else {
+                ui::tok("muted")
+            }
+        })
+        .on_press(move || signal.set(method.to_string()))
+        .child(
+            text(method)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if signal.get() == method {
+                        ui::primary()
+                    } else {
+                        ui::muted()
+                    }
+                }),
+        )
+}
+
+fn new_folder_dialog(ctx: Ctx, module: Id, parent: Option<Id>) -> AnyElement {
+    let name = signal(String::from("新目录"));
+    let nested = parent.is_some();
+    let card = overlay_card(400.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                if nested {
+                    "新建子目录"
+                } else {
+                    "新建接口目录"
+                },
+                if nested {
+                    "子目录会显示在当前目录下方"
+                } else {
+                    "目录会显示在所选模块下方"
+                },
+                ctx,
+            ))
+            .child(field_label(if nested {
+                "子目录名称"
+            } else {
+                "目录名称"
+            }))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("创建目录", move || {
+                        let name = name.get();
+                        let label = if name.trim().is_empty() {
+                            "新目录".to_string()
+                        } else {
+                            name.trim().to_string()
+                        };
+                        ctx.state.with(|s| {
+                            let module = if s.ws.module(module).is_some() {
+                                module
+                            } else {
+                                s.ws.modules.first().map(|m| m.id).unwrap_or(0)
+                            };
+                            if module == 0 {
+                                return;
+                            }
+                            let parent = parent.filter(|id| s.ws.folder(*id).is_some());
+                            let id = s.ws.alloc_id();
+                            s.ws.folders.push(Folder {
+                                id,
+                                name: label.clone(),
+                                expanded: true,
+                                description: String::new(),
+                                parent,
+                                module,
+                            });
+                            if let Some(m) = s.ws.module_mut(module) {
+                                m.expanded = true;
+                            }
+                            if let Some(parent) = parent {
+                                if let Some(f) = s.ws.folder_mut(parent) {
+                                    f.expanded = true;
+                                }
+                            }
+                            s.dialog = Dialog::None;
+                            s.touch();
+                        });
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.toast(format!("已创建目录“{label}”"), ToastKind::Success);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn new_model_dialog(ctx: Ctx, module: Id) -> AnyElement {
+    let name = signal(String::from("NewModel"));
+    let card = overlay_card(440.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "新建数据模型",
+                "数据模型会显示在模块的「数据模型」部分",
+                ctx,
+            ))
+            .child(field_label("模型名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(ui::hint("创建后可以添加字段、查看自动生成的 JSON 结构。"))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("创建模型", move || {
+                        let name = name.get();
+                        let label = if name.trim().is_empty() {
+                            "NewModel".to_string()
+                        } else {
+                            name.trim().to_string()
+                        };
+                        let mut new_id = 0;
+                        ctx.state.with(|s| {
+                            let module = if s.ws.module(module).is_some() {
+                                module
+                            } else {
+                                s.ws.modules.first().map(|m| m.id).unwrap_or(0)
+                            };
+                            if module == 0 {
+                                return;
+                            }
+                            let id = s.ws.alloc_id();
+                            new_id = id;
+                            s.ws.data_models.push(DataModel {
+                                id,
+                                module,
+                                name: label.clone(),
+                                description: String::new(),
+                                fields: vec![ModelField::new("id", "integer")],
+                                expanded: true,
+                            });
+                            if let Some(m) = s.ws.module_mut(module) {
+                                m.expanded = true;
+                                m.show_models = true;
+                            }
+                            s.dialog = Dialog::None;
+                            s.active = TabId::DataModel(id);
+                            if !s.tabs.contains(&TabId::DataModel(id)) {
+                                s.tabs.push(TabId::DataModel(id));
+                            }
+                            s.touch();
+                        });
+                        if new_id != 0 {
+                            ctx.active.set(TabId::DataModel(new_id));
+                        }
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.toast(format!("已创建数据模型“{label}”"), ToastKind::Success);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn new_component_dialog(ctx: Ctx, module: Id) -> AnyElement {
+    let name = signal(String::from("新组件"));
+    let selected_group = ctx.state.with(|s| s.dialog_group.clone());
+    let mut groups = view().flex_row().flex_wrap().gap(px(4.0));
+    for group in COMPONENT_GROUPS {
+        let active = selected_group == group;
+        groups = groups.child(
+            view()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    ui::primary().opacity(0.12)
+                } else {
+                    ui::tok("muted")
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| s.dialog_group = group.to_string());
+                    ctx.bump();
+                })
+                .child(text(group).text_size(px(11.0)).text_color(if active {
+                    ui::primary()
+                } else {
+                    ui::muted()
+                })),
+        );
+    }
+    let card = overlay_card(460.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "新建组件",
+                "组件会显示在模块的「组件库」部分",
+                ctx,
+            ))
+            .child(field_label("组件分组"))
+            .child(groups)
+            .child(field_label("组件名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(ui::hint("创建后可以编辑说明和组件内容（支持 {{变量}}）。"))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("创建组件", move || {
+                        let name = name.get();
+                        let label = if name.trim().is_empty() {
+                            "新组件".to_string()
+                        } else {
+                            name.trim().to_string()
+                        };
+                        let mut new_id = 0;
+                        ctx.state.with(|s| {
+                            let module = if s.ws.module(module).is_some() {
+                                module
+                            } else {
+                                s.ws.modules.first().map(|m| m.id).unwrap_or(0)
+                            };
+                            if module == 0 {
+                                return;
+                            }
+                            let id = s.ws.alloc_id();
+                            new_id = id;
+                            let group = s.dialog_group.clone();
+                            s.ws.components.push(ComponentDef {
+                                id,
+                                module,
+                                name: label.clone(),
+                                group,
+                                description: String::new(),
+                                body: "{}".to_string(),
+                            });
+                            if let Some(m) = s.ws.module_mut(module) {
+                                m.expanded = true;
+                                m.show_components = true;
+                            }
+                            s.dialog = Dialog::None;
+                            s.active = TabId::Component(id);
+                            if !s.tabs.contains(&TabId::Component(id)) {
+                                s.tabs.push(TabId::Component(id));
+                            }
+                            s.touch();
+                        });
+                        if new_id != 0 {
+                            ctx.active.set(TabId::Component(new_id));
+                        }
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.toast(format!("已创建组件“{label}”"), ToastKind::Success);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn new_module_dialog(ctx: Ctx) -> AnyElement {
+    let name = signal(String::from("新模块"));
+    let card = overlay_card(420.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "新建模块",
+                "模块是接口树的最上层，目录和接口都放在模块里",
+                ctx,
+            ))
+            .child(field_label("模块名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(ui::hint(
+                "创建后可以在模块里新建目录、导入 OpenAPI/Swagger，或直接添加接口。",
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("创建模块", move || {
+                        let name = name.get();
+                        let label = if name.trim().is_empty() {
+                            "新模块".to_string()
+                        } else {
+                            name.trim().to_string()
+                        };
+                        ctx.state.with(|s| {
+                            s.ws.add_module(&label);
+                            s.import_module = s.ws.modules.last().map(|m| m.id).unwrap_or(0);
+                            s.dialog = Dialog::None;
+                            s.touch();
+                        });
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.toast(format!("已创建模块“{label}”"), ToastKind::Success);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn rename_module_dialog(ctx: Ctx, id: Id) -> AnyElement {
+    let initial = ctx
+        .state
+        .with(|s| s.ws.module(id).map(|m| m.name.clone()).unwrap_or_default());
+    let name = signal(initial);
+    let card = overlay_card(400.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "重命名模块",
+                "名称会显示在左侧接口树的最上层",
+                ctx,
+            ))
+            .child(field_label("模块名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("保存", move || {
+                        let name = name.get();
+                        ctx.state.with(|s| {
+                            if let Some(m) = s.ws.module_mut(id) {
+                                m.name = if name.trim().is_empty() {
+                                    "未命名模块".to_string()
+                                } else {
+                                    name.trim().to_string()
+                                };
+                                s.touch();
+                            }
+                            s.dialog = Dialog::None;
+                        });
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn rename_folder_dialog(ctx: Ctx, id: Id) -> AnyElement {
+    let initial = ctx
+        .state
+        .with(|s| s.ws.folder(id).map(|f| f.name.clone()).unwrap_or_default());
+    let name = signal(initial);
+    let card = overlay_card(400.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title("重命名分组", "名称会显示在左侧接口树中", ctx))
+            .child(field_label("分组名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("保存", move || {
+                        let name = name.get();
+                        ctx.state.with(|s| {
+                            if let Some(f) = s.ws.folders.iter_mut().find(|f| f.id == id) {
+                                f.name = name;
+                                s.touch();
+                            }
+                            s.dialog = Dialog::None;
+                        });
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn rename_api_dialog(ctx: Ctx, id: Id) -> AnyElement {
+    let initial = ctx
+        .state
+        .with(|s| s.ws.api(id).map(|a| a.name.clone()).unwrap_or_default());
+    let name = signal(initial);
+    let card = overlay_card(420.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "重命名接口",
+                "名称会显示在左侧接口树和文档标题中",
+                ctx,
+            ))
+            .child(field_label("接口名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("保存", move || {
+                        let name = name.get();
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                a.name = if name.trim().is_empty() {
+                                    "未命名接口".to_string()
+                                } else {
+                                    name.trim().to_string()
+                                };
+                                s.touch();
+                            }
+                            s.dialog = Dialog::None;
+                        });
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn move_api_dialog(ctx: Ctx, id: Id) -> AnyElement {
+    let (folders, current) = ctx.state.with(|s| {
+        (
+            s.ws.folders.clone(),
+            s.ws.api(id).map(|a| a.folder).unwrap_or(0),
+        )
+    });
+    let selected = signal(current);
+    let card = overlay_card(440.0);
+    let mut chips = view().flex_row().gap(px(4.0));
+    for folder in &folders {
+        let fid = folder.id;
+        let path = ctx.state.with(|s| s.ws.folder_path(fid));
+        let label = if path.is_empty() {
+            folder.name.clone()
+        } else {
+            path
+        };
+        chips = chips.child(
+            view()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .bg(move || {
+                    if selected.get() == fid {
+                        ui::primary().opacity(0.12)
+                    } else {
+                        ui::tok("muted")
+                    }
+                })
+                .on_press(move || selected.set(fid))
+                .child(text(label).text_size(px(11.5)).text_color(move || {
+                    if selected.get() == fid {
+                        ui::primary()
+                    } else {
+                        ui::muted()
+                    }
+                })),
+        );
+    }
+    let picker: AnyElement = if folders.is_empty() {
+        view()
+            .child(ui::hint("还没有目录，保存时会自动创建默认目录"))
+            .into_element()
+    } else {
+        chips.into_element()
+    };
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title("移动到目录", "选择接口要放进的目录", ctx))
+            .child(field_label("目标目录"))
+            .child(picker)
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("移动", move || {
+                        let target = selected.get();
+                        ctx.state.with(|s| {
+                            if s.ws.modules.is_empty() {
+                                s.ws.add_module("默认模块");
+                            }
+                            let target = ensure_folder(s, target);
+                            if let Some(a) = s.ws.api_mut(id) {
+                                a.folder = target;
+                            }
+                            if let Some(module_id) = s.ws.folder(target).map(|f| f.module) {
+                                if let Some(module) = s.ws.module_mut(module_id) {
+                                    module.expanded = true;
+                                }
+                            }
+                            s.ws.folders
+                                .iter_mut()
+                                .filter(|f| f.id == target)
+                                .for_each(|f| f.expanded = true);
+                            s.touch();
+                        });
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.toast("接口已移动", ToastKind::Success);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn new_suite_dialog(ctx: Ctx) -> AnyElement {
+    let name = signal(String::from("新测试场景"));
+    let card = overlay_card(420.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "新建测试场景",
+                "把几个接口串成一条自动化流程",
+                ctx,
+            ))
+            .child(field_label("场景名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("创建", move || {
+                        let name = name.get();
+                        let mut new_id = 0;
+                        ctx.state.with(|s| {
+                            let id = s.ws.alloc_id();
+                            new_id = id;
+                            let api_ids = s.ws.apis.iter().take(1).map(|a| a.id).collect();
+                            s.ws.suites.push(TestSuite {
+                                id,
+                                name: if name.trim().is_empty() {
+                                    "新测试场景".to_string()
+                                } else {
+                                    name.trim().to_string()
+                                },
+                                description: String::new(),
+                                api_ids,
+                                assertions: Vec::new(),
+                                stop_on_failure: false,
+                                last_run_id: None,
+                            });
+                            s.selected_suite = Some(id);
+                            s.tabs.push(TabId::Suite(id));
+                            s.active = TabId::Suite(id);
+                            s.rail = Rail::Tests;
+                            s.dialog = Dialog::None;
+                            s.touch();
+                        });
+                        ctx.active.set(TabId::Suite(new_id));
+                        ctx.rail.set(Rail::Tests);
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn about_dialog(ctx: Ctx) -> AnyElement {
+    let card = overlay_card(420.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title("关于 RustAPI Studio", "用 Native Shell 与 Rust 构建", ctx))
+            .child(ui::body("一个本地优先的接口工作台：导入、调试、断言、Mock 与自动化测试。"))
+            .child(ui::hint("界面使用 NSH 原生组件与主题令牌，同一套代码可运行在 macOS、Windows、Linux、iOS、Android 与 Web。"))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("复制 OpenAPI", move || {
+                        let value = ctx.state.with(|s| crate::exporter::to_openapi(&s.ws));
+                        if let Ok(text) = serde_json::to_string_pretty(&value) {
+                            let _ = set_clipboard(text);
+                            ctx.toast("OpenAPI 文档已复制", ToastKind::Success);
+                        }
+                    }))
+                    .child(ui::primary_button("知道了", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn confirm_dialog(
+    ctx: Ctx,
+    title: &'static str,
+    message: &'static str,
+    action: &'static str,
+    on_confirm: impl Fn() + 'static,
+) -> AnyElement {
+    let card = overlay_card(400.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(title, message, ctx))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button(action, on_confirm)),
+            ),
+    )
+    .into_element()
+}
+
+fn field_label(label: &'static str) -> View {
+    view().child(ui::caption(label))
+}
+
+// ---------------------------------------------------------------------------
+// Drawer (narrow windows)
+// ---------------------------------------------------------------------------
+
+fn drawer(ctx: Ctx) -> AnyElement {
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .flex_row()
+        .bg(rgba(0x0F172A4D))
+        .on_press(move || ctx.drawer.set(false))
+        .child(rail(ctx))
+        .child(sidebar(ctx))
+        .into_element()
+}
+
+fn expectation_drawer_host(ctx: Ctx) -> AnyElement {
+    dynamic(move || {
+        // Only these two decide whether the drawer is rebuilt; reading the
+        // draft here would remount every input on each typed character.
+        let open = ctx.expect_open.get();
+        let _structure = ctx.expect_rev.get();
+        if !open {
+            return Vec::new();
+        }
+        let Some(draft) = ctx.expect_drawer.get_untracked() else {
+            return Vec::new();
+        };
+        vec![expectation_drawer(ctx, draft)]
+    })
+    .into_element()
+}
+
+fn bump_expectation_shape(ctx: Ctx) {
+    ctx.expect_rev.update(|v| *v = v.wrapping_add(1));
+}
+
+fn close_expectation_drawer(ctx: Ctx) {
+    ctx.expect_open.set(false);
+    ctx.expect_drawer.set(None);
+    bump_expectation_shape(ctx);
+}
+
+/// A small square-ish chip used for the drawer's position / comparator
+/// choices instead of a nested pop-up that would cover the form.
+fn drawer_choice(label: &'static str, selected: bool, on_press: impl Fn() + 'static) -> View {
+    view()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .border(px(1.0))
+        .border_color(if selected {
+            ui::primary().opacity(0.45)
+        } else {
+            ui::line()
+        })
+        .bg(if selected {
+            ui::primary().opacity(0.12)
+        } else {
+            ui::card()
+        })
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(10.5))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    ui::primary()
+                } else {
+                    ui::muted()
+                }),
+        )
+}
+
+fn drawer_label(text_value: &'static str) -> View {
+    view().w(px(52.0)).child(ui::hint(text_value))
+}
+
+fn expectation_condition_row(ctx: Ctx, index: usize, condition: &MockCondition) -> View {
+    let condition = condition.clone();
+    let location = condition.location.clone();
+    let comparator = condition.comparator.clone();
+    let mut locations = view().flex_row().items_center().gap(px(4.0));
+    for choice in ["Query", "Header", "Path", "Body"] {
+        let selected = location == choice;
+        locations = locations.child(drawer_choice(choice, selected, move || {
+            ctx.expect_drawer.update(|d| {
+                if let Some(d) = d {
+                    if let Some(condition) = d.conditions.get_mut(index) {
+                        condition.location = choice.to_string();
+                    }
+                }
+            });
+            ctx.bump();
+        }));
+    }
+    let mut comparators = view().flex_row().items_center().gap(px(4.0));
+    for choice in ["等于", "不等于", "包含", "存在"] {
+        let selected = comparator == choice;
+        comparators = comparators.child(drawer_choice(choice, selected, move || {
+            ctx.expect_drawer.update(|d| {
+                if let Some(d) = d {
+                    if let Some(condition) = d.conditions.get_mut(index) {
+                        condition.comparator = choice.to_string();
+                    }
+                }
+            });
+            ctx.bump();
+        }));
+    }
+    view()
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(ui::tok("muted"))
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui::caption(format!("条件 {}", index + 1)))
+                .child(view().flex_1())
+                .child(ui::icon_button(icons::Close, "删除条件", move || {
+                    ctx.expect_drawer.update(|d| {
+                        if let Some(d) = d {
+                            if index < d.conditions.len() {
+                                d.conditions.remove(index);
+                            }
+                            if d.conditions.is_empty() {
+                                d.conditions.push(MockCondition::empty());
+                            }
+                        }
+                    });
+                    bump_expectation_shape(ctx);
+                    ctx.bump();
+                })),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(drawer_label("参数位置"))
+                .child(locations),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(drawer_label("参数名"))
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .text_color(ui::ink())
+                        .placeholder("例如 limit")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || {
+                            ctx.rev.get();
+                            ctx.expect_drawer
+                                .get()
+                                .and_then(|d| d.conditions.get(index).map(|c| c.key.clone()))
+                                .unwrap_or_default()
+                        })
+                        .on_change(move |text: &str| {
+                            ctx.expect_drawer.update(|d| {
+                                if let Some(d) = d {
+                                    if let Some(condition) = d.conditions.get_mut(index) {
+                                        condition.key = text.to_string();
+                                    }
+                                }
+                            });
+                        }),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(drawer_label("比较"))
+                .child(comparators),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(drawer_label("参数值"))
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(12.0))
+                        .text_color(ui::ink())
+                        .placeholder("期望匹配的值")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || {
+                            ctx.rev.get();
+                            ctx.expect_drawer
+                                .get()
+                                .and_then(|d| d.conditions.get(index).map(|c| c.value.clone()))
+                                .unwrap_or_default()
+                        })
+                        .on_change(move |text: &str| {
+                            ctx.expect_drawer.update(|d| {
+                                if let Some(d) = d {
+                                    if let Some(condition) = d.conditions.get_mut(index) {
+                                        condition.value = text.to_string();
+                                    }
+                                }
+                            });
+                        }),
+                ),
+        )
+}
+
+/// The right-side drawer opened by + 新建期望 / clicking an expectation row.
+fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
+    let width = (window().width.0 * 0.46)
+        .min(640.0)
+        .min(window().width.0 - 32.0)
+        .max(320.0);
+    let editing = draft.editing.is_some();
+    let api_id = draft.api;
+    let tab = draft.tab;
+    let enabled = draft.enabled;
+
+    let mut content = view().flex_col().gap(px(14.0));
+    content = content.child(
+        view()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        text("期望名称")
+                            .text_size(px(11.5))
+                            .text_color(ui::ink()),
+                    )
+                    .child(
+                        text("*")
+                            .text_size(px(11.5))
+                            .text_color(ui::tok("destructive")),
+                    ),
+            )
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::tok("input"))
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .placeholder("给这个期望起个名字")
+                    .placeholder_color(ui::muted().light)
+                    .value(move || {
+                        ctx.rev.get();
+                        ctx.expect_drawer
+                            .get()
+                            .map(|d| d.name)
+                            .unwrap_or_default()
+                    })
+                    .on_change(move |text: &str| {
+                        ctx.expect_drawer.update(|d| {
+                            if let Some(d) = d {
+                                d.name = text.to_string();
+                            }
+                        });
+                    }),
+            ),
+    );
+
+    let mut conditions = view().flex_col().gap(px(8.0));
+    for (index, condition) in draft.conditions.iter().enumerate() {
+        conditions = conditions.child(expectation_condition_row(ctx, index, condition));
+    }
+    content = content.child(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::caption("参数条件"))
+                    .child(view().flex_1())
+                    .child(ui::outline_button("+ 添加条件", move || {
+                        ctx.expect_drawer.update(|d| {
+                            if let Some(d) = d {
+                                d.conditions.push(MockCondition::empty());
+                            }
+                        });
+                        bump_expectation_shape(ctx);
+                        ctx.bump();
+                    })),
+            )
+            .child(conditions),
+    );
+
+    content = content.child(ui::divider());
+
+    // 返回数据: Body / Headers / 更多设置.
+    let mut tabs = view().flex_row().items_center().gap(px(4.0));
+    for (index, label) in [(0u8, "Body"), (1, "Headers"), (2, "更多设置")] {
+        let selected = tab == index;
+        tabs = tabs.child(drawer_choice(label, selected, move || {
+            ctx.expect_drawer.update(|d| {
+                if let Some(d) = d {
+                    d.tab = index;
+                }
+            });
+            bump_expectation_shape(ctx);
+            ctx.bump();
+        }));
+    }
+    content = content.child(
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(ui::caption("返回数据"))
+                    .child(view().flex_1())
+                    .child(tabs)
+                    .when(tab == 0, |v| {
+                        v.child(ui::outline_button("自动生成", move || {
+                            let generated = ctx.state.with(|s| {
+                                s.ws.api(api_id).map(|api| {
+                                    if !api.mock_body.trim().is_empty() {
+                                        api.mock_body.clone()
+                                    } else {
+                                        crate::mock::example_body(api)
+                                    }
+                                })
+                            });
+                            if let Some(body) = generated {
+                                ctx.expect_drawer.update(|d| {
+                                    if let Some(d) = d {
+                                        d.body = body;
+                                    }
+                                });
+                                ctx.bump();
+                            }
+                        }))
+                    }),
+            )
+            .when(tab == 0, |v| {
+                v.child(
+                    input()
+                        .multiline(true)
+                        .h(px(200.0))
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(11.5))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder("期望返回的 JSON / 文本")
+                        .placeholder_color(ui::muted().light)
+                        .value(move || {
+                            ctx.rev.get();
+                            ctx.expect_drawer
+                                .get()
+                                .map(|d| d.body)
+                                .unwrap_or_default()
+                        })
+                        .on_change(move |text: &str| {
+                            ctx.expect_drawer.update(|d| {
+                                if let Some(d) = d {
+                                    d.body = text.to_string();
+                                }
+                            });
+                        }),
+                )
+            })
+            .when(tab == 1, |v| {
+                let mut rows = view().flex_col().gap(px(5.0));
+                for index in 0..draft.headers.len() {
+                    rows = rows.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                input()
+                                    .w(px(150.0))
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(ui::card())
+                                    .border(px(1.0))
+                                    .border_color(ui::line())
+                                    .text_size(px(11.5))
+                                    .text_color(ui::ink())
+                                    .placeholder("Header")
+                                    .placeholder_color(ui::muted().light)
+                                    .value(move || {
+                                        ctx.rev.get();
+                                        ctx.expect_drawer
+                                            .get()
+                                            .and_then(|d| d.headers.get(index).map(|r| r.key.clone()))
+                                            .unwrap_or_default()
+                                    })
+                                    .on_change(move |text: &str| {
+                                        ctx.expect_drawer.update(|d| {
+                                            if let Some(d) = d {
+                                                if let Some(row) = d.headers.get_mut(index) {
+                                                    row.key = text.to_string();
+                                                }
+                                            }
+                                        });
+                                    }),
+                            )
+                            .child(
+                                input()
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(ui::card())
+                                    .border(px(1.0))
+                                    .border_color(ui::line())
+                                    .text_size(px(11.5))
+                                    .text_color(ui::ink())
+                                    .placeholder("值")
+                                    .placeholder_color(ui::muted().light)
+                                    .value(move || {
+                                        ctx.rev.get();
+                                        ctx.expect_drawer
+                                            .get()
+                                            .and_then(|d| d.headers.get(index).map(|r| r.value.clone()))
+                                            .unwrap_or_default()
+                                    })
+                                    .on_change(move |text: &str| {
+                                        ctx.expect_drawer.update(|d| {
+                                            if let Some(d) = d {
+                                                if let Some(row) = d.headers.get_mut(index) {
+                                                    row.value = text.to_string();
+                                                }
+                                            }
+                                        });
+                                    }),
+                            )
+                            .child(ui::icon_button(icons::Close, "删除 Header", move || {
+                                ctx.expect_drawer.update(|d| {
+                                    if let Some(d) = d {
+                                        if index < d.headers.len() {
+                                            d.headers.remove(index);
+                                        }
+                                    }
+                                });
+                                bump_expectation_shape(ctx);
+                                ctx.bump();
+                            })),
+                    );
+                }
+                v.child(rows).child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::outline_button("+ 添加 Header", move || {
+                            ctx.expect_drawer.update(|d| {
+                                if let Some(d) = d {
+                                    d.headers.push(KvRow::empty());
+                                }
+                            });
+                            bump_expectation_shape(ctx);
+                            ctx.bump();
+                        }))
+                        .child(ui::hint("仅在这个期望匹配时附加到响应")),
+                )
+            })
+            .when(tab == 2, |v| {
+                v.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(ui::hint("状态码"))
+                                .child(
+                                    input()
+                                        .w(px(100.0))
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(ui::card())
+                                        .border(px(1.0))
+                                        .border_color(ui::line())
+                                        .text_size(px(12.0))
+                                        .text_color(ui::ink())
+                                        .value(move || {
+                                            ctx.rev.get();
+                                            ctx.expect_drawer
+                                                .get()
+                                                .map(|d| d.status)
+                                                .unwrap_or_default()
+                                        })
+                                        .on_change(move |text: &str| {
+                                            ctx.expect_drawer.update(|d| {
+                                                if let Some(d) = d {
+                                                    d.status = text.to_string();
+                                                }
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(ui::hint("启用"))
+                                .child(drawer_choice(
+                                    if enabled { "已启用" } else { "已停用" },
+                                    enabled,
+                                    move || {
+                                        ctx.expect_drawer.update(|d| {
+                                            if let Some(d) = d {
+                                                d.enabled = !d.enabled;
+                                            }
+                                        });
+                                        bump_expectation_shape(ctx);
+                                        ctx.bump();
+                                    },
+                                )),
+                        ),
+                )
+            }),
+    );
+
+    let panel = view()
+        .w(px(width))
+        .h_full()
+        .flex_col()
+        .bg(ui::card())
+        .border_l(px(1.0))
+        .border_l_color(ui::line())
+        .shadow_lg()
+        .child(
+            view()
+                .h(px(56.0))
+                .px(px(16.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    text(if editing { "编辑期望" } else { "新建期望" })
+                        .flex_1()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(ui::icon_button(icons::Close, "关闭", move || {
+                    close_expectation_drawer(ctx);
+                    ctx.bump();
+                })),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .child(view().p(px(16.0)).child(content)),
+        )
+        .child(
+            view()
+                .h(px(58.0))
+                .px(px(16.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_t(px(1.0))
+                .border_t_color(ui::line())
+                .when(editing, |v| {
+                    v.child(ui::outline_button("删除期望", {
+                        let editing_id = draft.editing;
+                        move || {
+                            if let Some(expectation_id) = editing_id {
+                                ctx.state.with(|s| {
+                                    if let Some(api) = s.ws.api_mut(api_id) {
+                                        api.mock_expectations
+                                            .retain(|e| e.id != expectation_id);
+                                        s.touch();
+                                    }
+                                    s.sync_mock();
+                                });
+                            }
+                            close_expectation_drawer(ctx);
+                            ctx.toast("期望已删除", ToastKind::Info);
+                            ctx.bump();
+                        }
+                    }))
+                })
+                .child(view().flex_1())
+                .child(ui::outline_button("取消", move || {
+                    close_expectation_drawer(ctx);
+                    ctx.bump();
+                }))
+                .child(ui::primary_button("保存", move || {
+                    let Some(draft) = ctx.expect_drawer.get() else {
+                        return;
+                    };
+                    let name = draft.name.trim().to_string();
+                    if name.is_empty() {
+                        ctx.toast("请填写期望名称", ToastKind::Error);
+                        ctx.bump();
+                        return;
+                    }
+                    let conditions: Vec<MockCondition> = draft
+                        .conditions
+                        .iter()
+                        .filter(|c| !c.key.trim().is_empty())
+                        .cloned()
+                        .collect();
+                    let headers: Vec<KvRow> = draft
+                        .headers
+                        .iter()
+                        .filter(|r| !r.key.trim().is_empty())
+                        .cloned()
+                        .collect();
+                    let status = draft.status.trim().parse::<u16>().unwrap_or(200).max(100);
+                    let enabled = draft.enabled;
+                    let body = draft.body.clone();
+                    let editing_id = draft.editing;
+                    ctx.state.with(|s| {
+                        let expectation_id =
+                            editing_id.unwrap_or_else(|| s.ws.alloc_id());
+                        if let Some(api) = s.ws.api_mut(api_id) {
+                            if let Some(existing) = api
+                                .mock_expectations
+                                .iter_mut()
+                                .find(|e| e.id == expectation_id)
+                            {
+                                existing.name = name.clone();
+                                existing.conditions = conditions.clone();
+                                existing.status = status;
+                                existing.body = body.clone();
+                                existing.headers = headers.clone();
+                                existing.enabled = enabled;
+                            } else {
+                                api.mock_expectations.push(MockExpectation {
+                                    id: expectation_id,
+                                    name: name.clone(),
+                                    conditions: conditions.clone(),
+                                    status,
+                                    body: body.clone(),
+                                    headers: headers.clone(),
+                                    enabled,
+                                });
+                            }
+                            s.touch();
+                        }
+                        s.sync_mock();
+                    });
+                    close_expectation_drawer(ctx);
+                    ctx.toast("期望已保存", ToastKind::Success);
+                    ctx.bump();
+                })),
+        );
+
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .flex_row()
+        .justify_end()
+        .bg(rgba(0x0F172A4D))
+        .child(panel)
+        .into_element()
+}
+
+fn toast_host(ctx: Ctx) -> impl IntoElement {
+    dynamic(move || {
+        let Some(toast) = ctx.toast.get() else {
+            return Vec::new();
+        };
+        let (bg, fg, icon) = match toast.kind {
+            ToastKind::Success => (ui::tok("success"), ui::tok("success"), icons::Check),
+            ToastKind::Error => (ui::tok("destructive"), ui::tok("destructive"), icons::Close),
+            ToastKind::Info => (ui::tok("info"), ui::tok("info"), icons::Zap),
+        };
+        vec![overlay()
+            .absolute()
+            .inset(px(0.0))
+            .w_full()
+            .h_full()
+            .pointer_events(PointerEvents::None)
+            .child(
+                view()
+                    .absolute()
+                    .right(px(18.0))
+                    .bottom(px(18.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(bg.opacity(0.35))
+                    .shadow_md()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(ui::icon(icon, 14.0, fg))
+                    .child(text(toast.text).text_size(px(12.0)).text_color(ui::ink())),
+            )
+            .into_element()]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+fn send_request(ctx: Ctx, id: Id) {
+    let (api, env) = ctx
+        .state
+        .with(|s| (s.ws.api(id).cloned(), s.ws.active_environment().cloned()));
+    let Some(api) = api else { return };
+    let timeout_ms = api.timeout_ms.max(1_000);
+    let token = ctx.state.with(|s| s.begin_request(id, timeout_ms));
+    ctx.bump();
+    let request = crate::http::prepare(&api, env.as_ref());
+    // The task is detached from the button that started it: a view that goes
+    // away must not cancel the request and leave the interface stuck.
+    Owner::detached().run(move || {
+        spawn(async move {
+            let result = match request {
+                Ok(request) => {
+                    let request_url = request.url.clone();
+                    match blocking(move || crate::http::send_prepared(&request)).await {
+                        Ok(Ok(mut response)) => {
+                            response.url = request_url;
+                            Ok(response)
+                        }
+                        Ok(Err(error)) => Err(error),
+                        Err(error) => Err(format!("请求任务失败：{error}")),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            ctx.state.with(|s| {
+                // A newer send for this interface owns the response pane.
+                let newest = s.end_request(token);
+                if !newest {
+                    return;
+                }
+                match result {
+                    Ok(response) => {
+                        let name = s.ws.api(id).map(|a| a.name.clone()).unwrap_or_default();
+                        let method = s.ws.api(id).map(|a| a.method.clone()).unwrap_or_default();
+                        if let Some(api) = s.ws.api_mut(id) {
+                            api.last_response = Some(response.clone());
+                            api.last_error = None;
+                        }
+                        let history_id = s.ws.alloc_id();
+                        s.ws.add_history(HistoryEntry {
+                            id: history_id,
+                            api_id: id,
+                            name,
+                            method,
+                            url: response.url.clone(),
+                            status: Some(response.status),
+                            time_ms: response.time_ms,
+                            size: response.size,
+                            at: now_label(),
+                            error: None,
+                            response: Some(response),
+                        });
+                        s.touch();
+                    }
+                    Err(error) => {
+                        if let Some(api) = s.ws.api_mut(id) {
+                            api.last_error = Some(error.clone());
+                        }
+                        let history_id = s.ws.alloc_id();
+                        s.ws.add_history(HistoryEntry {
+                            id: history_id,
+                            api_id: id,
+                            name: s.ws.api(id).map(|a| a.name.clone()).unwrap_or_default(),
+                            method: s.ws.api(id).map(|a| a.method.clone()).unwrap_or_default(),
+                            url: s.ws.api(id).map(|a| a.url.clone()).unwrap_or_default(),
+                            status: None,
+                            time_ms: 0,
+                            size: 0,
+                            at: now_label(),
+                            error: Some(error.clone()),
+                            response: None,
+                        });
+                        s.touch();
+                    }
+                }
+            });
+            ctx.save();
+            ctx.bump();
+        });
+    });
+}
+
+fn case_api(api: &ApiDef, case: &ApiCase) -> ApiDef {
+    let mut request_api = api.clone();
+    if !case.url.trim().is_empty() {
+        request_api.url = case.url.clone();
+    }
+    request_api.params = case.params.clone();
+    request_api.headers = case.headers.clone();
+    request_api.body = case.body.clone();
+    if !case.body.trim().is_empty() && request_api.body_mode == BodyMode::None {
+        request_api.body_mode = BodyMode::Json;
+    }
+    request_api
+}
+
+fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
+    let Some((api, case, env)) = ctx.state.with(|s| {
+        let api = s.ws.api(api_id).cloned()?;
+        let case = api.cases.iter().find(|c| c.id == case_id).cloned()?;
+        Some((api, case, s.ws.active_environment().cloned()))
+    }) else {
+        return;
+    };
+    let request_api = case_api(&api, &case);
+    let assertions = if case.assertions.is_empty() {
+        api.tests.clone()
+    } else {
+        case.assertions.clone()
+    };
+    let token = ctx
+        .state
+        .with(|s| s.begin_request(api_id, api.timeout_ms.max(1_000)));
+    ctx.bump();
+    let request = crate::http::prepare(&request_api, env.as_ref());
+    Owner::detached().run(move || {
+        spawn(async move {
+            let result = match request {
+                Ok(request) => {
+                    let request_url = request.url.clone();
+                    match blocking(move || crate::http::send_prepared(&request)).await {
+                        Ok(Ok(mut response)) => {
+                            response.url = request_url;
+                            Ok(response)
+                        }
+                        Ok(Err(error)) => Err(error),
+                        Err(error) => Err(format!("请求任务失败：{error}")),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            ctx.state.with(|s| {
+                let newest = s.end_request(token);
+                if !newest {
+                    return;
+                }
+                match result {
+                    Ok(response) => {
+                        let checks: Vec<CheckResult> =
+                            assertions.iter().map(|a| evaluate(a, &response)).collect();
+                        let passed = checks.iter().all(|c| c.passed);
+                        if let Some(case) =
+                            s.ws.api_mut(api_id)
+                                .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
+                        {
+                            case.last_response = Some(response.clone());
+                            case.last_passed = Some(passed);
+                            case.last_checked = format!("{} ms", response.time_ms);
+                        }
+                        let history_id = s.ws.alloc_id();
+                        s.ws.add_history(HistoryEntry {
+                            id: history_id,
+                            api_id,
+                            name: s.ws.api(api_id).map(|a| a.name.clone()).unwrap_or_default(),
+                            method: api.method.clone(),
+                            url: response.url.clone(),
+                            status: Some(response.status),
+                            time_ms: response.time_ms,
+                            size: response.size,
+                            at: now_label(),
+                            error: None,
+                            response: Some(response),
+                        });
+                        s.touch();
+                    }
+                    Err(error) => {
+                        if let Some(case) =
+                            s.ws.api_mut(api_id)
+                                .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
+                        {
+                            case.last_passed = Some(false);
+                            case.last_checked = "请求失败".to_string();
+                        }
+                        s.touch();
+                        let _ = error;
+                    }
+                }
+            });
+            ctx.save();
+            ctx.bump();
+        });
+    });
+}
+
+fn run_all_cases(ctx: Ctx, api_id: Id) {
+    let Some((api, cases, env)) = ctx.state.with(|s| {
+        let api = s.ws.api(api_id).cloned()?;
+        let cases = api.cases.clone();
+        Some((api, cases, s.ws.active_environment().cloned()))
+    }) else {
+        return;
+    };
+    if cases.is_empty() {
+        ctx.toast("还没有测试用例", ToastKind::Info);
+        return;
+    }
+    let timeout = api.timeout_ms.max(1_000) * cases.len() as u64 + 30_000;
+    let token = ctx.state.with(|s| s.begin_request(api_id, timeout));
+    ctx.toast(format!("开始运行 {} 个用例", cases.len()), ToastKind::Info);
+    ctx.bump();
+    Owner::detached().run(move || {
+        spawn(async move {
+            for case in cases {
+                let request_api = case_api(&api, &case);
+                let assertions = if case.assertions.is_empty() {
+                    api.tests.clone()
+                } else {
+                    case.assertions.clone()
+                };
+                let request = match crate::http::prepare(&request_api, env.as_ref()) {
+                    Ok(request) => request,
+                    Err(_) => {
+                        ctx.state.with(|s| {
+                            if let Some(case) =
+                                s.ws.api_mut(api_id)
+                                    .and_then(|a| a.cases.iter_mut().find(|c| c.id == case.id))
+                            {
+                                case.last_passed = Some(false);
+                                case.last_checked = "请求失败".to_string();
+                            }
+                        });
+                        ctx.bump();
+                        continue;
+                    }
+                };
+                let sent = blocking(move || crate::http::send_prepared(&request)).await;
+                match sent {
+                    Ok(Ok(response)) => {
+                        let checks: Vec<CheckResult> =
+                            assertions.iter().map(|a| evaluate(a, &response)).collect();
+                        let passed = checks.iter().all(|c| c.passed);
+                        ctx.state.with(|s| {
+                            if let Some(case) =
+                                s.ws.api_mut(api_id)
+                                    .and_then(|a| a.cases.iter_mut().find(|c| c.id == case.id))
+                            {
+                                case.last_response = Some(response.clone());
+                                case.last_passed = Some(passed);
+                                case.last_checked = format!("{} ms", response.time_ms);
+                            }
+                            let history_id = s.ws.alloc_id();
+                            s.ws.add_history(HistoryEntry {
+                                id: history_id,
+                                api_id,
+                                name: api.name.clone(),
+                                method: api.method.clone(),
+                                url: response.url.clone(),
+                                status: Some(response.status),
+                                time_ms: response.time_ms,
+                                size: response.size,
+                                at: now_label(),
+                                error: None,
+                                response: Some(response),
+                            });
+                            s.touch();
+                        });
+                    }
+                    _ => {
+                        ctx.state.with(|s| {
+                            if let Some(case) =
+                                s.ws.api_mut(api_id)
+                                    .and_then(|a| a.cases.iter_mut().find(|c| c.id == case.id))
+                            {
+                                case.last_passed = Some(false);
+                                case.last_checked = "请求失败".to_string();
+                            }
+                            s.touch();
+                        });
+                    }
+                }
+                ctx.bump();
+            }
+            ctx.state.with(|s| {
+                s.end_request(token);
+            });
+            ctx.toast("测试用例运行完成", ToastKind::Success);
+            ctx.save();
+            ctx.bump();
+        });
+    });
+}
+
+fn run_suite(ctx: Ctx, suite_id: Id) {
+    if ctx.state.with(|s| s.running.is_some()) {
+        ctx.toast("已有测试正在运行", ToastKind::Info);
+        return;
+    }
+    let (suite, apis, env) = ctx.state.with(|s| {
+        let suite = s.ws.suite(suite_id).cloned();
+        let apis = suite
+            .as_ref()
+            .map(|suite| {
+                suite
+                    .api_ids
+                    .iter()
+                    .filter_map(|id| s.ws.api(*id).cloned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        (suite, apis, s.ws.active_environment().cloned())
+    });
+    let Some(suite) = suite else { return };
+    if apis.is_empty() {
+        ctx.toast("请先为测试场景添加接口步骤", ToastKind::Error);
+        return;
+    }
+    let run_id = ctx.state.with(|s| s.ws.alloc_id());
+    let report = RunReport {
+        id: run_id,
+        suite_id,
+        suite_name: suite.name.clone(),
+        started_at: now_label(),
+        duration_ms: 0,
+        status: RunStatus::Running,
+        steps: Vec::new(),
+    };
+    ctx.state.with(|s| {
+        s.running = Some(suite_id);
+        s.ws.push_run(report);
+        s.touch();
+    });
+    ctx.bump();
+
+    let suite_assertions = suite.assertions.clone();
+    let stop_on_failure = suite.stop_on_failure;
+    spawn(async move {
+        let started = Instant::now();
+        let mut steps = Vec::new();
+        let mut failed = false;
+        let total = apis.len();
+        for (index, api) in apis.into_iter().enumerate() {
+            if failed && stop_on_failure {
+                break;
+            }
+            let mut result = StepResult {
+                api_id: api.id,
+                name: api.name.clone(),
+                method: api.method.clone(),
+                url: api.url.clone(),
+                status: None,
+                time_ms: 0,
+                size: 0,
+                error: None,
+                checks: Vec::new(),
+                response: None,
+            };
+            match crate::http::prepare(&api, env.as_ref()) {
+                Ok(request) => {
+                    result.url = request.url.clone();
+                    let sent = blocking(move || crate::http::send_prepared(&request)).await;
+                    match sent {
+                        Ok(Ok(response)) => {
+                            let mut checks: Vec<CheckResult> =
+                                api.tests.iter().map(|a| evaluate(a, &response)).collect();
+                            if index + 1 == total || !suite_assertions.is_empty() {
+                                for assertion in &suite_assertions {
+                                    checks.push(evaluate(assertion, &response));
+                                }
+                            }
+                            result.status = Some(response.status);
+                            result.time_ms = response.time_ms;
+                            result.size = response.size;
+                            result.checks = checks;
+                            result.response = Some(response);
+                        }
+                        Ok(Err(error)) => {
+                            result.error = Some(error);
+                        }
+                        Err(error) => {
+                            result.error = Some(format!("请求任务失败：{error}"));
+                        }
+                    }
+                }
+                Err(error) => result.error = Some(error),
+            }
+            failed |= !result.passed();
+            steps.push(result);
+        }
+        let duration = started.elapsed().as_millis() as u64;
+        ctx.state.with(|s| {
+            s.running = None;
+            if let Some(report) = s.ws.runs.iter_mut().find(|r| r.id == run_id) {
+                report.duration_ms = duration;
+                report.status = if steps.iter().all(|step| step.passed()) && !steps.is_empty() {
+                    RunStatus::Passed
+                } else {
+                    RunStatus::Failed
+                };
+                report.steps = steps;
+                let status = report.status;
+                if let Some(suite) = s.ws.suites.iter_mut().find(|x| x.id == suite_id) {
+                    suite.last_run_id = Some(run_id);
+                }
+                s.touch();
+                let _ = status;
+            }
+        });
+        ctx.save();
+        ctx.bump();
+    });
+}
+
+fn curl_for(api: &ApiDef) -> String {
+    let mut out = format!("curl -X {} '{}'", api.method, api.url);
+    for header in api
+        .headers
+        .iter()
+        .filter(|h| h.enabled && !h.key.is_empty())
+    {
+        out.push_str(&format!(" \\\n  -H '{}: {}'", header.key, header.value));
+    }
+    if api.body_mode != BodyMode::None && !api.body.trim().is_empty() {
+        out.push_str(&format!(
+            " \\\n  --data-raw '{}'",
+            api.body.replace('\'', "'\\''")
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn pretty_body(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| body.to_string())
+    } else {
+        body.to_string()
+    }
+}
+
+fn bytes(size: u64) -> String {
+    if size > 1024 * 1024 {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    } else if size > 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{size} B")
+    }
+}
+
+fn rgba(hex: u32) -> AdaptiveColor {
+    AdaptiveColor::new(nsh_core::color::rgba(hex), nsh_core::color::rgba(hex))
+}
+
+fn method_color(method: &str) -> AdaptiveColor {
+    let key = match method.to_ascii_uppercase().as_str() {
+        "GET" => "method-get",
+        "POST" => "method-post",
+        "PUT" => "method-put",
+        "PATCH" => "method-patch",
+        "DELETE" => "method-delete",
+        _ => "method-other",
+    };
+    ui::tok(key)
+}
+
+// ---------------------------------------------------------------------------
+// JSON syntax view and code snippets
+// ---------------------------------------------------------------------------
+
+fn json_view(body: &str) -> View {
+    let mut list = view().flex_col().flex_shrink_0();
+    for line in body.lines().take(600) {
+        list = list.child(json_line(line));
+    }
+    list
+}
+
+fn json_line(line: &str) -> View {
+    let mut row = view().flex_row().flex_shrink_0();
+    if line.trim().is_empty() {
+        return row.child(
+            text(" ")
+                .text_size(px(12.0))
+                .font_family(ui::mono())
+                .text_color(ui::muted()),
+        );
+    }
+    for (text_part, color) in json_spans(line) {
+        if text_part.is_empty() {
+            continue;
+        }
+        row = row.child(
+            text(text_part)
+                .text_size(px(12.0))
+                .font_family(ui::mono())
+                .text_color(color),
+        );
+    }
+    row
+}
+
+fn json_spans(line: &str) -> Vec<(String, AdaptiveColor)> {
+    let key_color = ui::tok("json-key");
+    let string_color = ui::tok("json-string");
+    let number_color = ui::tok("json-number");
+    let literal_color = ui::tok("json-literal");
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let s: String = chars[start..i.min(chars.len())].iter().collect();
+            let rest: String = chars[i.min(chars.len())..].iter().collect();
+            let key = rest.trim_start().starts_with(':');
+            out.push((s, if key { key_color } else { string_color }));
+        } else if c.is_ascii_digit() || c == '-' {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && (chars[i].is_ascii_digit()
+                    || chars[i] == '.'
+                    || chars[i] == 'e'
+                    || chars[i] == 'E'
+                    || chars[i] == '+'
+                    || chars[i] == '-')
+            {
+                i += 1;
+            }
+            out.push((chars[start..i].iter().collect(), number_color));
+        } else if c.is_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_alphanumeric() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let color = if word == "true" || word == "false" || word == "null" {
+                literal_color
+            } else {
+                ui::ink()
+            };
+            out.push((word, color));
+        } else {
+            let start = i;
+            i += 1;
+            while i < chars.len()
+                && !(chars[i] == '"'
+                    || chars[i].is_ascii_digit()
+                    || chars[i].is_alphabetic()
+                    || chars[i] == '-')
+            {
+                i += 1;
+            }
+            out.push((chars[start..i].iter().collect(), ui::muted()));
+        }
+    }
+    out
+}
+
+fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let url = api.url.clone();
+    let method = api.method.clone();
+    let curl = curl_for(&api);
+    let js = format!(
+        "const response = await fetch(\"{url}\", {{\n  method: \"{method}\",\n  headers: {{ \"Content-Type\": \"application/json\" }},\n  body: JSON.stringify({{}})\n}});\nconst data = await response.json();\nconsole.log(data);"
+    );
+    let python = format!(
+        "import requests\n\nresponse = requests.{}(\n    \"{}\",\n    headers={{\"Content-Type\": \"application/json\"}},\n    json={{}},\n    timeout=30,\n)\nprint(response.status_code, response.json())",
+        method.to_ascii_lowercase(),
+        url
+    );
+    let go = format!(
+        "req, _ := http.NewRequest(\"{method}\", \"{url}\", nil)\nreq.Header.Set(\"Content-Type\", \"application/json\")\nresp, err := http.DefaultClient.Do(req)\nif err != nil {{ log.Fatal(err) }}\ndefer resp.Body.Close()\nbody, _ := io.ReadAll(resp.Body)\nfmt.Println(resp.Status, string(body))"
+    );
+    let card = overlay_card(700.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(9.0))
+            .child(dialog_title(
+                "代码片段",
+                "与当前接口同步的方法、地址与请求体",
+                ctx,
+            ))
+            .child(snippet_block(ctx, "cURL", curl))
+            .child(snippet_block(ctx, "JavaScript (fetch)", js))
+            .child(snippet_block(ctx, "Python (requests)", python))
+            .child(snippet_block(ctx, "Go (net/http)", go))
+            .child(view().flex_row().justify_end().child(ui::primary_button(
+                "完成",
+                move || {
+                    ctx.dialog.set(Dialog::None);
+                    ctx.bump();
+                },
+            ))),
+    )
+    .into_element()
+}
+
+fn snippet_block(ctx: Ctx, label: &'static str, code: String) -> View {
+    view()
+        .rounded(px(7.0))
+        .border(px(1.0))
+        .border_color(ui::line())
+        .overflow_hidden()
+        .flex_col()
+        .child(
+            view()
+                .h(px(26.0))
+                .px(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .bg(ui::tok("muted"))
+                .child(
+                    text(label)
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::muted()),
+                )
+                .child(ui::icon_button(icons::Copy, "复制", {
+                    let code = code.clone();
+                    move || {
+                        let _ = set_clipboard(code.clone());
+                        ctx.toast("已复制到剪贴板", ToastKind::Success);
+                    }
+                })),
+        )
+        .child(
+            view().p(px(9.0)).bg(ui::tok("code")).child(
+                scroll().horizontal().child(
+                    text(code)
+                        .text_size(px(11.0))
+                        .font_family(ui::mono())
+                        .text_color(ui::tok("code-foreground")),
+                ),
+            ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOC: &str = r#"{
+        "openapi": "3.0.1",
+        "info": { "title": "Demo API", "version": "1" },
+        "paths": {
+            "/users": {
+                "get": { "tags": ["用户中心"], "summary": "获取用户列表", "responses": { "200": { "description": "ok" } } },
+                "post": { "tags": ["用户中心"], "summary": "创建用户", "responses": { "200": { "description": "ok" } } }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn markdown_inline_runs_carry_their_styles() {
+        let runs = md_runs("**粗体**、`code`、[链接](https://example.com)和*斜体*");
+        assert!(runs
+            .iter()
+            .any(|(text, kind)| text == "粗体" && *kind == MdRun::Bold));
+        assert!(runs
+            .iter()
+            .any(|(text, kind)| text == "code" && *kind == MdRun::Code));
+        assert!(runs
+            .iter()
+            .any(|(text, kind)| text == "链接" && *kind == MdRun::Link));
+        assert!(runs
+            .iter()
+            .any(|(text, kind)| text == "斜体" && *kind == MdRun::Italic));
+        assert!(runs.iter().all(|(text, _)| !text.contains('*')));
+    }
+
+    #[test]
+    fn import_preview_selects_and_applies_into_a_new_module() {
+        let mut ws = seed::demo_workspace();
+        let modules_before = ws.modules.len();
+        let outcome = crate::importer::import_text(DOC).expect("parse openapi");
+        let mut preview = build_import_preview(&mut ws, outcome, "demo.json".to_string(), None);
+        assert!(preview.create_new_module);
+        assert_eq!(preview.candidates.len(), 2);
+        assert_eq!(preview.selected_count(), 2);
+        preview.new_module_name = "导入模块".to_string();
+
+        // Unticking the second interface must leave it out.
+        preview.candidates[1].selected = false;
+        let (first, imported, _) = apply_import_to_workspace(&mut ws, &preview);
+        assert_eq!(imported, 1);
+        assert!(first.is_some());
+        assert_eq!(ws.modules.len(), modules_before + 1);
+        let module = ws
+            .modules
+            .iter()
+            .find(|m| m.name == "导入模块")
+            .expect("new module");
+        assert!(ws.module_api_count(module.id) == 1);
+        let tag_folder = ws
+            .folders
+            .iter()
+            .find(|f| f.module == module.id && f.name == "用户中心")
+            .expect("tag folder under the new module");
+        assert_eq!(
+            ws.api(first.unwrap()).map(|a| a.folder),
+            Some(tag_folder.id)
+        );
+    }
+
+    const MODEL_DOC: &str = r#"{
+        "openapi": "3.0.1",
+        "info": { "title": "Models", "version": "1" },
+        "paths": {
+            "/users": {
+                "get": { "tags": ["用户中心"], "summary": "获取用户列表", "responses": { "200": { "description": "ok" } } }
+            }
+        },
+        "components": {
+            "schemas": {
+                "User": { "type": "object", "properties": { "id": { "type": "integer" }, "name": { "type": "string" } } }
+            },
+            "responses": {
+                "ErrorBody": {
+                    "description": "错误",
+                    "content": { "application/json": { "schema": { "type": "object", "properties": { "message": { "type": "string" } } } } }
+                }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn importing_also_creates_data_models_and_components() {
+        let mut ws = seed::demo_workspace();
+        let models_before = ws.data_models.len();
+        let components_before = ws.components.len();
+        let outcome = crate::importer::import_text(MODEL_DOC).expect("parse openapi");
+        let mut preview = build_import_preview(&mut ws, outcome, "models.json".to_string(), None);
+        preview.new_module_name = "模型导入".to_string();
+        apply_import_to_workspace(&mut ws, &preview);
+        assert!(ws.data_models.len() > models_before);
+        assert!(ws.components.len() > components_before);
+        let module = ws
+            .modules
+            .iter()
+            .find(|m| m.name == "模型导入")
+            .expect("new module");
+        let user = ws
+            .data_models
+            .iter()
+            .find(|m| m.module == module.id && m.name == "User")
+            .expect("imported data model");
+        assert!(user
+            .fields
+            .iter()
+            .any(|f| f.name == "id" && f.kind == "integer"));
+        let error = ws
+            .components
+            .iter()
+            .find(|c| c.module == module.id && c.name == "ErrorBody")
+            .expect("imported response component");
+        assert_eq!(error.group, "响应组件");
+        assert!(error.body.contains("message"));
+    }
+
+    const SERVER_DOC: &str = r#"{
+        "openapi": "3.0.1",
+        "info": { "title": "Gateway", "version": "1" },
+        "servers": [{ "url": "http://localhost:8648" }],
+        "paths": {
+            "/v1/jobs": {
+                "get": { "tags": ["Jobs"], "summary": "定时任务列表", "responses": { "200": { "description": "ok" } } }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn imported_openapi_server_becomes_the_environment_prefix() {
+        let mut ws = seed::demo_workspace();
+        let env_id = ws.active_env.expect("active env");
+        ws.environments
+            .iter_mut()
+            .find(|env| env.id == env_id)
+            .unwrap()
+            .set_base_url("https://api.example.com");
+        let outcome = crate::importer::import_text(SERVER_DOC).expect("parse openapi");
+        let mut preview = build_import_preview(&mut ws, outcome, "gateway.json".to_string(), None);
+        preview.create_new_module = true;
+        let (first, imported, _) = apply_import_to_workspace(&mut ws, &preview);
+        assert_eq!(imported, 1);
+        let api = ws.api(first.expect("imported api")).expect("api");
+        assert_eq!(api.url, "{{baseUrl}}/v1/jobs");
+        assert_eq!(ws.env(env_id).unwrap().base_url(), "http://localhost:8648");
+    }
+
+    #[test]
+    fn import_keeps_its_own_server_when_the_environment_is_elsewhere() {
+        let mut ws = seed::demo_workspace();
+        let env_id = ws.active_env.expect("active env");
+        ws.environments
+            .iter_mut()
+            .find(|env| env.id == env_id)
+            .unwrap()
+            .set_base_url("https://prod.test");
+        let outcome = crate::importer::import_text(SERVER_DOC).expect("parse openapi");
+        let mut preview = build_import_preview(&mut ws, outcome, "gateway.json".to_string(), None);
+        preview.create_new_module = true;
+        let (first, imported, _) = apply_import_to_workspace(&mut ws, &preview);
+        assert_eq!(imported, 1);
+        let api = ws.api(first.expect("imported api")).expect("api");
+        assert_eq!(api.url, "http://localhost:8648/v1/jobs");
+        assert_eq!(ws.env(env_id).unwrap().base_url(), "https://prod.test");
+    }
+
+    #[test]
+    fn import_preview_can_add_to_an_existing_module_and_folder() {
+        let mut ws = seed::demo_workspace();
+        let module = ws.modules.first().expect("module").id;
+        let root = ws.module(module).expect("root").root_folder;
+        let outcome = crate::importer::import_text(DOC).expect("parse openapi");
+        let mut preview = build_import_preview(
+            &mut ws,
+            outcome,
+            "demo.json".to_string(),
+            Some((module, Some(root))),
+        );
+        assert!(!preview.create_new_module);
+        assert_eq!(preview.target_module, module);
+        preview.toggle_all();
+        assert_eq!(preview.selected_count(), 0);
+        preview.toggle_folder(0);
+        assert_eq!(preview.selected_count(), 2);
+        let (_, imported, _) = apply_import_to_workspace(&mut ws, &preview);
+        assert_eq!(imported, 2);
+        let folder = ws
+            .folders
+            .iter()
+            .find(|f| f.module == module && f.parent == Some(root) && f.name == "用户中心")
+            .expect("imported tag folder under the chosen directory");
+        assert_eq!(ws.api_count_in_folder(folder.id), 2);
+    }
+}

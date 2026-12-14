@@ -1,0 +1,14 @@
+.DS_Store
+
+# Rust build output
+/target/
+
+# Native Shell (NSH) build and test caches
+/.cache/
+/.nsh/
+
+# Screenshots produced while checking the UI
+/shots/
+
+# Built application bundle
+*.app/

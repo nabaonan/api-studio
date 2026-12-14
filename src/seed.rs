@@ -1,0 +1,700 @@
+//! A small, realistic demo workspace shown on first launch (and in screenshots).
+
+use serde_json::json;
+
+use crate::model::{
+    evaluate, now_label, ApiCase, ApiDef, ApiKind, AssertKind, Assertion, Auth, AuthKind, BodyMode,
+    CheckResult, ComponentDef, DataModel, Environment, Folder, HistoryEntry, KvRow, ModelField,
+    ResponseData, RunReport, RunStatus, StepResult, TestSuite, Workspace,
+};
+
+fn resp(status: u16, text: &str, body: serde_json::Value, time_ms: u64) -> ResponseData {
+    let body = serde_json::to_string_pretty(&body).unwrap_or_default();
+    ResponseData {
+        status,
+        status_text: text.to_string(),
+        headers: vec![
+            (
+                "Content-Type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            ),
+            ("Cache-Control".to_string(), "max-age=43200".to_string()),
+            ("Server".to_string(), "cloudflare".to_string()),
+            ("X-RateLimit-Remaining".to_string(), "999".to_string()),
+        ],
+        size: body.len() as u64,
+        body,
+        time_ms,
+        content_type: "application/json; charset=utf-8".to_string(),
+        url: String::new(),
+    }
+}
+
+fn step(ws: &Workspace, api_id: u64, response: ResponseData, extra: &[Assertion]) -> StepResult {
+    let api = ws.api(api_id).expect("seed api");
+    let mut checks: Vec<CheckResult> = api.tests.iter().map(|a| evaluate(a, &response)).collect();
+    for a in extra {
+        checks.push(evaluate(a, &response));
+    }
+    StepResult {
+        api_id,
+        name: api.name.clone(),
+        method: api.method.clone(),
+        url: response.url.clone(),
+        status: Some(response.status),
+        time_ms: response.time_ms,
+        size: response.size,
+        error: None,
+        checks,
+        response: Some(response),
+    }
+}
+
+pub fn demo_workspace() -> Workspace {
+    let mut ws = Workspace {
+        version: 3,
+        name: "示例工作空间".to_string(),
+        project_id: String::new(),
+        modules: Vec::new(),
+        folders: Vec::new(),
+        data_models: Vec::new(),
+        components: Vec::new(),
+        apis: Vec::new(),
+        environments: Vec::new(),
+        active_env: None,
+        suites: Vec::new(),
+        runs: Vec::new(),
+        history: Vec::new(),
+        next_id: 1,
+    };
+
+    let (user_module, _) = ws.add_module("用户服务");
+    let (content_module, _) = ws.add_module("内容与订单");
+    let (import_module, _) = ws.add_module("导入示例");
+    // Keep the first module open and the rest folded, like a freshly opened
+    // workspace: the three part headers (接口 / 数据模型 / 组件库) stay visible.
+    for module in [content_module, import_module] {
+        if let Some(entry) = ws.module_mut(module) {
+            entry.expanded = false;
+        }
+    }
+    if let Some(entry) = ws.module_mut(user_module) {
+        entry.show_apis = true;
+        entry.show_models = false;
+        entry.show_components = false;
+    }
+
+    let users_folder = ws.alloc_id();
+    ws.folders.push(Folder {
+        id: users_folder,
+        name: "用户中心".to_string(),
+        expanded: true,
+        description: "账号、资料与权限".to_string(),
+        parent: None,
+        module: user_module,
+    });
+    // A nested directory makes the module > directory > interface hierarchy
+    // visible straight away.
+    let account_folder = ws.alloc_id();
+    ws.folders.push(Folder {
+        id: account_folder,
+        name: "账号管理".to_string(),
+        expanded: true,
+        description: "资料修改与注销".to_string(),
+        parent: Some(users_folder),
+        module: user_module,
+    });
+    let content_folder = ws.alloc_id();
+    ws.folders.push(Folder {
+        id: content_folder,
+        name: "内容服务".to_string(),
+        expanded: true,
+        description: "文章与评论".to_string(),
+        parent: None,
+        module: content_module,
+    });
+    let order_folder = ws.alloc_id();
+    ws.folders.push(Folder {
+        id: order_folder,
+        name: "订单服务".to_string(),
+        expanded: false,
+        description: "交易与支付".to_string(),
+        parent: None,
+        module: content_module,
+    });
+    let import_folder = ws.alloc_id();
+    ws.folders.push(Folder {
+        id: import_folder,
+        name: "导入的接口".to_string(),
+        expanded: false,
+        description: "从 OpenAPI、Postman 或 cURL 导入".to_string(),
+        parent: None,
+        module: import_module,
+    });
+
+    // -- data models and component library ---------------------------------
+    let model_id = ws.alloc_id();
+    ws.data_models.push(DataModel {
+        id: model_id,
+        module: user_module,
+        name: "User".to_string(),
+        description: "用户资料，来自 /users 列表与详情。".to_string(),
+        expanded: true,
+        fields: vec![
+            ModelField::new("id", "integer"),
+            ModelField::new("name", "string"),
+            ModelField::new("username", "string"),
+            ModelField::new("email", "string"),
+            ModelField::new("phone", "string"),
+        ],
+    });
+    let model_id = ws.alloc_id();
+    ws.data_models.push(DataModel {
+        id: model_id,
+        module: user_module,
+        name: "ApiResponse".to_string(),
+        description: "统一响应包装，HTTP 状态恒为 200。".to_string(),
+        expanded: true,
+        fields: vec![
+            {
+                let mut f = ModelField::new("code", "integer");
+                f.required = true;
+                f.description = "0 表示成功".to_string();
+                f.example = "0".to_string();
+                f
+            },
+            ModelField::new("message", "string"),
+            ModelField::new("data", "object"),
+        ],
+    });
+    let model_id = ws.alloc_id();
+    ws.data_models.push(DataModel {
+        id: model_id,
+        module: content_module,
+        name: "Article".to_string(),
+        description: "内容服务里的文章结构。".to_string(),
+        expanded: false,
+        fields: vec![
+            ModelField::new("id", "integer"),
+            ModelField::new("title", "string"),
+            ModelField::new("body", "string"),
+            ModelField::new("published", "boolean"),
+        ],
+    });
+    let component_id = ws.alloc_id();
+    ws.components.push(ComponentDef {
+        id: component_id,
+        module: user_module,
+        name: "统一响应包装".to_string(),
+        group: "响应组件".to_string(),
+        description: "把任意数据包成 code / message / data。".to_string(),
+        body: "{\n  \"code\": 0,\n  \"message\": \"success\",\n  \"data\": {{data}}\n}".to_string(),
+    });
+    let component_id = ws.alloc_id();
+    ws.components.push(ComponentDef {
+        id: component_id,
+        module: user_module,
+        name: "Bearer 鉴权".to_string(),
+        group: "鉴权组件".to_string(),
+        description: "Authorization: Bearer {{token}}".to_string(),
+        body: "Authorization: Bearer {{token}}".to_string(),
+    });
+    let component_id = ws.alloc_id();
+    ws.components.push(ComponentDef {
+        id: component_id,
+        module: user_module,
+        name: "成功响应模板".to_string(),
+        group: "默认模板".to_string(),
+        description: "200 成功响应的默认结构。".to_string(),
+        body: "{\n  \"code\": 0,\n  \"message\": \"success\",\n  \"data\": null\n}".to_string(),
+    });
+    let component_id = ws.alloc_id();
+    ws.components.push(ComponentDef {
+        id: component_id,
+        module: content_module,
+        name: "分页响应".to_string(),
+        group: "响应组件".to_string(),
+        description: "列表接口的 data / page / pageSize / total 结构。".to_string(),
+        body: "{\n  \"data\": [],\n  \"page\": 1,\n  \"pageSize\": 20,\n  \"total\": 0\n}"
+            .to_string(),
+    });
+
+    // -- environments -------------------------------------------------------
+    let dev = ws.alloc_id();
+    ws.environments.push(Environment {
+        id: dev,
+        name: "开发环境".to_string(),
+        vars: vec![
+            KvRow::new(
+                "baseUrl",
+                "https://jsonplaceholder.typicode.com",
+                "接口根地址",
+            ),
+            KvRow::new("token", "demo-token-8f2c", "示例访问令牌"),
+            KvRow::new("userId", "1", "默认用户"),
+        ],
+    });
+    let staging = ws.alloc_id();
+    ws.environments.push(Environment {
+        id: staging,
+        name: "预发布环境".to_string(),
+        vars: vec![
+            KvRow::new("baseUrl", "https://staging.api.example.com", "预发布根地址"),
+            KvRow::new("token", "staging-token", ""),
+            KvRow::new("userId", "42", ""),
+        ],
+    });
+    let local = ws.alloc_id();
+    ws.environments.push(Environment {
+        id: local,
+        name: "本地环境".to_string(),
+        vars: vec![
+            KvRow::new("baseUrl", "http://localhost:8080", ""),
+            KvRow::new("token", "local", ""),
+            KvRow::new("userId", "1", ""),
+        ],
+    });
+    ws.active_env = Some(dev);
+
+    // -- users --------------------------------------------------------------
+    let list_id = ws.alloc_id();
+    let mut list = ApiDef::empty(list_id, users_folder, "获取用户列表");
+    list.method = "GET".to_string();
+    list.url = "{{baseUrl}}/users".to_string();
+    list.description = "分页返回用户，支持按名称筛选。".to_string();
+    list.params = vec![
+        KvRow::new("_limit", "10", "每页数量"),
+        KvRow::new("q", "", "按名称搜索"),
+    ];
+    list.headers = vec![
+        KvRow::new("Accept", "application/json", "期望的响应格式"),
+        KvRow::empty(),
+    ];
+    list.tests = vec![
+        Assertion::new(AssertKind::StatusEquals, "", "200"),
+        Assertion::new(AssertKind::ResponseTimeLt, "", "3000"),
+        Assertion::new(AssertKind::JsonPathEquals, "$[0].id", "1"),
+        Assertion::new(AssertKind::BodyContains, "email", ""),
+    ];
+    let users_response = resp(
+        200,
+        "OK",
+        json!([
+            {
+                "id": 1,
+                "name": "Leanne Graham",
+                "username": "Bret",
+                "email": "Sincere@april.biz",
+                "address": {"city": "Gwenborough", "zipcode": "92998-3874"},
+                "phone": "1-770-736-8031 x56442",
+                "website": "hildegard.org"
+            },
+            {
+                "id": 2,
+                "name": "Ervin Howell",
+                "username": "Antonette",
+                "email": "Shanna@melissa.tv",
+                "address": {"city": "Wisokyburgh", "zipcode": "90566-7771"},
+                "phone": "010-692-6593 x09125",
+                "website": "anastasia.net"
+            },
+            {
+                "id": 3,
+                "name": "Clementine Bauch",
+                "username": "Samantha",
+                "email": "Nathan@yesenia.net",
+                "address": {"city": "McKenziehaven", "zipcode": "59590-4157"},
+                "phone": "1-463-123-4447",
+                "website": "ramiro.info"
+            }
+        ]),
+        128,
+    );
+    list.last_response = Some(users_response.clone());
+    list.response_example = serde_json::to_string_pretty(&json!([
+        {"id": 1, "name": "Leanne Graham", "username": "Bret", "email": "Sincere@april.biz"},
+        {"id": 2, "name": "Ervin Howell", "username": "Antonette", "email": "Shanna@melissa.tv"}
+    ]))
+    .unwrap_or_default();
+    let case_id = ws.alloc_id();
+    let mut default_case = ApiCase::new(case_id, "默认分页", &list);
+    default_case.params = vec![KvRow::new("_limit", "10", "每页数量")];
+    default_case.last_response = Some(users_response.clone());
+    default_case.last_passed = Some(true);
+    default_case.last_checked = "上次运行 128 ms".to_string();
+    let case_id = ws.alloc_id();
+    let mut empty_case = ApiCase::new(case_id, "搜索不到用户", &list);
+    empty_case.params = vec![
+        KvRow::new("_limit", "10", "每页数量"),
+        KvRow::new("q", "no-such-user", "按名称搜索"),
+    ];
+    empty_case.last_passed = Some(false);
+    empty_case.last_checked = "上次运行未通过".to_string();
+    list.cases = vec![default_case, empty_case];
+    let list_response = users_response;
+    ws.apis.push(list);
+
+    let detail_id = ws.alloc_id();
+    let mut detail = ApiDef::empty(detail_id, users_folder, "获取用户详情");
+    detail.url = "{{baseUrl}}/users/{id}".to_string();
+    detail.description = "根据用户 ID 返回完整资料。\n\n- **id**：用户主键\n- **name**：显示名称\n\n```json\n{ \"id\": 1, \"name\": \"Ada\" }\n```\n\n> 文档模式会渲染这段 Markdown，编辑模式显示源码。".to_string();
+    detail.params = vec![KvRow::new("id", "{{userId}}", "路径参数")];
+    detail.headers = vec![KvRow::new("Accept", "application/json", "")];
+    detail.tests = vec![
+        Assertion::new(AssertKind::StatusEquals, "", "200"),
+        Assertion::new(AssertKind::JsonPathEquals, "$.id", "1"),
+    ];
+    let detail_response = resp(
+        200,
+        "OK",
+        json!({
+            "id": 1,
+            "name": "Leanne Graham",
+            "username": "Bret",
+            "email": "Sincere@april.biz",
+            "address": {"street": "Kulas Light", "city": "Gwenborough"},
+            "company": {"name": "Romaguera-Crona", "catchPhrase": "Multi-layered client-server neural-net"}
+        }),
+        84,
+    );
+    detail.last_response = Some(detail_response.clone());
+    detail.response_example = serde_json::to_string_pretty(&json!({
+        "id": 1,
+        "name": "Leanne Graham",
+        "username": "Bret",
+        "email": "Sincere@april.biz",
+        "address": {"street": "Kulas Light", "city": "Gwenborough"},
+        "company": {"name": "Romaguera-Crona"}
+    }))
+    .unwrap_or_default();
+    let case_id = ws.alloc_id();
+    let mut normal_case = ApiCase::new(case_id, "读取 1 号用户", &detail);
+    normal_case.params = vec![KvRow::new("id", "1", "路径参数")];
+    normal_case.last_response = Some(detail_response.clone());
+    normal_case.last_passed = Some(true);
+    normal_case.last_checked = "上次运行 84 ms".to_string();
+    detail.cases = vec![normal_case];
+    ws.apis.push(detail);
+
+    let create_id = ws.alloc_id();
+    let mut create = ApiDef::empty(create_id, users_folder, "创建用户");
+    create.method = "POST".to_string();
+    create.url = "{{baseUrl}}/users".to_string();
+    create.description = "创建新用户并返回生成的 ID。".to_string();
+    create.headers = vec![
+        KvRow::new("Accept", "application/json", ""),
+        KvRow::new("Content-Type", "application/json", ""),
+    ];
+    create.body_mode = BodyMode::Json;
+    create.body = serde_json::to_string_pretty(&json!({
+        "name": "Ada Lovelace",
+        "email": "ada@example.com",
+        "role": "admin"
+    }))
+    .unwrap();
+    create.tests = vec![
+        Assertion::new(AssertKind::StatusEquals, "", "201"),
+        Assertion::new(AssertKind::JsonPathEquals, "$.name", "Ada Lovelace"),
+    ];
+    let create_response = resp(
+        201,
+        "Created",
+        json!({"id": 11, "name": "Ada Lovelace", "email": "ada@example.com", "role": "admin"}),
+        96,
+    );
+    create.last_response = Some(create_response.clone());
+    create.response_example = serde_json::to_string_pretty(&json!({
+        "id": 11,
+        "name": "Ada Lovelace",
+        "email": "ada@example.com",
+        "role": "admin"
+    }))
+    .unwrap_or_default();
+    let case_id = ws.alloc_id();
+    let mut create_case = ApiCase::new(case_id, "正常创建", &create);
+    create_case.last_response = Some(create_response.clone());
+    create_case.last_passed = Some(true);
+    create_case.last_checked = "上次运行 96 ms".to_string();
+    create.cases = vec![create_case];
+    ws.apis.push(create);
+
+    let update_id = ws.alloc_id();
+    let mut update = ApiDef::empty(update_id, account_folder, "更新用户");
+    update.method = "PUT".to_string();
+    update.url = "{{baseUrl}}/users/{id}".to_string();
+    update.params = vec![KvRow::new("id", "2", "路径参数")];
+    update.body_mode = BodyMode::Json;
+    update.body = serde_json::to_string_pretty(&json!({
+        "name": "Ervin Howell",
+        "email": "ervin@example.com",
+        "role": "editor"
+    }))
+    .unwrap();
+    update.tests = vec![Assertion::new(AssertKind::StatusEquals, "", "200")];
+    ws.apis.push(update);
+
+    let delete_id = ws.alloc_id();
+    let mut delete = ApiDef::empty(delete_id, account_folder, "删除用户");
+    delete.method = "DELETE".to_string();
+    delete.url = "{{baseUrl}}/users/{id}".to_string();
+    delete.params = vec![KvRow::new("id", "3", "路径参数")];
+    delete.tests = vec![Assertion::new(AssertKind::StatusEquals, "", "200")];
+    ws.apis.push(delete);
+
+    // -- content ------------------------------------------------------------
+    let posts_id = ws.alloc_id();
+    let mut posts = ApiDef::empty(posts_id, content_folder, "获取文章列表");
+    posts.url = "{{baseUrl}}/posts".to_string();
+    posts.params = vec![KvRow::new("_limit", "6", "")];
+    posts.headers = vec![KvRow::new("Accept", "application/json", "")];
+    posts.tests = vec![
+        Assertion::new(AssertKind::StatusEquals, "", "200"),
+        Assertion::new(AssertKind::BodyContains, "title", ""),
+    ];
+    let posts_response = resp(
+        200,
+        "OK",
+        json!([
+            {"userId": 1, "id": 1, "title": "sunt aut facere repellat provident", "body": "quia et suscipit"},
+            {"userId": 1, "id": 2, "title": "qui est esse", "body": "est rerum tempore vitae"},
+            {"userId": 1, "id": 3, "title": "ea molestias quasi exercitationem", "body": "et iusto sed quo iure"}
+        ]),
+        112,
+    );
+    posts.last_response = Some(posts_response.clone());
+    posts.response_example = serde_json::to_string_pretty(&json!([
+        {"userId": 1, "id": 1, "title": "sunt aut facere repellat provident"},
+        {"userId": 1, "id": 2, "title": "qui est esse"}
+    ]))
+    .unwrap_or_default();
+    ws.apis.push(posts);
+
+    // -- orders -------------------------------------------------------------
+    let order_id = ws.alloc_id();
+    let mut order = ApiDef::empty(order_id, order_folder, "创建订单");
+    order.method = "POST".to_string();
+    order.url = "{{baseUrl}}/orders".to_string();
+    order.description = "使用 Bearer Token 创建一笔订单。".to_string();
+    order.auth = Auth {
+        kind: AuthKind::Bearer,
+        token: "{{token}}".to_string(),
+        ..Default::default()
+    };
+    order.body_mode = BodyMode::Json;
+    order.body = serde_json::to_string_pretty(&json!({
+        "userId": "{{userId}}",
+        "items": [{"sku": "RUST-001", "qty": 2}]
+    }))
+    .unwrap();
+    order.tests = vec![
+        Assertion::new(AssertKind::StatusEquals, "", "201"),
+        Assertion::new(AssertKind::JsonPathEquals, "$.status", "created"),
+    ];
+    let order_response = resp(
+        201,
+        "Created",
+        json!({"id": "ord_8842", "status": "created", "amount": 198.00, "currency": "CNY"}),
+        143,
+    );
+    order.last_response = Some(order_response.clone());
+    order.response_example = serde_json::to_string_pretty(&json!({
+        "id": "ord_8842",
+        "status": "created",
+        "amount": 198.00,
+        "currency": "CNY"
+    }))
+    .unwrap_or_default();
+    ws.apis.push(order);
+
+    // -- WebSocket example --------------------------------------------------
+    let ws_id = ws.alloc_id();
+    let mut socket = ApiDef::empty(ws_id, content_folder, "实时消息推送");
+    socket.kind = ApiKind::WebSocket;
+    socket.method = "GET".to_string();
+    socket.url = "ws://localhost:8080/ws".to_string();
+    socket.description = "订阅服务端推送的实时消息；先连接，再发送或接收文本消息。".to_string();
+    socket.tests.clear();
+    socket.mock_enabled = false;
+    socket.response_example =
+        serde_json::to_string_pretty(&json!({"event": "connected", "data": "hello"}))
+            .unwrap_or_default();
+    ws.apis.push(socket);
+
+    // -- Mock examples ------------------------------------------------------
+    if let Some(api) = ws.apis.iter_mut().find(|a| a.id == list_id) {
+        api.mock_enabled = true;
+        api.mock_status = 200;
+        api.mock_delay_ms = 120;
+        api.mock_body = serde_json::to_string_pretty(&json!([
+            {"id": 1, "name": "Leanne Graham", "username": "Bret"},
+            {"id": 2, "name": "Ervin Howell", "username": "Antonette"}
+        ]))
+        .unwrap_or_default();
+    }
+    if let Some(api) = ws.apis.iter_mut().find(|a| a.id == detail_id) {
+        api.mock_enabled = true;
+        api.mock_status = 200;
+        api.mock_delay_ms = 80;
+        api.mock_body = serde_json::to_string_pretty(&json!({
+            "id": 1,
+            "name": "Leanne Graham",
+            "username": "Bret",
+            "email": "Sincere@april.biz"
+        }))
+        .unwrap_or_default();
+    }
+
+    // -- suites -------------------------------------------------------------
+    let smoke = ws.alloc_id();
+    ws.suites.push(TestSuite {
+        id: smoke,
+        name: "用户接口冒烟测试".to_string(),
+        description: "覆盖用户读取与创建的主链路，每次发布前运行。".to_string(),
+        api_ids: vec![list_id, detail_id, create_id],
+        assertions: vec![Assertion::new(AssertKind::ResponseTimeLt, "", "3000")],
+        stop_on_failure: false,
+        last_run_id: None,
+    });
+    let regression = ws.alloc_id();
+    ws.suites.push(TestSuite {
+        id: regression,
+        name: "内容与订单回归".to_string(),
+        description: "文章列表与订单创建，校验返回结构和状态码。".to_string(),
+        api_ids: vec![posts_id, order_id],
+        assertions: vec![],
+        stop_on_failure: false,
+        last_run_id: None,
+    });
+
+    // -- a completed run for the smoke suite --------------------------------
+    let run_id = ws.alloc_id();
+    let extra = vec![Assertion::new(AssertKind::ResponseTimeLt, "", "3000")];
+    let steps = vec![
+        step(&ws, list_id, list_response, &extra),
+        step(&ws, detail_id, detail_response, &extra),
+        step(&ws, create_id, create_response, &extra),
+    ];
+    let duration = steps.iter().map(|s| s.time_ms).sum::<u64>() + 18;
+    let run = RunReport {
+        id: run_id,
+        suite_id: smoke,
+        suite_name: "用户接口冒烟测试".to_string(),
+        started_at: now_label(),
+        duration_ms: duration,
+        status: RunStatus::Passed,
+        steps,
+    };
+    ws.suites[0].last_run_id = Some(run_id);
+    ws.runs.push(run);
+
+    let failed_run_id = ws.alloc_id();
+    let failure_response = ResponseData {
+        status: 500,
+        status_text: "Internal Server Error".to_string(),
+        headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        body: "{\n  \"error\": \"order service unavailable\",\n  \"requestId\": \"req_7f31\"\n}"
+            .to_string(),
+        time_ms: 2310,
+        size: 74,
+        content_type: "application/json".to_string(),
+        url: String::new(),
+    };
+    let posts_step = step(&ws, posts_id, posts_response, &[]);
+    let mut order_step = step(&ws, order_id, failure_response, &[]);
+    order_step.status = Some(500);
+    order_step.checks = vec![
+        CheckResult {
+            label: "状态码等于 201".to_string(),
+            passed: false,
+            expected: "201".to_string(),
+            actual: "500".to_string(),
+        },
+        CheckResult {
+            label: "JSON $.status 等于 created".to_string(),
+            passed: false,
+            expected: "created".to_string(),
+            actual: "<未找到>".to_string(),
+        },
+    ];
+    let failed_run = RunReport {
+        id: failed_run_id,
+        suite_id: regression,
+        suite_name: "内容与订单回归".to_string(),
+        started_at: "12-11 22:14:08".to_string(),
+        duration_ms: 2418,
+        status: RunStatus::Failed,
+        steps: vec![posts_step, order_step],
+    };
+    ws.suites[1].last_run_id = Some(failed_run_id);
+    ws.runs.push(failed_run);
+
+    // -- history ------------------------------------------------------------
+    for (i, (api_id, method, url, status, ms, size)) in [
+        (
+            list_id,
+            "GET",
+            "{{baseUrl}}/users?_limit=10",
+            200,
+            128,
+            1034,
+        ),
+        (detail_id, "GET", "{{baseUrl}}/users/1", 200, 84, 402),
+        (posts_id, "GET", "{{baseUrl}}/posts?_limit=6", 200, 112, 618),
+        (create_id, "POST", "{{baseUrl}}/users", 201, 96, 118),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let history_id = ws.alloc_id();
+        let api = ws.api(*api_id).unwrap();
+        let response = api.last_response.clone();
+        ws.history.push(HistoryEntry {
+            id: history_id,
+            api_id: *api_id,
+            name: api.name.clone(),
+            method: method.to_string(),
+            url: url.to_string(),
+            status: Some(*status),
+            time_ms: *ms,
+            size: *size,
+            at: format!("12-11 2{}:{:02}:{:02}", 1 + i, 36 - i * 4, 12 + i * 7),
+            error: None,
+            response,
+        });
+    }
+
+    // Every demo interface is Mock-addressable; ones without a saved body
+    // return generated sample data.
+    for api in &mut ws.apis {
+        api.mock_enabled = true;
+    }
+
+    ws
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_roundtrips_through_json() {
+        let ws = demo_workspace();
+        let text = serde_json::to_string(&ws).unwrap();
+        let back: Workspace = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.apis.len(), ws.apis.len());
+        assert_eq!(back.suites.len(), ws.suites.len());
+        assert_eq!(back.environments.len(), ws.environments.len());
+    }
+
+    #[test]
+    fn demo_is_consistent() {
+        let ws = demo_workspace();
+        assert!(ws.apis.len() >= 7);
+        assert!(ws.suites.len() == 2);
+        for api in &ws.apis {
+            assert!(ws.folder(api.folder).is_some(), "folder must exist");
+            assert!(!api.tests.is_empty() || api.kind == ApiKind::WebSocket);
+        }
+        assert!(ws.runs.iter().any(|r| r.status == RunStatus::Failed));
+    }
+}

@@ -1,0 +1,353 @@
+//! Opens the RustAPI Studio window, or, with `--screenshot <file.png>`,
+//! opens it without taking focus, draws for a moment, writes the window's
+//! picture and exits.
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+#[cfg(target_os = "linux")]
+use nsh_platform_linux as platform;
+#[cfg(target_os = "macos")]
+use nsh_platform_macos as platform;
+#[cfg(target_os = "windows")]
+use nsh_platform_windows as platform;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn main() -> impl std::process::Termination {
+    let shot = screenshot_arg();
+    #[cfg(target_os = "macos")]
+    if let Some(path) = shot.clone() {
+        schedule_shot(path);
+    }
+    // AppKit's own `center()` chooses the display the pointer is on, and a
+    // saved placement can keep opening on a secondary display the person is
+    // not looking at. Put the workspace on the primary display, in front.
+    #[cfg(target_os = "macos")]
+    if shot.is_none() {
+        place_on_main_screen();
+    }
+    let tokens = nsh_base::tokens_of(Some(include_str!("../theme.json"))).unwrap_or_else(|error| {
+        eprintln!("theme: {error}");
+        nsh_core::element::Tokens::default()
+    });
+    let root = platform::Root::of::<apifox_studio::App>()
+        .app_id("com.example.rustapi-studio")
+        .tokens(tokens);
+    platform::run_app(
+        platform::AppSource::Rust(root),
+        platform::AppOptions {
+            title: "RustAPI Studio".to_owned(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            app_id: "com.example.rustapi-studio".to_owned(),
+            size: window_size(),
+            background: shot.is_some(),
+            // The reference screens are light; keep the same light palette
+            // even when the person's system is in dark mode.
+            appearance: nsh_core::platform::Appearance::Light,
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn window_size() -> (i32, i32) {
+    let Ok(value) = std::env::var("RUSTAPI_SIZE") else {
+        return (1360, 860);
+    };
+    let Some((w, h)) = value.split_once('x') else {
+        return (1360, 860);
+    };
+    match (w.trim().parse::<i32>(), h.trim().parse::<i32>()) {
+        (Ok(w), Ok(h)) if w >= 320 && h >= 480 => (w, h),
+        _ => (1440, 900),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn screenshot_arg() -> Option<std::path::PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        if arg == "--screenshot" {
+            return args.next().map(std::path::PathBuf::from);
+        }
+        if let Some(path) = arg.strip_prefix("--screenshot=") {
+            return Some(std::path::PathBuf::from(path));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn place_on_main_screen() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let worker = done.clone();
+    std::thread::spawn(move || {
+        // The window appears a little after the run loop starts, and Native
+        // Shell may reapply a saved placement once it shows. Keep checking
+        // for a few seconds, and put it back on the primary display
+        // whenever it is not there.
+        for _ in 0..24 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let done = worker.clone();
+            if done.load(Ordering::Relaxed) {
+                break;
+            }
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                if place_workspace_on_primary() {
+                    done.store(true, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+}
+
+/// Centers the largest visible window on the primary display and brings the
+/// app forward. Returns false while there is no window yet, so the caller
+/// can keep trying.
+#[cfg(target_os = "macos")]
+fn place_workspace_on_primary() -> bool {
+    use platform::objc2::MainThreadMarker;
+    use platform::objc2_app_kit::{NSApplication, NSScreen};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    let Some(window) = windows
+        .iter()
+        .filter(|w| w.isVisible() && w.contentView().is_some())
+        .max_by(|a, b| {
+            let area = |w: &platform::objc2_app_kit::NSWindow| {
+                let f = w.frame();
+                f.size.width * f.size.height
+            };
+            area(a).total_cmp(&area(b))
+        })
+    else {
+        return false;
+    };
+    let Some(screen) = NSScreen::screens(mtm).firstObject() else {
+        return false;
+    };
+    let area = screen.visibleFrame();
+    let frame = window.frame();
+    let mid_x = frame.origin.x + frame.size.width / 2.0;
+    let mid_y = frame.origin.y + frame.size.height / 2.0;
+    let on_primary = mid_x >= area.origin.x
+        && mid_x <= area.origin.x + area.size.width
+        && mid_y >= area.origin.y
+        && mid_y <= area.origin.y + area.size.height;
+    if on_primary {
+        window.makeKeyAndOrderFront(None);
+        app.activate();
+        return true;
+    }
+    let size = frame.size;
+    let x = area.origin.x + ((area.size.width - size.width) / 2.0).max(0.0);
+    let y = area.origin.y + area.size.height
+        - size.height
+        - ((area.size.height - size.height) / 2.0).max(0.0);
+    window.setFrameOrigin(objc2_core_foundation::CGPoint::new(x, y));
+    window.makeKeyAndOrderFront(None);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn schedule_shot(path: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(4000));
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Err(error) = capture(&path) {
+                eprintln!("screenshot: {error}");
+            }
+            platform::quit_app();
+        });
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn capture(path: &std::path::Path) -> Result<(), String> {
+    use platform::objc2::MainThreadMarker;
+    use platform::objc2_app_kit::{
+        NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSScreen,
+    };
+    use platform::objc2_foundation::{NSArray, NSDictionary, NSString};
+
+    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    let window = windows
+        .iter()
+        .find(|w| w.isVisible())
+        .or_else(|| windows.iter().next())
+        .ok_or("no window")?;
+    let view = window.contentView().ok_or("no content view")?;
+
+    // The window as the window server composites it: Core Animation's own
+    // rendering, not just what AppKit draws in process.
+    use objc2_core_foundation::{CFArray, CFRetained, CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::CGImage;
+
+    type CreateImageFromArray = unsafe extern "C" fn(CGRect, *const CFArray, u32) -> *mut CGImage;
+    let symbol = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"CGWindowListCreateImageFromArray".as_ptr(),
+        )
+    };
+    if symbol.is_null() {
+        return Err("CGWindowListCreateImageFromArray is missing".into());
+    }
+    let create: CreateImageFromArray = unsafe { std::mem::transmute(symbol) };
+
+    let bounds = view.bounds();
+    let frame = window.convertRectToScreen(view.convertRect_toView(bounds, None));
+    let primary = NSScreen::screens(mtm)
+        .firstObject()
+        .ok_or("there is no screen")?
+        .frame();
+    let rect = CGRect::new(
+        CGPoint::new(
+            frame.origin.x,
+            primary.size.height - frame.origin.y - frame.size.height,
+        ),
+        CGSize::new(frame.size.width, frame.size.height),
+    );
+    let mut values: Vec<*const std::ffi::c_void> =
+        vec![window.windowNumber() as usize as *const std::ffi::c_void];
+    let array = unsafe {
+        CFArray::new(
+            None,
+            values.as_mut_ptr(),
+            values.len() as isize,
+            std::ptr::null(),
+        )
+    }
+    .ok_or("cannot make the window list")?;
+    let image = unsafe { create(rect, &*array, 1 << 3) };
+    let image = std::ptr::NonNull::new(image).ok_or("the window server gave no picture")?;
+    let image = unsafe { CFRetained::from_raw(image) };
+    let mut rep = NSBitmapImageRep::initWithCGImage(
+        <NSBitmapImageRep as platform::objc2::AnyThread>::alloc(),
+        &image,
+    );
+    // A locked or fully covered screen makes the window server hand back a
+    // black picture. The view's own layer tree can still be drawn in process,
+    // so fall back to it and keep screenshot mode useful.
+    if bitmap_is_blank(&rep) {
+        match render_view_layer(&view, &window) {
+            Ok(fallback) => rep = fallback,
+            Err(error) => eprintln!("screenshot fallback: {error}"),
+        }
+    }
+    let props = NSDictionary::<NSString, platform::objc2::runtime::AnyObject>::new();
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+            .ok_or("cannot encode PNG")?;
+    let path = NSString::from_str(&path.to_string_lossy());
+    data.writeToFile_atomically(&path, true);
+    let _ = NSArray::<platform::objc2::runtime::AnyObject>::new();
+    eprintln!("screenshot written: {path}");
+    Ok(())
+}
+
+/// True when the picture has no detail at all (the window server's black
+/// frame while the screen is locked).
+#[cfg(target_os = "macos")]
+fn bitmap_is_blank(rep: &platform::objc2_app_kit::NSBitmapImageRep) -> bool {
+    use platform::objc2_app_kit::NSImageRep;
+    let data = rep.bitmapData();
+    if data.is_null() {
+        return true;
+    }
+    let width = NSImageRep::pixelsWide(rep);
+    let height = NSImageRep::pixelsHigh(rep);
+    let row = rep.bytesPerRow();
+    let bpp = (rep.bitsPerSample() / 8) * rep.samplesPerPixel();
+    if width < 2 || height < 2 || row <= 0 || bpp < 3 {
+        return false;
+    }
+    let mut first: Option<(u8, u8, u8)> = None;
+    for gy in 0..12 {
+        for gx in 0..16 {
+            let x = (width - 1) * gx / 15;
+            let y = (height - 1) * gy / 11;
+            let offset = y * row + x * bpp;
+            // SAFETY: offsets stay inside the bitmap that AppKit allocated.
+            let (r, g, b) = unsafe {
+                (
+                    *data.offset(offset),
+                    *data.offset(offset + 1),
+                    *data.offset(offset + 2),
+                )
+            };
+            match first {
+                Some(pixel) if pixel != (r, g, b) => return false,
+                Some(_) => {}
+                None => first = Some((r, g, b)),
+            }
+        }
+    }
+    true
+}
+
+/// Draw the window's view hierarchy into a bitmap in process. Unlike a
+/// window-server capture this works while the screen is locked or the window
+/// is covered.
+#[cfg(target_os = "macos")]
+fn render_view_layer(
+    view: &platform::objc2_app_kit::NSView,
+    window: &platform::objc2_app_kit::NSWindow,
+) -> Result<platform::objc2::rc::Retained<platform::objc2_app_kit::NSBitmapImageRep>, String> {
+    use platform::objc2::msg_send;
+    use platform::objc2::rc::Retained;
+    use platform::objc2::runtime::AnyObject;
+    use platform::objc2::AnyThread;
+    use platform::objc2_app_kit::{
+        NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColorSpaceName, NSGraphicsContext,
+    };
+
+    let bounds = view.bounds();
+    let scale = window.backingScaleFactor();
+    if bounds.size.width < 1.0 || bounds.size.height < 1.0 {
+        return Err("the window has no area".into());
+    }
+    let width = (bounds.size.width * scale).round() as isize;
+    let height = (bounds.size.height * scale).round() as isize;
+    let color_space: &NSColorSpaceName = unsafe { NSCalibratedRGBColorSpace };
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            4,
+            true,
+            false,
+            color_space,
+            0,
+            0,
+        )
+    }
+    .ok_or("cannot make a bitmap")?;
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)
+        .ok_or("cannot make a drawing context")?;
+    let cg = context.CGContext();
+    objc2_core_graphics::CGContext::scale_ctm(Some(&cg), scale, scale);
+    let layer: Option<Retained<AnyObject>> = unsafe { msg_send![view, layer] };
+    let layer = layer.ok_or("the window view has no layer")?;
+    let _: () = unsafe { msg_send![&layer, renderInContext: &*cg] };
+    Ok(rep)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+compile_error!(
+    "Run this binary on macOS, Windows or Linux; package the crate with nsh for iOS, Android and the web."
+);

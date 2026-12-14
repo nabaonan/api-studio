@@ -1,0 +1,2382 @@
+{
+ "openapi": "3.0.1",
+ "info": {
+  "title": "hermes-gateway",
+  "version": "2.1"
+ },
+ "servers": [
+  {
+   "url": "https://api.example.com"
+  }
+ ],
+ "paths": {
+  "/responses-gateway/0": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 1",
+    "operationId": "op1",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/1": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 2",
+    "operationId": "op2",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/2": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 3",
+    "operationId": "op3",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/3": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 4",
+    "operationId": "op4",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/4": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 5",
+    "operationId": "op5",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/5": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 6",
+    "operationId": "op6",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/6": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 7",
+    "operationId": "op7",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/7": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 8",
+    "operationId": "op8",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses-gateway/8": {
+   "get": {
+    "tags": [
+     "Responses (gateway)"
+    ],
+    "summary": "Responses (gateway) 接口 9",
+    "operationId": "op9",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/0": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 1",
+    "operationId": "op10",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/1": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 2",
+    "operationId": "op11",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/2": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 3",
+    "operationId": "op12",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/3": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 4",
+    "operationId": "op13",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/4": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 5",
+    "operationId": "op14",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/5": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 6",
+    "operationId": "op15",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/6": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 7",
+    "operationId": "op16",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/7": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 8",
+    "operationId": "op17",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/8": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 9",
+    "operationId": "op18",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/9": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 10",
+    "operationId": "op19",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/10": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 11",
+    "operationId": "op20",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/11": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 12",
+    "operationId": "op21",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/12": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 13",
+    "operationId": "op22",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions-gateway/13": {
+   "get": {
+    "tags": [
+     "Sessions (gateway)"
+    ],
+    "summary": "Sessions (gateway) 接口 14",
+    "operationId": "op23",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/0": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 1",
+    "operationId": "op24",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/1": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 2",
+    "operationId": "op25",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/2": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 3",
+    "operationId": "op26",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/3": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 4",
+    "operationId": "op27",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/4": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 5",
+    "operationId": "op28",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/5": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 6",
+    "operationId": "op29",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/6": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 7",
+    "operationId": "op30",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/jobs-gateway/7": {
+   "get": {
+    "tags": [
+     "Jobs (gateway)"
+    ],
+    "summary": "Jobs (gateway) 接口 8",
+    "operationId": "op31",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/cronhistory-gateway/0": {
+   "get": {
+    "tags": [
+     "CronHistory (gateway)"
+    ],
+    "summary": "CronHistory (gateway) 接口 1",
+    "operationId": "op32",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/cronhistory-gateway/1": {
+   "get": {
+    "tags": [
+     "CronHistory (gateway)"
+    ],
+    "summary": "CronHistory (gateway) 接口 2",
+    "operationId": "op33",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/0": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 1",
+    "operationId": "op34",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/1": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 2",
+    "operationId": "op35",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/2": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 3",
+    "operationId": "op36",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/3": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 4",
+    "operationId": "op37",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/4": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 5",
+    "operationId": "op38",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/5": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 6",
+    "operationId": "op39",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/6": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 7",
+    "operationId": "op40",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/7": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 8",
+    "operationId": "op41",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/8": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 9",
+    "operationId": "op42",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/9": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 10",
+    "operationId": "op43",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/10": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 11",
+    "operationId": "op44",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/11": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 12",
+    "operationId": "op45",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/12": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 13",
+    "operationId": "op46",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/13": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 14",
+    "operationId": "op47",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/14": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 15",
+    "operationId": "op48",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/15": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 16",
+    "operationId": "op49",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/auth/16": {
+   "get": {
+    "tags": [
+     "Auth"
+    ],
+    "summary": "Auth 接口 17",
+    "operationId": "op50",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/cas-auth/0": {
+   "get": {
+    "tags": [
+     "CAS Auth"
+    ],
+    "summary": "CAS Auth 接口 1",
+    "operationId": "op51",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api-docs/0": {
+   "get": {
+    "tags": [
+     "API Docs"
+    ],
+    "summary": "API Docs 接口 1",
+    "operationId": "op52",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api-docs/1": {
+   "get": {
+    "tags": [
+     "API Docs"
+    ],
+    "summary": "API Docs 接口 2",
+    "operationId": "op53",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api-docs/2": {
+   "get": {
+    "tags": [
+     "API Docs"
+    ],
+    "summary": "API Docs 接口 3",
+    "operationId": "op54",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api-docs/3": {
+   "get": {
+    "tags": [
+     "API Docs"
+    ],
+    "summary": "API Docs 接口 4",
+    "operationId": "op55",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api-docs/4": {
+   "get": {
+    "tags": [
+     "API Docs"
+    ],
+    "summary": "API Docs 接口 5",
+    "operationId": "op56",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api-docs/5": {
+   "get": {
+    "tags": [
+     "API Docs"
+    ],
+    "summary": "API Docs 接口 6",
+    "operationId": "op57",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api-docs/6": {
+   "get": {
+    "tags": [
+     "API Docs"
+    ],
+    "summary": "API Docs 接口 7",
+    "operationId": "op58",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/terminal/0": {
+   "get": {
+    "tags": [
+     "Terminal"
+    ],
+    "summary": "Terminal 接口 1",
+    "operationId": "op59",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/health/0": {
+   "get": {
+    "tags": [
+     "Health"
+    ],
+    "summary": "Health 接口 1",
+    "operationId": "op60",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/upload/0": {
+   "get": {
+    "tags": [
+     "Upload"
+    ],
+    "summary": "Upload 接口 1",
+    "operationId": "op61",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/upload/1": {
+   "get": {
+    "tags": [
+     "Upload"
+    ],
+    "summary": "Upload 接口 2",
+    "operationId": "op62",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/webhook/0": {
+   "get": {
+    "tags": [
+     "Webhook"
+    ],
+    "summary": "Webhook 接口 1",
+    "operationId": "op63",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses弃用/0": {
+   "get": {
+    "tags": [
+     "Responses（弃用）"
+    ],
+    "summary": "Responses（弃用） 接口 1",
+    "operationId": "op64",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses弃用/1": {
+   "get": {
+    "tags": [
+     "Responses（弃用）"
+    ],
+    "summary": "Responses（弃用） 接口 2",
+    "operationId": "op65",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses弃用/2": {
+   "get": {
+    "tags": [
+     "Responses（弃用）"
+    ],
+    "summary": "Responses（弃用） 接口 3",
+    "operationId": "op66",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses弃用/3": {
+   "get": {
+    "tags": [
+     "Responses（弃用）"
+    ],
+    "summary": "Responses（弃用） 接口 4",
+    "operationId": "op67",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses弃用/4": {
+   "get": {
+    "tags": [
+     "Responses（弃用）"
+    ],
+    "summary": "Responses（弃用） 接口 5",
+    "operationId": "op68",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/responses弃用/5": {
+   "get": {
+    "tags": [
+     "Responses（弃用）"
+    ],
+    "summary": "Responses（弃用） 接口 6",
+    "operationId": "op69",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/0": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 1",
+    "operationId": "op70",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/1": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 2",
+    "operationId": "op71",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/2": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 3",
+    "operationId": "op72",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/3": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 4",
+    "operationId": "op73",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/4": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 5",
+    "operationId": "op74",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/5": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 6",
+    "operationId": "op75",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/6": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 7",
+    "operationId": "op76",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/7": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 8",
+    "operationId": "op77",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/8": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 9",
+    "operationId": "op78",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/9": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 10",
+    "operationId": "op79",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/10": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 11",
+    "operationId": "op80",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/11": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 12",
+    "operationId": "op81",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/12": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 13",
+    "operationId": "op82",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/13": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 14",
+    "operationId": "op83",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/14": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 15",
+    "operationId": "op84",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/15": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 16",
+    "operationId": "op85",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/16": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 17",
+    "operationId": "op86",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessions弃用/17": {
+   "get": {
+    "tags": [
+     "Sessions（弃用）"
+    ],
+    "summary": "Sessions（弃用） 接口 18",
+    "operationId": "op87",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/conversations/0": {
+   "get": {
+    "tags": [
+     "Conversations"
+    ],
+    "summary": "Conversations 接口 1",
+    "operationId": "op88",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/conversations/1": {
+   "get": {
+    "tags": [
+     "Conversations"
+    ],
+    "summary": "Conversations 接口 2",
+    "operationId": "op89",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/conversations/2": {
+   "get": {
+    "tags": [
+     "Conversations"
+    ],
+    "summary": "Conversations 接口 3",
+    "operationId": "op90",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/conversations/3": {
+   "get": {
+    "tags": [
+     "Conversations"
+    ],
+    "summary": "Conversations 接口 4",
+    "operationId": "op91",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/usage/0": {
+   "get": {
+    "tags": [
+     "Usage"
+    ],
+    "summary": "Usage 接口 1",
+    "operationId": "op92",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/usage/1": {
+   "get": {
+    "tags": [
+     "Usage"
+    ],
+    "summary": "Usage 接口 2",
+    "operationId": "op93",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/usage/2": {
+   "get": {
+    "tags": [
+     "Usage"
+    ],
+    "summary": "Usage 接口 3",
+    "operationId": "op94",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/usage/3": {
+   "get": {
+    "tags": [
+     "Usage"
+    ],
+    "summary": "Usage 接口 4",
+    "operationId": "op95",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspace/0": {
+   "get": {
+    "tags": [
+     "Workspace"
+    ],
+    "summary": "Workspace 接口 1",
+    "operationId": "op96",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspace/1": {
+   "get": {
+    "tags": [
+     "Workspace"
+    ],
+    "summary": "Workspace 接口 2",
+    "operationId": "op97",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/sessionlogs/0": {
+   "get": {
+    "tags": [
+     "SessionLogs"
+    ],
+    "summary": "SessionLogs 接口 1",
+    "operationId": "op98",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/profiles/0": {
+   "get": {
+    "tags": [
+     "Profiles"
+    ],
+    "summary": "Profiles 接口 1",
+    "operationId": "op99",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/profiles/1": {
+   "get": {
+    "tags": [
+     "Profiles"
+    ],
+    "summary": "Profiles 接口 2",
+    "operationId": "op100",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/profiles/2": {
+   "get": {
+    "tags": [
+     "Profiles"
+    ],
+    "summary": "Profiles 接口 3",
+    "operationId": "op101",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/profiles/3": {
+   "get": {
+    "tags": [
+     "Profiles"
+    ],
+    "summary": "Profiles 接口 4",
+    "operationId": "op102",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/profiles/4": {
+   "get": {
+    "tags": [
+     "Profiles"
+    ],
+    "summary": "Profiles 接口 5",
+    "operationId": "op103",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/profiles/5": {
+   "get": {
+    "tags": [
+     "Profiles"
+    ],
+    "summary": "Profiles 接口 6",
+    "operationId": "op104",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/runtime/0": {
+   "get": {
+    "tags": [
+     "Runtime"
+    ],
+    "summary": "Runtime 接口 1",
+    "operationId": "op105",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/runtime/1": {
+   "get": {
+    "tags": [
+     "Runtime"
+    ],
+    "summary": "Runtime 接口 2",
+    "operationId": "op106",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/runtime/2": {
+   "get": {
+    "tags": [
+     "Runtime"
+    ],
+    "summary": "Runtime 接口 3",
+    "operationId": "op107",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/runtime/3": {
+   "get": {
+    "tags": [
+     "Runtime"
+    ],
+    "summary": "Runtime 接口 4",
+    "operationId": "op108",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/importexport/0": {
+   "get": {
+    "tags": [
+     "ImportExport"
+    ],
+    "summary": "ImportExport 接口 1",
+    "operationId": "op109",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/importexport/1": {
+   "get": {
+    "tags": [
+     "ImportExport"
+    ],
+    "summary": "ImportExport 接口 2",
+    "operationId": "op110",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/importexport/2": {
+   "get": {
+    "tags": [
+     "ImportExport"
+    ],
+    "summary": "ImportExport 接口 3",
+    "operationId": "op111",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/importexport/3": {
+   "get": {
+    "tags": [
+     "ImportExport"
+    ],
+    "summary": "ImportExport 接口 4",
+    "operationId": "op112",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/avatar/0": {
+   "get": {
+    "tags": [
+     "Avatar"
+    ],
+    "summary": "Avatar 接口 1",
+    "operationId": "op113",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/avatar/1": {
+   "get": {
+    "tags": [
+     "Avatar"
+    ],
+    "summary": "Avatar 接口 2",
+    "operationId": "op114",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/0": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 1",
+    "operationId": "op115",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/1": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 2",
+    "operationId": "op116",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/2": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 3",
+    "operationId": "op117",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/3": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 4",
+    "operationId": "op118",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/4": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 5",
+    "operationId": "op119",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/5": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 6",
+    "operationId": "op120",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/6": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 7",
+    "operationId": "op121",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/workspacefiles/7": {
+   "get": {
+    "tags": [
+     "WorkspaceFiles"
+    ],
+    "summary": "WorkspaceFiles 接口 8",
+    "operationId": "op122",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/download/0": {
+   "get": {
+    "tags": [
+     "Download"
+    ],
+    "summary": "Download 接口 1",
+    "operationId": "op123",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/0": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 1",
+    "operationId": "op124",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/1": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 2",
+    "operationId": "op125",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/2": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 3",
+    "operationId": "op126",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/3": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 4",
+    "operationId": "op127",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/4": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 5",
+    "operationId": "op128",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/5": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 6",
+    "operationId": "op129",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/6": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 7",
+    "operationId": "op130",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/7": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 8",
+    "operationId": "op131",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/8": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 9",
+    "operationId": "op132",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/9": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 10",
+    "operationId": "op133",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/10": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 11",
+    "operationId": "op134",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/11": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 12",
+    "operationId": "op135",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/12": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 13",
+    "operationId": "op136",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/13": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 14",
+    "operationId": "op137",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/14": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 15",
+    "operationId": "op138",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/15": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 16",
+    "operationId": "op139",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/16": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 17",
+    "operationId": "op140",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/17": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 18",
+    "operationId": "op141",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/18": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 19",
+    "operationId": "op142",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/19": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 20",
+    "operationId": "op143",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/20": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 21",
+    "operationId": "op144",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/21": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 22",
+    "operationId": "op145",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/终端用户-gateway/22": {
+   "get": {
+    "tags": [
+     "终端用户 (gateway)"
+    ],
+    "summary": "终端用户 (gateway) 接口 23",
+    "operationId": "op146",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/0": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 1",
+    "operationId": "op147",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/1": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 2",
+    "operationId": "op148",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/2": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 3",
+    "operationId": "op149",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/3": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 4",
+    "operationId": "op150",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/4": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 5",
+    "operationId": "op151",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/5": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 6",
+    "operationId": "op152",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/6": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 7",
+    "operationId": "op153",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiojobs/7": {
+   "get": {
+    "tags": [
+     "StudioJobs"
+    ],
+    "summary": "StudioJobs 接口 8",
+    "operationId": "op154",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/gatewayjobsproxy/0": {
+   "get": {
+    "tags": [
+     "GatewayJobsProxy"
+    ],
+    "summary": "GatewayJobsProxy 接口 1",
+    "operationId": "op155",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/gatewaymultiagentproxy/0": {
+   "get": {
+    "tags": [
+     "GatewayMultiAgentProxy"
+    ],
+    "summary": "GatewayMultiAgentProxy 接口 1",
+    "operationId": "op156",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/gatewaymultiagentproxy/1": {
+   "get": {
+    "tags": [
+     "GatewayMultiAgentProxy"
+    ],
+    "summary": "GatewayMultiAgentProxy 接口 2",
+    "operationId": "op157",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/gatewaymultiagentproxy/2": {
+   "get": {
+    "tags": [
+     "GatewayMultiAgentProxy"
+    ],
+    "summary": "GatewayMultiAgentProxy 接口 3",
+    "operationId": "op158",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/gatewaymultiagentproxy/3": {
+   "get": {
+    "tags": [
+     "GatewayMultiAgentProxy"
+    ],
+    "summary": "GatewayMultiAgentProxy 接口 4",
+    "operationId": "op159",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiomultiagent/0": {
+   "get": {
+    "tags": [
+     "StudioMultiAgent"
+    ],
+    "summary": "StudioMultiAgent 接口 1",
+    "operationId": "op160",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiomultiagent/1": {
+   "get": {
+    "tags": [
+     "StudioMultiAgent"
+    ],
+    "summary": "StudioMultiAgent 接口 2",
+    "operationId": "op161",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiomultiagent/2": {
+   "get": {
+    "tags": [
+     "StudioMultiAgent"
+    ],
+    "summary": "StudioMultiAgent 接口 3",
+    "operationId": "op162",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/studiomultiagent/3": {
+   "get": {
+    "tags": [
+     "StudioMultiAgent"
+    ],
+    "summary": "StudioMultiAgent 接口 4",
+    "operationId": "op163",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  }
+ },
+ "tags": [
+  {
+   "name": "Responses (gateway)"
+  },
+  {
+   "name": "Sessions (gateway)"
+  },
+  {
+   "name": "Jobs (gateway)"
+  },
+  {
+   "name": "CronHistory (gateway)"
+  },
+  {
+   "name": "Auth"
+  },
+  {
+   "name": "CAS Auth"
+  },
+  {
+   "name": "API Docs"
+  },
+  {
+   "name": "Terminal"
+  },
+  {
+   "name": "Health"
+  },
+  {
+   "name": "Upload"
+  },
+  {
+   "name": "Webhook"
+  },
+  {
+   "name": "Responses（弃用）"
+  },
+  {
+   "name": "Sessions（弃用）"
+  },
+  {
+   "name": "Conversations"
+  },
+  {
+   "name": "Usage"
+  },
+  {
+   "name": "Workspace"
+  },
+  {
+   "name": "SessionLogs"
+  },
+  {
+   "name": "Profiles"
+  },
+  {
+   "name": "Runtime"
+  },
+  {
+   "name": "ImportExport"
+  },
+  {
+   "name": "Avatar"
+  },
+  {
+   "name": "WorkspaceFiles"
+  },
+  {
+   "name": "Download"
+  },
+  {
+   "name": "终端用户 (gateway)"
+  },
+  {
+   "name": "StudioJobs"
+  },
+  {
+   "name": "GatewayJobsProxy"
+  },
+  {
+   "name": "GatewayMultiAgentProxy"
+  },
+  {
+   "name": "StudioMultiAgent"
+  }
+ ]
+}
