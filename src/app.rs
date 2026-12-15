@@ -1280,12 +1280,16 @@ pub fn App() -> impl IntoElement {
             Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
         })
         .filter(|(w, h)| *w >= 320.0 && *h >= 480.0)
-        .unwrap_or((1360.0, 860.0));
+        .unwrap_or((1507.0, 987.0));
+    // A screenshot must be reproducible: it uses the default size rather
+    // than whatever bounds the person last dragged the window to. The
+    // reference screens are 3014 x 1974 at 2x, which is 1507 x 987 points.
+    let screenshot = std::env::args_os().any(|arg| arg == "--screenshot");
     nsh_core::element::desktop::window()
         .id("main")
         .title("RustAPI Studio")
         .default_size(size(px(width), px(height)))
-        .restore_bounds(std::env::var("RUSTAPI_SIZE").is_err())
+        .restore_bounds(std::env::var("RUSTAPI_SIZE").is_err() && !screenshot)
         .content(workspace_shell)
 }
 

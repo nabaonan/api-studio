@@ -60,6 +60,9 @@ PLIST
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 fi
+# Extended attributes (quarantine, Finder info) turn into AppleDouble `._*`
+# files inside the zip; drop them so the download unpacks cleanly.
+xattr -cr "$APP" 2>/dev/null || true
 
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
@@ -82,6 +85,6 @@ else
   rm -f "$DMG"
   echo "package-macos: warning: this machine cannot create a dmg; keeping the zip" >&2
 fi
-ditto -c -k --keepParent "$APP" "$ZIP"
+ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
 
 echo "package-macos: wrote $ZIP"

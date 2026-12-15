@@ -51,14 +51,14 @@ fn main() -> impl std::process::Termination {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn window_size() -> (i32, i32) {
     let Ok(value) = std::env::var("RUSTAPI_SIZE") else {
-        return (1360, 860);
+        return (1507, 987);
     };
     let Some((w, h)) = value.split_once('x') else {
-        return (1360, 860);
+        return (1507, 987);
     };
     match (w.trim().parse::<i32>(), h.trim().parse::<i32>()) {
         (Ok(w), Ok(h)) if w >= 320 && h >= 480 => (w, h),
-        _ => (1440, 900),
+        _ => (1507, 987),
     }
 }
 
