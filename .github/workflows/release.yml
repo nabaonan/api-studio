@@ -1,0 +1,216 @@
+name: Release
+
+# Every push to main builds the three desktop packages, gives the build an
+# automatic version, generates a changelog, and publishes a GitHub Release
+# whose notes contain direct download links. Run it by hand from the Actions
+# tab with "Run workflow" too.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  version:
+    name: Version and changelog range
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      tag: ${{ steps.calc.outputs.tag }}
+      previous: ${{ steps.calc.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Calculate version
+        id: calc
+        run: |
+          # Patch number follows the workflow run number, so every release is
+          # unique and increasing without a manual version bump. The major and
+          # minor numbers come from Cargo.toml.
+          BASE=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([0-9]+\.[0-9]+).*/\1/')
+          if ! [[ "$BASE" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "release: cannot read major.minor from Cargo.toml (got '$BASE')" >&2
+            exit 1
+          fi
+          VERSION="${BASE}.${GITHUB_RUN_NUMBER}"
+          PREVIOUS=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          {
+            echo "version=$VERSION"
+            echo "tag=v$VERSION"
+            echo "previous=$PREVIOUS"
+          } >>"$GITHUB_OUTPUT"
+          echo "Releasing v$VERSION (previous: ${PREVIOUS:-none})"
+
+  macos:
+    name: macOS universal
+    needs: version
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macOS-universal
+
+      - name: Build Apple Silicon
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Build Intel
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Make universal binary
+        run: |
+          mkdir -p target/universal
+          lipo -create -output target/universal/apifox-studio \
+            target/aarch64-apple-darwin/release/apifox-studio \
+            target/x86_64-apple-darwin/release/apifox-studio
+          lipo -archs target/universal/apifox-studio
+
+      - name: Package dmg and zip
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: bash scripts/package-macos.sh "$VERSION" target/universal/apifox-studio dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package zip
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Version "${{ needs.version.outputs.version }}" -Binary "target/release/apifox-studio.exe" -OutDir "dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK 4 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libglib2.0-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64
+
+      - name: Test
+        run: cargo test --release --locked --lib
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package tarball
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: bash scripts/package-linux.sh "$VERSION" target/release/apifox-studio dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [version, macos, windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: SHA-256 checksums
+        run: |
+          cd dist
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -print0 \
+            | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes and changelog entry
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+        run: |
+          bash .github/scripts/release-notes.sh \
+            "$VERSION" "$PREVIOUS" "${{ github.repository }}" \
+            dist release-notes.md changelog-entry.md
+          cat release-notes.md
+
+      - name: Create or update the Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: RustAPI Studio ${{ needs.version.outputs.tag }}
+          body_path: release-notes.md
+          files: dist/*
+          fail_on_unmatched_files: true
+          make_latest: true
+
+      - name: Add the changelog entry to main
+        continue-on-error: true
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          bash .github/scripts/update-changelog.sh changelog-entry.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          if git diff --cached --quiet; then
+            echo "CHANGELOG.md already up to date"
+            exit 0
+          fi
+          git commit -m "docs(changelog): v$VERSION [skip release]"
+          git push origin HEAD:main

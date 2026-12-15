@@ -12,3 +12,9 @@
 
 # Built application bundle
 *.app/
+
+# Packaging output
+/dist/
+/build/
+/release-notes.md
+/changelog-entry.md

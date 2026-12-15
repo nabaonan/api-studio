@@ -4,18 +4,50 @@
 [Native Shell (NSH)](https://crates.io/crates/nsh-core) 与 Rust 编写，
 一套代码同时运行在 macOS、Windows 和 Linux 上。
 
+## 下载
+
+最新版本与安装包在 **[Releases](https://github.com/nabaonan/api-studio/releases)**。
+每次推送到 `main`，GitHub Actions 会自动构建 macOS（Universal）、Windows 和 Linux
+安装包，生成版本号与 changelog，并把每个平台的下载链接直接写在 Release 说明里，
+点一下就能下载。
+
+> 当前仓库是私有仓库，下载链接需要先登录 GitHub 并有仓库访问权限；把仓库改为公开后，
+> 这些链接就可以直接匿名下载。
+
 ## 已有功能
 
-- **接口管理**：目录 / 模块树、接口增删改、请求方法与路径、参数、Header、Body 编辑。
+- **团队与项目**：团队 → 项目 → 模块三级结构；项目首页可创建团队、创建项目、切换
+  项目和编辑团队 / 项目设置，每个项目独立保存自己的模块、接口、环境、测试与历史。
+- **接口管理**：目录 / 模块树、接口增删改、请求方法与路径、参数、Header、Body 编辑；
+  目录树右边缘可拖动调整宽度，重复导入同一接口时按「方法 + 路径」覆盖，不重复创建。
 - **导入导出**：OpenAPI / Swagger、Postman、cURL、Apifox 等格式的导入，OpenAPI 导出。
 - **真实请求**：基于 `reqwest` 发送 HTTP 请求，支持查询参数、Header、JSON / 表单 / 原始
   Body、超时与环境变量，响应头、状态码、耗时与响应体展示。
-- **环境与变量**：多环境、前置 URL、项目级变量与接口路径变量替换。
-- **数据模型**：JSON 示例自动推导字段树，模型复用与引用。
+- **环境与变量**：多环境、前置 URL；「环境管理」分「全局变量 / 全局参数 / 环境」三栏。
+  全局变量在所有环境下共享，调试时先读当前环境、没有同名变量再读全局；全局参数
+  （Header / Cookie / Query / Body）随每个请求一起发送，接口自己的同名值优先。
+- **变量引用**：编辑参数、请求头、请求体时，把鼠标移到输入框上，右侧会浮现一个
+  变量图标；点击它可从环境变量或全局变量中挑选并插入 `{{变量名}}`，调试发送时按
+  当前环境解析，值里还可以再引用其他变量。读取变量的弹框支持右上角关闭。
+- **数据模型**：JSON 示例自动推导字段树，模型复用与引用；示例数据统一按两空格缩进显示。
 - **Mock 服务**：内置 `tiny_http` 服务，按模块 ID + 路径匹配，支持保存示例与期望
-  （条件匹配、优先级、自定义响应），并提供可直接打开的 Mock 地址。
+  （条件匹配、优先级、自定义响应），并提供可直接打开的 Mock 地址。Mock 响应体与
+  期望返回体使用带行号的 JSON 语法高亮编辑器；新建期望时可一键自动生成示例，
+  也可以从右侧「示例数据」下拉直接选接口的响应示例、当前 Mock 响应或最近调试响应。
 - **WebSocket**：连接、发送、接收消息与会话状态展示。
-- **自动化测试**：测试用例、断言、运行结果与历史记录。
+- **自动化测试**：测试用例按「全部 / 正向 / 负向 / 边界值 / 安全性 / 其他」分组，
+  每个用例可选分组，支持断言、逐个运行、全部运行、运行结果与历史记录。新建和编辑
+  用例在右侧抽屉里完成，切换分组只会筛选列表，不会关闭正在填写的用例。抽屉按
+  Params / Body / Headers / Cookies / Auth 分成可切换的请求部分，每一部分都能添加
+  参数；Body 和编辑模式一样提供 none / form-data / x-www-form-urlencoded / JSON /
+  XML / Text / Binary / GraphQL / msgpack 多种写法，表单类型可逐项选择。用例的请求
+  地址、参数、请求头、Cookie、表单值和请求体都支持 `{{变量}}` 引用，运行时会带上
+  用例自己的 Body 类型、认证和 Cookie。
+- **生成请求代码**：调试栏的代码按钮打开两栏「生成代码」窗口：左侧是 C / C++ / Go /
+  HTTP / JavaScript / PHP / Ruby / R / Dart / Shell / Java / Swift / Python / C# /
+  Objective-C / OCaml 列表，右侧用标签切换 cURL、cURL-Windows、Httpie、wget、
+  PowerShell 等写法，并按接口的方法、地址、请求头与请求体生成代码，可一键复制。
+- **Mock**：只有本机内置的「本地 Mock」，按需求暂时去掉了云端和自托管选项。
 
 ## 构建与运行
 
@@ -38,6 +70,41 @@ cargo run -- --screenshot shots/now.png
 
 窗口尺寸可通过 `RUSTAPI_SIZE=1440x900` 指定。
 
+## 打包与发布
+
+本地打 macOS 包（生成 `.app`、`.zip`，能创建磁盘映像时再生成 `.dmg`）：
+
+```bash
+cargo build --release
+bash scripts/package-macos.sh 1.0.1
+```
+
+Windows（PowerShell）与 Linux：
+
+```powershell
+cargo build --release
+./scripts/package-windows.ps1 -Version 1.0.1
+```
+
+```bash
+cargo build --release
+bash scripts/package-linux.sh 1.0.1
+```
+
+### 自动发布流程
+
+`main` 分支每次推送都会触发 `.github/workflows/release.yml`：
+
+1. 版本号 = `Cargo.toml` 的主次版本 + 工作流运行序号，例如 `1.0.7`，标签为 `v1.0.7`；
+2. 三个平台并行构建：macOS 由 arm64 与 x86_64 合并成 Universal 包，Windows 产出
+   zip 便携版，Linux 产出 tar.gz（含桌面图标和安装脚本）；
+3. 根据上一个标签到当前提交的 commit 自动生成分组 changelog（新功能 / 修复 /
+   性能优化 / 其他）；
+4. 创建 GitHub Release，附上校验和，并在说明里列出各平台**可直接点击下载**的链接；
+5. 把这一版 changelog 写回 `CHANGELOG.md`。
+
+也可以在 Actions 页面手动点「Run workflow」发布。
+
 ## 项目结构
 
 | 路径 | 说明 |
@@ -45,6 +112,7 @@ cargo run -- --screenshot shots/now.png
 | `src/app.rs` | 应用状态、导航与各页面装配 |
 | `src/ui.rs` | 颜色令牌、图标与基础控件 |
 | `src/model.rs` | 工作区数据模型与持久化 |
+| `src/codegen.rs` | 生成代码窗口的语言、变体与代码模板 |
 | `src/importer.rs` / `src/exporter.rs` | 接口导入与导出 |
 | `src/http.rs` | HTTP 请求执行 |
 | `src/mock.rs` | Mock 服务与期望匹配 |
@@ -52,3 +120,6 @@ cargo run -- --screenshot shots/now.png
 | `theme.json` | 主题令牌 |
 | `testdata/` | 导入测试数据 |
 | `*.test.tsx` | NSH 界面自动化测试 |
+| `scripts/` | macOS / Windows / Linux 打包脚本 |
+| `.github/workflows/release.yml` | 自动版本、构建、Release 与 changelog 流水线 |
+| `CHANGELOG.md` | 由流水线在发布时自动更新的更新日志 |

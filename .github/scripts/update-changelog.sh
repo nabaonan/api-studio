@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Insert one generated changelog entry below the <!-- releases --> marker of
+# CHANGELOG.md. Used by the release workflow after the Release is published.
+#
+# Usage: update-changelog.sh <entry.md>
+set -euo pipefail
+
+ENTRY_ARG="${1:?usage: update-changelog.sh <entry.md>}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Resolve the entry before changing directory, so a relative path from the
+# workflow still works.
+ENTRY="$(cd "$(dirname "$ENTRY_ARG")" && pwd)/$(basename "$ENTRY_ARG")"
+if [[ ! -f "$ENTRY" ]]; then
+  echo "update-changelog: no entry at $ENTRY" >&2
+  exit 1
+fi
+cd "$ROOT"
+
+if [[ ! -f CHANGELOG.md ]]; then
+  cat >CHANGELOG.md <<'HEADER'
+# 更新日志
+
+本文件由 GitHub Actions 在每次发布时自动更新；最新版本见 [Releases](https://github.com/nabaonan/api-studio/releases)。
+
+<!-- releases -->
+HEADER
+fi
+
+if ! grep -q '<!-- releases -->' CHANGELOG.md; then
+  printf '\n<!-- releases -->\n' >>CHANGELOG.md
+fi
+
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+
+awk -v entry="$ENTRY" '
+  { print }
+  /<!-- releases -->/ && !done {
+    print ""
+    while ((getline line < entry) > 0) print line
+    close(entry)
+    print ""
+    done = 1
+  }
+' CHANGELOG.md >"$tmp"
+
+mv "$tmp" CHANGELOG.md
+echo "update-changelog: added $ENTRY"
