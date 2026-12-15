@@ -7,12 +7,20 @@
 ## 下载
 
 最新版本与安装包在 **[Releases](https://github.com/nabaonan/api-studio/releases)**。
-每次推送到 `main`，GitHub Actions 会自动构建 macOS（Apple 芯片 / Intel）、
-Windows 和 Linux 安装包，生成版本号与 changelog，并把每个平台的下载链接直接
-写在 Release 说明里，点一下就能下载。
+每次推送到 `main`，GitHub Actions 会自动构建 macOS 通用包（Apple 芯片与 Intel
+通用）、Windows 和 Linux 安装包，生成版本号与 changelog，并把每个平台的下载链接
+直接写在 Release 说明里，点一下就能下载。
 
-> 当前仓库是私有仓库，下载链接需要先登录 GitHub 并有仓库访问权限；把仓库改为公开后，
-> 这些链接就可以直接匿名下载。
+> **GitHub Actions 提示「账单 / 付款失败」时任务不会启动。** 私有仓库的构建会消耗
+> 账号的付费额度，两种解决办法任选一种：
+>
+> 1. **把仓库改为公开**（推荐，公开仓库的标准构建免费）：仓库页面 →
+>    Settings → General → 页面最下方 Danger Zone → Change visibility → Public。
+>    改完再推送一次代码，发布流程就会自动跑完。
+> 2. 打开 GitHub 的 **Billing & plans** 页面，更新付款方式或提高 spending limit。
+>
+> 不想等 GitHub，也可以直接双击 `scripts/打包应用.command`，在本机编译并生成
+> `dist/` 里的安装包。
 
 ## 已有功能
 
@@ -72,7 +80,8 @@ cargo run -- --screenshot shots/now.png
 
 ## 打包与发布
 
-本地打 macOS 包（生成 `.app`、`.zip`，能创建磁盘映像时再生成 `.dmg`）：
+本地打 macOS 包（生成 `.app`、`.zip`，能创建磁盘映像时再生成 `.dmg`）。
+不想敲命令的话，直接在 Finder 里双击 `scripts/打包应用.command` 即可：
 
 ```bash
 cargo build --release
@@ -96,8 +105,10 @@ bash scripts/package-linux.sh 1.0.1
 `main` 分支每次推送都会触发 `.github/workflows/release.yml`：
 
 1. 版本号 = `Cargo.toml` 的主次版本 + 工作流运行序号，例如 `1.0.7`，标签为 `v1.0.7`；
-2. 四个平台包并行构建：macOS Apple 芯片与 Intel 各出一份 dmg/zip，Windows 产出
-   zip 便携版，Linux 产出 tar.gz（含桌面图标和安装脚本）；
+2. 三个平台包并行构建：macOS 只用一个任务同时编译 Apple 芯片与 Intel 并合成
+   通用二进制，产出一份 dmg/zip；Windows 产出 zip 便携版，Linux 产出 tar.gz
+   （含桌面图标和安装脚本）。macOS 构建按 10 倍计费，合并后每次发布只占一份
+   macOS 额度；
 3. 根据上一个标签到当前提交的 commit 自动生成分组 changelog（新功能 / 修复 /
    性能优化 / 其他）；
 4. 创建 GitHub Release，附上校验和，并在说明里列出各平台**可直接点击下载**的链接；
