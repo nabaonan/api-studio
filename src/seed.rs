@@ -4,8 +4,8 @@ use serde_json::json;
 
 use crate::model::{
     evaluate, now_label, ApiCase, ApiDef, ApiKind, AssertKind, Assertion, Auth, AuthKind, BodyMode,
-    CheckResult, ComponentDef, DataModel, Environment, Folder, HistoryEntry, KvRow, ModelField,
-    ResponseData, RunReport, RunStatus, StepResult, TestSuite, Workspace,
+    CheckResult, ComponentDef, DataModel, Environment, Folder, GlobalParam, HistoryEntry, KvRow,
+    ModelField, ResponseData, RunReport, RunStatus, StepResult, TestSuite, Workspace,
 };
 
 fn resp(status: u16, text: &str, body: serde_json::Value, time_ms: u64) -> ResponseData {
@@ -53,19 +53,26 @@ fn step(ws: &Workspace, api_id: u64, response: ResponseData, extra: &[Assertion]
 pub fn demo_workspace() -> Workspace {
     let mut ws = Workspace {
         version: 3,
-        name: "示例工作空间".to_string(),
+        name: "示例项目".to_string(),
         project_id: String::new(),
+        teams: Vec::new(),
+        projects: Vec::new(),
+        active_team: 0,
+        active_project: 0,
         modules: Vec::new(),
         folders: Vec::new(),
         data_models: Vec::new(),
         components: Vec::new(),
         apis: Vec::new(),
         environments: Vec::new(),
+        global_vars: Vec::new(),
+        global_params: Vec::new(),
         active_env: None,
         suites: Vec::new(),
         runs: Vec::new(),
         history: Vec::new(),
         next_id: 1,
+        ui_sidebar_width: 276.0,
     };
 
     let (user_module, _) = ws.add_module("用户服务");
@@ -256,6 +263,25 @@ pub fn demo_workspace() -> Workspace {
     });
     ws.active_env = Some(dev);
 
+    // -- global variables and parameters ------------------------------------
+    // Shared by every environment. A request can say {{apikey}} and the
+    // debugger reads it here when the environment does not override it.
+    ws.global_vars = vec![
+        KvRow::new("apikey", "demo-global-key", "项目内共享的访问密钥"),
+        KvRow::new("tenant", "acme", "租户标识"),
+        KvRow::new("traceId", "{{$timestamp}}", "引用内置动态值"),
+    ];
+    ws.global_params = vec![
+        GlobalParam::new(
+            "Header",
+            "X-Client",
+            "RustAPI-Studio",
+            "客户端标识，随每个请求发送",
+        ),
+        GlobalParam::new("Query", "source", "rustapi", "调试时附带的来源参数"),
+        GlobalParam::new("Cookie", "session", "{{apikey}}", "Cookie 里引用全局变量"),
+    ];
+
     // -- users --------------------------------------------------------------
     let list_id = ws.alloc_id();
     let mut list = ApiDef::empty(list_id, users_folder, "获取用户列表");
@@ -318,12 +344,14 @@ pub fn demo_workspace() -> Workspace {
     .unwrap_or_default();
     let case_id = ws.alloc_id();
     let mut default_case = ApiCase::new(case_id, "默认分页", &list);
+    default_case.group = "正向".to_string();
     default_case.params = vec![KvRow::new("_limit", "10", "每页数量")];
     default_case.last_response = Some(users_response.clone());
     default_case.last_passed = Some(true);
     default_case.last_checked = "上次运行 128 ms".to_string();
     let case_id = ws.alloc_id();
     let mut empty_case = ApiCase::new(case_id, "搜索不到用户", &list);
+    empty_case.group = "负向".to_string();
     empty_case.params = vec![
         KvRow::new("_limit", "10", "每页数量"),
         KvRow::new("q", "no-such-user", "按名称搜索"),
@@ -669,6 +697,15 @@ pub fn demo_workspace() -> Workspace {
         api.mock_enabled = true;
     }
 
+    // Give the team/project layer something to show: the seeded project
+    // plus two more projects and a second team. They stay inactive, so the
+    // first screen is still the complete example project.
+    ws.migrate();
+    let design_team = ws.active_team;
+    ws.create_project(design_team, "开放平台", "面向合作伙伴的开放接口与授权。");
+    ws.create_project(design_team, "移动端 BFF", "App 首页与账号相关的聚合接口。");
+    let growth_team = ws.create_team("增长团队", "活动、会员与数据看板。");
+    ws.create_project(growth_team, "会员中心", "积分、等级与权益。");
     ws
 }
 

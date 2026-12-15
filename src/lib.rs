@@ -5,6 +5,7 @@
 //! same workspace on macOS, Windows, Linux, iOS, Android and the web.
 
 pub mod app;
+pub mod codegen;
 pub mod exporter;
 pub mod http;
 pub mod importer;

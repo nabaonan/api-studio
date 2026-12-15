@@ -9,7 +9,9 @@ use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Method;
 
-use crate::model::{ApiDef, AuthAddTo, AuthKind, BodyMode, Environment, KvRow, ResponseData};
+use crate::model::{
+    ApiDef, AuthAddTo, AuthKind, BodyMode, Environment, GlobalParam, KvRow, ResponseData,
+};
 
 #[derive(Clone, Debug)]
 pub enum RequestBody {
@@ -40,7 +42,15 @@ pub fn client() -> &'static Client {
 }
 
 /// Replace `{{variable}}` with environment values and built-in dynamic values.
+///
+/// Values may themselves contain `{{…}}`, so a token such as
+/// `Bearer {{apikey}}` resolves against the environment and then against the
+/// project's global variables (the caller passes both as one environment).
 pub fn resolve_vars(input: &str, env: Option<&Environment>) -> String {
+    resolve_vars_at(input, env, 0)
+}
+
+fn resolve_vars_at(input: &str, env: Option<&Environment>, depth: usize) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -66,7 +76,13 @@ pub fn resolve_vars(input: &str, env: Option<&Environment>) -> String {
                     _ => env.and_then(|e| e.get(key)).map(|v| v.to_string()),
                 };
                 if let Some(value) = value {
-                    out.push_str(&value);
+                    // A variable can point at another variable; stop after a
+                    // few hops so a self-reference cannot loop forever.
+                    if depth < 6 && value.contains("{{") {
+                        out.push_str(&resolve_vars_at(&value, env, depth + 1));
+                    } else {
+                        out.push_str(&value);
+                    }
                     i += 2 + end + 2;
                     continue;
                 }
@@ -140,6 +156,17 @@ fn row_wire_value(row: &KvRow) -> String {
 }
 
 pub fn prepare(api: &ApiDef, env: Option<&Environment>) -> Result<PreparedRequest, String> {
+    prepare_with(api, env, &[])
+}
+
+/// Build a request with the project's global parameters attached: shared
+/// headers, Cookies, query flags and JSON body fields. Interface-level values
+/// win, so a global parameter never overwrites what the person typed.
+pub fn prepare_with(
+    api: &ApiDef,
+    env: Option<&Environment>,
+    global_params: &[GlobalParam],
+) -> Result<PreparedRequest, String> {
     let mut url = resolve_vars(api.url.trim(), env);
     if url.is_empty() {
         return Err("请求地址为空".to_string());
@@ -221,6 +248,8 @@ pub fn prepare(api: &ApiDef, env: Option<&Environment>) -> Result<PreparedReques
         headers.push((k, v));
     }
 
+    apply_global_params(&mut url, &mut headers, global_params, env);
+
     let has_content_type = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
@@ -300,6 +329,10 @@ pub fn prepare(api: &ApiDef, env: Option<&Environment>) -> Result<PreparedReques
         }
         BodyMode::Multipart => RequestBody::Multipart(form_rows()),
     };
+    let mut body = body;
+    if api.body_mode == BodyMode::Json {
+        merge_global_body_params(&mut body, global_params, env);
+    }
 
     Ok(PreparedRequest {
         method: api.method.to_ascii_uppercase(),
@@ -308,6 +341,89 @@ pub fn prepare(api: &ApiDef, env: Option<&Environment>) -> Result<PreparedReques
         body,
         timeout_ms: api.timeout_ms.max(1000),
     })
+}
+
+fn apply_global_params(
+    url: &mut String,
+    headers: &mut Vec<(String, String)>,
+    params: &[GlobalParam],
+    env: Option<&Environment>,
+) {
+    let mut cookies: Vec<String> = Vec::new();
+    for param in params.iter().filter(|p| p.enabled) {
+        let key = param.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = resolve_vars(param.value.trim(), env);
+        match param.location.to_ascii_lowercase().as_str() {
+            "header" => {
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    headers.push((key.to_string(), value));
+                }
+            }
+            "query" => {
+                let marker = format!("{key}=");
+                if !url.contains(&marker) {
+                    push_query(url, key, &value);
+                }
+            }
+            "cookie" => {
+                if !value.is_empty() {
+                    cookies.push(format!("{key}={value}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if cookies.is_empty() {
+        return;
+    }
+    if let Some(existing) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+    {
+        for cookie in cookies {
+            if !existing.1.is_empty() {
+                existing.1.push_str("; ");
+            }
+            existing.1.push_str(&cookie);
+        }
+    } else {
+        headers.push(("Cookie".to_string(), cookies.join("; ")));
+    }
+}
+
+/// Append 全局参数 Body rows to a JSON object body. Only fields that are not
+/// already present are added, so the interface keeps control of its own body.
+fn merge_global_body_params(
+    body: &mut RequestBody,
+    params: &[GlobalParam],
+    env: Option<&Environment>,
+) {
+    let RequestBody::Raw(bytes) = body else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(text) else {
+        return;
+    };
+    for param in params.iter().filter(|p| p.enabled) {
+        if !param.location.eq_ignore_ascii_case("body") {
+            continue;
+        }
+        let key = param.key.trim();
+        if key.is_empty() || map.contains_key(key) {
+            continue;
+        }
+        let value = resolve_vars(param.value.trim(), env);
+        map.insert(key.to_string(), serde_json::Value::String(value));
+    }
+    if let Ok(text) = serde_json::to_string(&map) {
+        *body = RequestBody::Raw(text.into_bytes());
+    }
 }
 
 pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
@@ -697,6 +813,70 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k == "Authorization" && v == "Bearer abc"));
+    }
+
+    #[test]
+    fn resolves_global_variables_and_nested_values() {
+        // A token defined in the environment may itself reference a
+        // project-wide variable; both levels resolve before sending.
+        let env = Environment {
+            vars: vec![
+                KvRow::new("baseUrl", "https://api.test", ""),
+                KvRow::new("token", "Bearer {{apikey}}", ""),
+                KvRow::new("apikey", "global-key", ""),
+            ],
+            ..env()
+        };
+        assert_eq!(resolve_vars("{{token}}", Some(&env)), "Bearer global-key");
+        // An unknown name is left visible so the person can spot the typo.
+        assert_eq!(resolve_vars("{{missing}}", Some(&env)), "{{missing}}");
+    }
+
+    #[test]
+    fn attaches_global_parameters_without_overwriting_interface_values() {
+        let env = Environment {
+            vars: vec![
+                KvRow::new("baseUrl", "https://api.test", ""),
+                KvRow::new("apikey", "global-key", ""),
+            ],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "global params");
+        api.url = "{{baseUrl}}/users".to_string();
+        api.headers = vec![KvRow::new("X-Client", "interface-value", "")];
+        api.body_mode = BodyMode::Json;
+        api.body = "{\"name\":\"Ada\"}".to_string();
+        let params = vec![
+            GlobalParam::new("Header", "X-Client", "global-value", ""),
+            GlobalParam::new("Header", "Authorization", "Bearer {{apikey}}", ""),
+            GlobalParam::new("Query", "source", "rustapi", ""),
+            GlobalParam::new("Cookie", "session", "{{apikey}}", ""),
+            GlobalParam::new("Body", "trace", "{{apikey}}", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &params).unwrap();
+        // The interface's own header wins; the other global headers join it.
+        assert!(req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Client" && v == "interface-value"));
+        assert!(req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer global-key"));
+        assert!(req.url.contains("source=rustapi"));
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default();
+        assert!(cookie.contains("session=global-key"));
+        let RequestBody::Raw(bytes) = &req.body else {
+            panic!("expected a JSON body");
+        };
+        let text = String::from_utf8_lossy(bytes);
+        assert!(text.contains("\"trace\":\"global-key\""));
+        assert!(text.contains("\"name\":\"Ada\""));
     }
 
     #[test]

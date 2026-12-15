@@ -80,7 +80,12 @@ impl MockServer {
                         let req_headers: Vec<(String, String)> = request
                             .headers()
                             .iter()
-                            .map(|h| (h.field.as_str().as_str().to_string(), h.value.as_str().to_string()))
+                            .map(|h| {
+                                (
+                                    h.field.as_str().as_str().to_string(),
+                                    h.value.as_str().to_string(),
+                                )
+                            })
                             .collect();
                         let mut request_body = String::new();
                         let _ = request.as_reader().read_to_string(&mut request_body);
@@ -159,9 +164,10 @@ impl MockServer {
                         if let Some(expectation) = expectation {
                             for row in &expectation.headers {
                                 if row.enabled && !row.key.trim().is_empty() {
-                                    if let Ok(h) =
-                                        Header::from_bytes(row.key.trim().as_bytes(), row.value.as_bytes())
-                                    {
+                                    if let Ok(h) = Header::from_bytes(
+                                        row.key.trim().as_bytes(),
+                                        row.value.as_bytes(),
+                                    ) {
                                         response = response.with_header(h);
                                     }
                                 }
@@ -366,7 +372,8 @@ fn conditions_match(
     body: &str,
 ) -> bool {
     conditions.iter().all(|condition| {
-        let Some(actual) = condition_value(condition, query, headers, path, route_path, body) else {
+        let Some(actual) = condition_value(condition, query, headers, path, route_path, body)
+        else {
             return matches!(condition.comparator.as_str(), "不存在");
         };
         match condition.comparator.as_str() {
@@ -498,10 +505,49 @@ pub fn example_body(api: &ApiDef) -> String {
             .unwrap_or(&String::new()),
     ] {
         if !candidate.trim().is_empty() {
-            return candidate.clone();
+            return format_json(candidate);
         }
     }
     generated_body(api)
+}
+
+/// A fresh sample generated from the interface's documented responses, its
+/// example body or its last response, rather than from the body the person
+/// may already have typed. This is what 自动生成 puts in the editor.
+pub fn generated_example(api: &ApiDef) -> String {
+    for response in &api.responses {
+        let example = response
+            .examples
+            .get(response.selected_example)
+            .or_else(|| response.examples.first());
+        if let Some(example) = example {
+            if !example.body.trim().is_empty() {
+                return format_json(&example.body);
+            }
+        }
+    }
+    if !api.response_example.trim().is_empty() {
+        return format_json(&api.response_example);
+    }
+    if let Some(response) = &api.last_response {
+        if !response.body.trim().is_empty() {
+            return format_json(&response.body);
+        }
+    }
+    generated_body(api)
+}
+
+/// Pretty-print JSON with two-space indentation; leave text that is not JSON
+/// exactly as it is, so form / raw bodies still work.
+pub fn format_json(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string()),
+        Err(_) => text.to_string(),
+    }
 }
 
 fn generated_body(api: &ApiDef) -> String {
@@ -680,10 +726,7 @@ pub fn mock_url(port: u16, api: &ApiDef, module_mock_id: &str) -> String {
     if module_mock_id.trim().is_empty() {
         format!("http://127.0.0.1:{port}{path}")
     } else {
-        format!(
-            "http://127.0.0.1:{port}/m1/{}{path}",
-            module_mock_id.trim()
-        )
+        format!("http://127.0.0.1:{port}/m1/{}{path}", module_mock_id.trim())
     }
 }
 
@@ -759,6 +802,27 @@ mod tests {
         let value: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["id"], 1);
         assert_eq!(value["email"], "user@example.com");
+    }
+
+    #[test]
+    fn json_examples_are_pretty_printed() {
+        let mut api = api();
+        api.mock_body = r#"{"a":1,"b":[2,3]}"#.to_string();
+        let body = example_body(&api);
+        assert_eq!(body, "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}");
+        assert_eq!(format_json("plain text"), "plain text");
+        assert_eq!(format_json(""), "");
+    }
+
+    #[test]
+    fn generated_example_ignores_the_saved_mock_body() {
+        let mut api = api();
+        api.mock_body = r#"{"saved":true}"#.to_string();
+        api.response_example = r#"{"doc":{"x":1}}"#.to_string();
+        let generated = generated_example(&api);
+        assert!(generated.contains("\"doc\""));
+        assert!(!generated.contains("saved"));
+        assert!(generated.lines().count() > 1);
     }
 
     #[test]

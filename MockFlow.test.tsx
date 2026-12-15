@@ -46,3 +46,23 @@ test("the Mock URL opens and the expectation drawer saves a row", async () => {
   expect(app.value("text:limit")).toBe("limit");
   expect(app.value("text:10")).toBe("10");
 });
+
+test("the expectation drawer generates and inserts formatted sample data", async () => {
+  const app = await open(".");
+  await app.press("Mock");
+  await app.press("+ 新建期望");
+
+  // 自动生成 must replace the body even though the drawer opened with a
+  // pre-filled example: it reports that it generated one.
+  await app.press("自动生成");
+  expect(app.texts().join("\n")).toContain("已生成示例数据");
+
+  // The right-side 示例数据 drop-down lists the interface's saved examples
+  // and the current Mock response, and inserts one on a click.
+  await app.press("示例数据");
+  const menu = app.texts().join("\n");
+  expect(menu).toContain("选择示例数据");
+  expect(menu).toContain("当前 Mock 响应");
+  await app.press("当前 Mock 响应");
+  expect(app.texts().join("\n")).toContain("已填入示例数据");
+});

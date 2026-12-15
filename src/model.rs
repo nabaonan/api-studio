@@ -288,6 +288,9 @@ impl ResponseData {
 pub struct ApiCase {
     pub id: Id,
     pub name: String,
+    /// The case's group on the 测试用例 tab: 正向 / 负向 / 边界值 / 安全性 / 其他.
+    #[serde(default = "default_case_group")]
+    pub group: String,
     /// Empty: use the interface's address.
     #[serde(default)]
     pub url: String,
@@ -295,8 +298,21 @@ pub struct ApiCase {
     pub params: Vec<KvRow>,
     #[serde(default)]
     pub headers: Vec<KvRow>,
+    /// The body type, mirroring 编辑 mode: none, form-data,
+    /// x-www-form-urlencoded, JSON, XML, Text, Binary, GraphQL or msgpack.
+    #[serde(default = "default_body_mode")]
+    pub body_mode: BodyMode,
     #[serde(default)]
     pub body: String,
+    /// Key/value rows for a form-data or x-www-form-urlencoded case body.
+    #[serde(default)]
+    pub body_rows: Vec<KvRow>,
+    /// Cookie rows, sent as one `Cookie` header when the case runs.
+    #[serde(default)]
+    pub cookies: Vec<KvRow>,
+    /// The case's own auth; new cases inherit the interface's auth.
+    #[serde(default)]
+    pub auth: Auth,
     /// Empty: use the interface's assertions.
     #[serde(default)]
     pub assertions: Vec<Assertion>,
@@ -314,16 +330,34 @@ impl ApiCase {
         Self {
             id,
             name: name.to_string(),
+            group: default_case_group(),
             url: String::new(),
             params: api.params.clone(),
             headers: api.headers.clone(),
-            body: api.body.clone(),
+            body_mode: api.body_mode,
+            body: if api.body_mode.is_form() {
+                api.body.clone()
+            } else {
+                crate::mock::format_json(&api.body)
+            },
+            body_rows: api.body_rows.clone(),
+            cookies: Vec::new(),
+            auth: api.auth.clone(),
             assertions: Vec::new(),
             last_response: None,
             last_passed: None,
             last_checked: String::new(),
         }
     }
+}
+
+/// The groups an interface's test cases can be filed under, in the order the
+/// 测试用例 tab shows them. "全部" is the unfiltered view, not a group a case
+/// can be saved into.
+pub const CASE_GROUPS: [&str; 5] = ["正向", "负向", "边界值", "安全性", "其他"];
+
+pub fn default_case_group() -> String {
+    CASE_GROUPS[0].to_string()
 }
 
 /// What kind of interface a tree item is. HTTP is the default; WebSocket
@@ -431,10 +465,11 @@ impl ResponseDefinition {
     pub fn seeded(status: u16, name: &str, body: &str) -> Self {
         let mut response = Self::new(status, name);
         if !body.trim().is_empty() {
-            response.fields = fields_from_json(body);
+            let body = crate::mock::format_json(body);
+            response.fields = fields_from_json(&body);
             response
                 .examples
-                .push(ResponseExample::new("成功示例", body));
+                .push(ResponseExample::new("成功示例", &body));
         }
         response
     }
@@ -812,6 +847,52 @@ fn default_true() -> bool {
 
 pub const COMPONENT_GROUPS: [&str; 3] = ["响应组件", "鉴权组件", "默认模板"];
 
+/// A project-wide request parameter. Unlike a variable, a global parameter is
+/// appended to every request (or every Mock): a shared header, a Cookie, a
+/// query flag or a body field.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GlobalParam {
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default = "default_kv_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub desc: String,
+}
+
+impl GlobalParam {
+    pub fn new(location: &str, key: &str, value: &str, desc: &str) -> Self {
+        Self {
+            location: location.to_string(),
+            key: key.to_string(),
+            kind: default_kv_kind(),
+            value: value.to_string(),
+            enabled: true,
+            desc: desc.to_string(),
+        }
+    }
+    pub fn empty(location: &str) -> Self {
+        Self {
+            location: location.to_string(),
+            key: String::new(),
+            kind: default_kv_kind(),
+            value: String::new(),
+            enabled: true,
+            desc: String::new(),
+        }
+    }
+}
+
+/// The places a global parameter can be attached to, matching the tabs the
+/// original shows in 全局参数.
+pub const GLOBAL_PARAM_KINDS: [&str; 4] = ["Header", "Cookie", "Query", "Body"];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Environment {
     pub id: Id,
@@ -1075,6 +1156,149 @@ pub struct HistoryEntry {
     pub response: Option<ResponseData>,
 }
 
+/// A team owns one or more API projects, mirroring the original's
+/// 团队 → 项目 → 模块 hierarchy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Team {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// Everything that belongs to one project. It is kept as a snapshot beside
+/// the active project so switching teams or projects never rebuilds the
+/// interface tree, and every project keeps its own modules, interfaces,
+/// environments, suites and history.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ProjectData {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub modules: Vec<Module>,
+    #[serde(default)]
+    pub folders: Vec<Folder>,
+    #[serde(default)]
+    pub data_models: Vec<DataModel>,
+    #[serde(default)]
+    pub components: Vec<ComponentDef>,
+    #[serde(default)]
+    pub apis: Vec<ApiDef>,
+    #[serde(default)]
+    pub environments: Vec<Environment>,
+    /// Project-wide variables shared by every environment.
+    #[serde(default)]
+    pub global_vars: Vec<KvRow>,
+    /// Parameters attached to every request in the project.
+    #[serde(default)]
+    pub global_params: Vec<GlobalParam>,
+    #[serde(default)]
+    pub active_env: Option<Id>,
+    #[serde(default)]
+    pub suites: Vec<TestSuite>,
+    #[serde(default)]
+    pub runs: Vec<RunReport>,
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+}
+
+impl ProjectData {
+    /// Take a copy of the active project's fields.
+    pub fn capture(ws: &Workspace) -> Self {
+        Self {
+            name: ws.name.clone(),
+            project_id: ws.project_id.clone(),
+            modules: ws.modules.clone(),
+            folders: ws.folders.clone(),
+            data_models: ws.data_models.clone(),
+            components: ws.components.clone(),
+            apis: ws.apis.clone(),
+            environments: ws.environments.clone(),
+            global_vars: ws.global_vars.clone(),
+            global_params: ws.global_params.clone(),
+            active_env: ws.active_env,
+            suites: ws.suites.clone(),
+            runs: ws.runs.clone(),
+            history: ws.history.clone(),
+        }
+    }
+
+    /// Replace the active project's fields with this snapshot.
+    pub fn apply_to(self, ws: &mut Workspace) {
+        ws.name = self.name;
+        ws.project_id = self.project_id;
+        ws.modules = self.modules;
+        ws.folders = self.folders;
+        ws.data_models = self.data_models;
+        ws.components = self.components;
+        ws.apis = self.apis;
+        ws.environments = self.environments;
+        ws.global_vars = self.global_vars;
+        ws.global_params = self.global_params;
+        ws.active_env = self.active_env;
+        ws.suites = self.suites;
+        ws.runs = self.runs;
+        ws.history = self.history;
+    }
+
+    pub fn api_count(&self) -> usize {
+        self.apis.len()
+    }
+}
+
+/// Remove later copies of the same interface within one module, matching on
+/// name, verb and URL. Older imports created one row per import pass; this
+/// keeps the first row (and therefore its open tab and id) and reports how
+/// many copies were removed. It is idempotent, so it is safe on every load
+/// and on both the active workspace and each project snapshot.
+fn dedupe_exact_apis(apis: &mut Vec<ApiDef>, folders: &[Folder]) -> usize {
+    let before = apis.len();
+    let mut seen: Vec<(Id, ApiKind, String, String, String)> = Vec::new();
+    apis.retain(|api| {
+        let module = folders
+            .iter()
+            .find(|f| f.id == api.folder)
+            .map(|f| f.module)
+            .unwrap_or(0);
+        let key = (
+            module,
+            api.kind,
+            api.method.trim().to_ascii_uppercase(),
+            api.url.trim().to_string(),
+            api.name.clone(),
+        );
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    before.saturating_sub(apis.len())
+}
+
+/// One project inside a team. `data` is only authoritative while the
+/// project is not active; the active project's data lives in the workspace
+/// itself and is copied back on save or when switching away.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub id: Id,
+    pub team: Id,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub favorite: bool,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub data: ProjectData,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workspace {
     #[serde(default = "default_version")]
@@ -1085,6 +1309,16 @@ pub struct Workspace {
     /// and kept stable so saved Mock links keep working.
     #[serde(default)]
     pub project_id: String,
+    /// The teams shown on the project home. Every lower-level record
+    /// (modules, interfaces, environments…) belongs to the active project.
+    #[serde(default)]
+    pub teams: Vec<Team>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    #[serde(default)]
+    pub active_team: Id,
+    #[serde(default)]
+    pub active_project: Id,
     /// Top-level modules, shown above directories in the tree.
     #[serde(default)]
     pub modules: Vec<Module>,
@@ -1097,15 +1331,28 @@ pub struct Workspace {
     pub components: Vec<ComponentDef>,
     pub apis: Vec<ApiDef>,
     pub environments: Vec<Environment>,
+    /// Project-wide variables (全局变量) shared by every environment.
+    #[serde(default)]
+    pub global_vars: Vec<KvRow>,
+    /// Project-wide parameters (全局参数) attached to every request.
+    #[serde(default)]
+    pub global_params: Vec<GlobalParam>,
     pub active_env: Option<Id>,
     pub suites: Vec<TestSuite>,
     pub runs: Vec<RunReport>,
     pub history: Vec<HistoryEntry>,
     pub next_id: Id,
+    /// Width of the directory tree pane, remembered across launches.
+    #[serde(default = "default_sidebar_width")]
+    pub ui_sidebar_width: f32,
 }
 
 fn default_version() -> u32 {
     1
+}
+
+fn default_sidebar_width() -> f32 {
+    276.0
 }
 
 impl Workspace {
@@ -1126,6 +1373,246 @@ impl Workspace {
             1_000_000 + nanos % 9_000_000,
         );
     }
+    /// Make sure the workspace has at least one team and one project. An
+    /// older workspace becomes a single project inside a new team without
+    /// moving any of its modules, directories or interfaces.
+    pub fn ensure_organization(&mut self) {
+        if self.teams.is_empty() {
+            let id = self.alloc_id();
+            self.teams.push(Team {
+                id,
+                name: "我的团队".to_string(),
+                description: "默认团队，可以在这里继续创建项目。".to_string(),
+                created_at: now_label(),
+            });
+        }
+        if self.projects.is_empty() {
+            let team = if self.teams.iter().any(|t| t.id == self.active_team) {
+                self.active_team
+            } else {
+                self.teams.first().map(|t| t.id).unwrap_or(0)
+            };
+            let id = self.alloc_id();
+            let name = if self.name.trim().is_empty() {
+                "示例项目".to_string()
+            } else {
+                self.name.clone()
+            };
+            let data = ProjectData::capture(self);
+            self.projects.push(Project {
+                id,
+                team,
+                name: name.clone(),
+                description: "接口、数据模型与自动化测试。".to_string(),
+                favorite: true,
+                updated_at: now_label(),
+                data,
+            });
+            self.active_project = id;
+            self.active_team = team;
+            self.name = name;
+        } else {
+            if !self.projects.iter().any(|p| p.id == self.active_project) {
+                self.active_project = self.projects[0].id;
+            }
+            if let Some(project) = self.projects.iter().find(|p| p.id == self.active_project) {
+                if self.teams.iter().any(|t| t.id == project.team) {
+                    self.active_team = project.team;
+                }
+            }
+            if !self.teams.iter().any(|t| t.id == self.active_team) {
+                self.active_team = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == self.active_project)
+                    .map(|p| p.team)
+                    .or_else(|| self.teams.first().map(|t| t.id))
+                    .unwrap_or(0);
+            }
+        }
+        let first_team = self.teams.first().map(|t| t.id).unwrap_or(0);
+        let team_ids: Vec<Id> = self.teams.iter().map(|t| t.id).collect();
+        for project in &mut self.projects {
+            if !team_ids.contains(&project.team) {
+                project.team = first_team;
+            }
+        }
+        if !self.projects.iter().any(|p| p.team == self.active_team) {
+            if let Some(project) = self.projects.first() {
+                self.active_team = project.team;
+            }
+        }
+        if self.version < 7 {
+            self.version = 7;
+        }
+    }
+
+    pub fn team(&self, id: Id) -> Option<&Team> {
+        self.teams.iter().find(|t| t.id == id)
+    }
+
+    pub fn team_mut(&mut self, id: Id) -> Option<&mut Team> {
+        self.teams.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn project(&self, id: Id) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    pub fn project_mut(&mut self, id: Id) -> Option<&mut Project> {
+        self.projects.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn projects_in_team(&self, team: Id) -> Vec<&Project> {
+        self.projects.iter().filter(|p| p.team == team).collect()
+    }
+
+    /// A new team with no projects yet.
+    pub fn create_team(&mut self, name: &str, description: &str) -> Id {
+        let id = self.alloc_id();
+        self.teams.push(Team {
+            id,
+            name: name.trim().to_string(),
+            description: description.trim().to_string(),
+            created_at: now_label(),
+        });
+        id
+    }
+
+    /// Build a ready-to-use empty project: one module, one directory, a
+    /// development environment and one starter interface.
+    pub fn fresh_project_data(&mut self, name: &str) -> (ProjectData, Id) {
+        let project_id = self.fresh_mock_id();
+        let module_id = self.alloc_id();
+        let root = self.alloc_id();
+        let env_id = self.alloc_id();
+        let api_id = self.alloc_id();
+        let module_name = "默认模块";
+        let module = Module {
+            id: module_id,
+            name: module_name.to_string(),
+            mock_id: self.fresh_mock_id(),
+            expanded: true,
+            description: String::new(),
+            root_folder: root,
+            show_apis: true,
+            show_models: false,
+            show_components: false,
+        };
+        let folder = Folder {
+            id: root,
+            name: module_name.to_string(),
+            expanded: true,
+            description: String::new(),
+            parent: None,
+            module: module_id,
+        };
+        let mut api = ApiDef::empty(api_id, root, "新接口");
+        api.responses.push(ResponseDefinition::seeded(
+            200,
+            "成功响应",
+            "{\n  \"code\": 0,\n  \"message\": \"ok\"\n}",
+        ));
+        let data = ProjectData {
+            name: name.trim().to_string(),
+            project_id,
+            modules: vec![module],
+            folders: vec![folder],
+            data_models: Vec::new(),
+            components: Vec::new(),
+            apis: vec![api],
+            environments: vec![Environment {
+                id: env_id,
+                name: "开发环境".to_string(),
+                vars: vec![KvRow::new("baseUrl", "http://localhost:3000", "接口根地址")],
+            }],
+            global_vars: Vec::new(),
+            global_params: Vec::new(),
+            active_env: Some(env_id),
+            suites: Vec::new(),
+            runs: Vec::new(),
+            history: Vec::new(),
+        };
+        (data, api_id)
+    }
+
+    /// Create a project in a team and return its id plus the starter
+    /// interface. The active project is left untouched.
+    pub fn create_project(&mut self, team: Id, name: &str, description: &str) -> (Id, Id) {
+        let name = if name.trim().is_empty() {
+            "未命名项目"
+        } else {
+            name.trim()
+        };
+        let (data, api_id) = self.fresh_project_data(name);
+        let id = self.alloc_id();
+        self.projects.push(Project {
+            id,
+            team,
+            name: name.to_string(),
+            description: description.trim().to_string(),
+            favorite: false,
+            updated_at: now_label(),
+            data,
+        });
+        (id, api_id)
+    }
+
+    /// Copy the active project's current fields into its project record so
+    /// the home page and a later switch see the latest edits.
+    pub fn capture_active_project(&mut self) {
+        let data = ProjectData::capture(self);
+        let name = self.name.clone();
+        if let Some(project) = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == self.active_project)
+        {
+            project.name = name;
+            project.data = data;
+            project.updated_at = now_label();
+        }
+    }
+
+    /// Switch the active project. All project-scoped data is swapped at
+    /// once, so modules, interfaces, environments, suites and history stay
+    /// together. Returns false when the target does not exist.
+    pub fn switch_project(&mut self, target: Id) -> bool {
+        if target == self.active_project || !self.projects.iter().any(|p| p.id == target) {
+            return false;
+        }
+        self.capture_active_project();
+        let (team, data) = self
+            .projects
+            .iter()
+            .find(|p| p.id == target)
+            .map(|p| (p.team, p.data.clone()))
+            .unwrap_or((self.active_team, ProjectData::default()));
+        self.active_project = target;
+        self.active_team = team;
+        data.apply_to(self);
+        if !self.environments.is_empty()
+            && !self
+                .environments
+                .iter()
+                .any(|e| Some(e.id) == self.active_env)
+        {
+            self.active_env = self.environments.first().map(|e| e.id);
+        }
+        self.ensure_project_id();
+        true
+    }
+
+    /// Number of modules and interfaces in a project, using live data for
+    /// the active one.
+    pub fn project_counts(&self, project: &Project) -> (usize, usize) {
+        if project.id == self.active_project {
+            (self.modules.len(), self.apis.len())
+        } else {
+            (project.data.modules.len(), project.data.apis.len())
+        }
+    }
+
     /// A fresh Mock identifier in the reference's three-group shape.
     pub fn fresh_mock_id(&self) -> String {
         let nanos = std::time::SystemTime::now()
@@ -1148,7 +1635,10 @@ impl Workspace {
                 number(nanos.wrapping_add(attempt * 1299709), 71),
             );
             let taken = id == self.project_id
-                || self.modules.iter().any(|m| m.mock_id == id);
+                || self.modules.iter().any(|m| m.mock_id == id)
+                || self.projects.iter().any(|p| {
+                    p.data.project_id == id || p.data.modules.iter().any(|m| m.mock_id == id)
+                });
             if !taken {
                 return id;
             }
@@ -1446,6 +1936,27 @@ impl Workspace {
         if self.version < 6 {
             self.version = 6;
         }
+        // Format 7 adds the 团队 → 项目 layer above modules. Older data
+        // becomes one project in one team.
+        self.ensure_organization();
+        // Format 8 merges interfaces that an earlier import saved twice:
+        // within one module, the same name + method + URL can only be one
+        // interface, so later copies are dropped.
+        if self.version < 8 {
+            self.dedupe_imported_apis();
+            self.version = 8;
+        }
+    }
+
+    /// Drop exact duplicate interfaces left by earlier imports. Two rows are
+    /// the same interface when they sit in the same module with the same
+    /// name, verb and URL; the first one (and its id/tabs) is kept.
+    pub fn dedupe_imported_apis(&mut self) -> usize {
+        let mut removed = dedupe_exact_apis(&mut self.apis, &self.folders);
+        for project in &mut self.projects {
+            removed += dedupe_exact_apis(&mut project.data.apis, &project.data.folders);
+        }
+        removed
     }
     pub fn suite(&self, id: Id) -> Option<&TestSuite> {
         self.suites.iter().find(|s| s.id == id)
@@ -1467,6 +1978,39 @@ impl Workspace {
                 None
             }
         })
+    }
+    /// Environment variables plus the project's global variables, ready for
+    /// `{{variable}}` lookup. Environment values win when both define a name,
+    /// and the result is built fresh for every request so editing a variable
+    /// takes effect on the very next send.
+    pub fn request_environment(&self) -> Option<Environment> {
+        let active = self.active_environment();
+        if active.is_none() && self.global_vars.is_empty() {
+            return None;
+        }
+        // Even with no environment selected, project-wide variables still
+        // resolve: that is what makes {{apikey}} work everywhere.
+        let mut merged = active.cloned().unwrap_or(Environment {
+            id: 0,
+            name: "全局变量".to_string(),
+            vars: Vec::new(),
+        });
+        for row in &self.global_vars {
+            if row.key.trim().is_empty() {
+                continue;
+            }
+            if !merged.vars.iter().any(|r| r.key == row.key) {
+                merged.vars.push(row.clone());
+            }
+        }
+        Some(merged)
+    }
+    /// The value of a global variable, if the project defines one.
+    pub fn global_var(&self, key: &str) -> Option<&str> {
+        self.global_vars
+            .iter()
+            .find(|r| r.enabled && r.key == key)
+            .map(|r| r.value.as_str())
     }
     /// Older imports stored whole addresses (`http://host:8648/v1/jobs`)
     /// where the original keeps the environment 前置 URL and only the path.
@@ -1705,7 +2249,7 @@ mod tests {
         assert_eq!(seeded.status, 201);
         assert_eq!(seeded.examples.len(), 1);
         assert_eq!(seeded.fields.len(), 1);
-        assert_eq!(seeded.selected_body(), r#"{"id":7}"#);
+        assert_eq!(seeded.selected_body(), "{\n  \"id\": 7\n}");
     }
 
     #[test]
@@ -1725,6 +2269,10 @@ mod tests {
             version: 2,
             name: "old".to_string(),
             project_id: String::new(),
+            teams: Vec::new(),
+            projects: Vec::new(),
+            active_team: 0,
+            active_project: 0,
             modules: Vec::new(),
             data_models: Vec::new(),
             components: Vec::new(),
@@ -1748,11 +2296,14 @@ mod tests {
             ],
             apis: vec![ApiDef::empty(20, 10, "用户列表")],
             environments: Vec::new(),
+            global_vars: Vec::new(),
+            global_params: Vec::new(),
             active_env: None,
             suites: Vec::new(),
             runs: Vec::new(),
             history: Vec::new(),
             next_id: 30,
+            ui_sidebar_width: 276.0,
         };
         ws.migrate();
         assert_eq!(ws.modules.len(), 2);
@@ -1828,6 +2379,10 @@ mod tests {
             version: 3,
             name: "old".to_string(),
             project_id: String::new(),
+            teams: Vec::new(),
+            projects: Vec::new(),
+            active_team: 0,
+            active_project: 0,
             modules: Vec::new(),
             data_models: Vec::new(),
             components: Vec::new(),
@@ -1844,16 +2399,57 @@ mod tests {
                 name: "环境 4".to_string(),
                 vars: vec![KvRow::new("baseUrl", "https://api.example.com", "")],
             }],
+            global_vars: Vec::new(),
+            global_params: Vec::new(),
             active_env: Some(9),
             suites: Vec::new(),
             runs: Vec::new(),
             history: Vec::new(),
             next_id: 100,
+            ui_sidebar_width: 276.0,
         };
         ws.adopt_common_prefix();
         assert_eq!(ws.env(9).unwrap().base_url(), "http://localhost:8648");
         assert_eq!(ws.api(1).unwrap().url, "{{baseUrl}}/v1/job0");
         assert_eq!(ws.api(6).unwrap().url, "{{baseUrl}}/v1/job5");
+    }
+
+    #[test]
+    fn projects_keep_their_own_workspace_and_switch_cleanly() {
+        let mut ws = crate::seed::demo_workspace();
+        ws.migrate();
+        assert!(ws.teams.len() >= 2, "demo has several teams");
+        assert!(ws.projects.len() >= 4, "demo has several projects");
+        let original = ws.active_project;
+        let original_name = ws.name.clone();
+        let original_apis = ws.apis.len();
+        let team = ws.active_team;
+
+        let (project, starter) = ws.create_project(team, "测试项目", "独立接口集");
+        assert!(ws.switch_project(project));
+        assert_eq!(ws.name, "测试项目");
+        assert_eq!(ws.apis.len(), 1);
+        assert_eq!(ws.apis[0].id, starter);
+        // Edits stay in this project, and switching back restores the first
+        // project's full workspace.
+        ws.api_mut(starter).unwrap().name = "独立的登录接口".to_string();
+        ws.capture_active_project();
+        assert_eq!(
+            ws.project(project).unwrap().data.apis[0].name,
+            "独立的登录接口"
+        );
+        assert!(ws.switch_project(original));
+        assert_eq!(ws.name, original_name);
+        assert_eq!(ws.apis.len(), original_apis);
+        assert_ne!(ws.apis[0].name, "独立的登录接口");
+
+        // Teams, projects and each project's data round-trip through the
+        // saved format the app writes.
+        let text = serde_json::to_string(&ws).unwrap();
+        let back: Workspace = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.teams.len(), ws.teams.len());
+        assert_eq!(back.projects.len(), ws.projects.len());
+        assert_eq!(back.active_project, ws.active_project);
     }
 
     #[test]
