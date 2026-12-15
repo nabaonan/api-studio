@@ -1,6 +1,6 @@
 name: Release
 
-# Every push to main builds the three desktop packages, gives the build an
+# Every push to main builds the desktop packages, gives the build an
 # automatic version, generates a changelog, and publishes a GitHub Release
 # whose notes contain direct download links. Run it by hand from the Actions
 # tab with "Run workflow" too.
@@ -90,7 +90,9 @@ jobs:
   macos-x64:
     name: macOS Intel
     needs: version
-    runs-on: macos-15-intel
+    # Cross-compiling x86_64 on the arm64 image avoids depending on the
+    # separate Intel runner label.
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:

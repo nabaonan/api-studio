@@ -1284,7 +1284,10 @@ pub fn App() -> impl IntoElement {
     // A screenshot must be reproducible: it uses the default size rather
     // than whatever bounds the person last dragged the window to. The
     // reference screens are 3014 x 1974 at 2x, which is 1507 x 987 points.
-    let screenshot = std::env::args_os().any(|arg| arg == "--screenshot");
+    let screenshot = std::env::args_os().any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg == "--screenshot" || arg.starts_with("--screenshot=")
+    });
     nsh_core::element::desktop::window()
         .id("main")
         .title("RustAPI Studio")
