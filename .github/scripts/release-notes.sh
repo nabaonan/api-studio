@@ -50,6 +50,18 @@ BASE="https://github.com/$REPO/releases/download/v$VERSION"
   while IFS= read -r file; do
     name="$(basename "$file")"
     case "$name" in
+      *-macOS-arm64.dmg)
+        label="macOS 14+（Apple 芯片）"
+        ;;
+      *-macOS-x64.dmg)
+        label="macOS 14+（Intel）"
+        ;;
+      *-macOS-arm64.zip)
+        label="macOS 14+（Apple 芯片，ZIP）"
+        ;;
+      *-macOS-x64.zip)
+        label="macOS 14+（Intel，ZIP）"
+        ;;
       *-macOS-universal.dmg)
         label="macOS 14+（Universal，Apple 芯片与 Intel）"
         ;;

@@ -7,9 +7,9 @@
 ## 下载
 
 最新版本与安装包在 **[Releases](https://github.com/nabaonan/api-studio/releases)**。
-每次推送到 `main`，GitHub Actions 会自动构建 macOS（Universal）、Windows 和 Linux
-安装包，生成版本号与 changelog，并把每个平台的下载链接直接写在 Release 说明里，
-点一下就能下载。
+每次推送到 `main`，GitHub Actions 会自动构建 macOS（Apple 芯片 / Intel）、
+Windows 和 Linux 安装包，生成版本号与 changelog，并把每个平台的下载链接直接
+写在 Release 说明里，点一下就能下载。
 
 > 当前仓库是私有仓库，下载链接需要先登录 GitHub 并有仓库访问权限；把仓库改为公开后，
 > 这些链接就可以直接匿名下载。
@@ -96,7 +96,7 @@ bash scripts/package-linux.sh 1.0.1
 `main` 分支每次推送都会触发 `.github/workflows/release.yml`：
 
 1. 版本号 = `Cargo.toml` 的主次版本 + 工作流运行序号，例如 `1.0.7`，标签为 `v1.0.7`；
-2. 三个平台并行构建：macOS 由 arm64 与 x86_64 合并成 Universal 包，Windows 产出
+2. 四个平台包并行构建：macOS Apple 芯片与 Intel 各出一份 dmg/zip，Windows 产出
    zip 便携版，Linux 产出 tar.gz（含桌面图标和安装脚本）；
 3. 根据上一个标签到当前提交的 commit 自动生成分组 changelog（新功能 / 修复 /
    性能优化 / 其他）；

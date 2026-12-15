@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Build the macOS app bundle, a universal .dmg for sharing and a .zip.
 #
-# Usage: scripts/package-macos.sh <version> [binary] [output-dir]
+# Usage: scripts/package-macos.sh <version> [binary] [output-dir] [arch]
 set -euo pipefail
 
-VERSION="${1:?usage: package-macos.sh <version> [binary] [output-dir]}"
+VERSION="${1:?usage: package-macos.sh <version> [binary] [output-dir] [arch]}"
 BINARY="${2:-target/release/apifox-studio}"
 OUT_DIR="${3:-dist}"
+ARCH="${4:-universal}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -68,8 +69,8 @@ mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 
-DMG="$OUT_DIR/RustAPI-Studio-$VERSION-macOS-universal.dmg"
-ZIP="$OUT_DIR/RustAPI-Studio-$VERSION-macOS-universal.zip"
+DMG="$OUT_DIR/RustAPI-Studio-$VERSION-macOS-$ARCH.dmg"
+ZIP="$OUT_DIR/RustAPI-Studio-$VERSION-macOS-$ARCH.zip"
 
 rm -f "$DMG" "$ZIP"
 # The dmg is the nicest download, but a sandboxed or headless macOS may not
