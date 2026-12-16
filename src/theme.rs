@@ -186,7 +186,14 @@ impl ThemePrefs {
             arg == "--screenshot" || arg.starts_with("--screenshot=")
         });
         if screenshot && std::env::var_os("RUSTAPI_WORKSPACE").is_none() {
-            return Self::default().with_environment();
+            // Screenshot mode is for comparing against the reference screens,
+            // which are light. Open light even when the machine is in dark
+            // mode, unless RUSTAPI_THEME asks for a particular appearance.
+            return Self {
+                mode: "light".to_string(),
+                ..Self::default()
+            }
+            .with_environment();
         }
         let Some(path) = startup_workspace_path() else {
             return Self::default().with_environment();
