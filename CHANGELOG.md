@@ -3,3 +3,23 @@
 本文件由 GitHub Actions 在每次发布时自动更新；最新版本与下载链接见 [Releases](https://github.com/nabaonan/api-studio/releases)。
 
 <!-- releases -->
+
+## [v1.0.5] - 2026-12-16
+
+### 新功能
+
+- 自动化测试用例支持五段请求编辑与多种 Body 写法（`2ae1e28`）
+- 初版 RustAPI Studio —— 纯 Rust 复刻 Apifox 核心功能（`38ea8c4`）
+
+### 修复
+
+- 截图使用与设计稿一致的窗口尺寸，macOS 包去除 AppleDouble 文件（`496d654`）
+
+### 其他
+
+- 仓库已公开，触发首次自动发布（`45915ba`）
+- 合并 macOS 为单个通用包任务，新增双击打包脚本与账单排错说明（`06b9255`）
+- Intel macOS 也在 Apple 芯片 runner 上交叉编译（`1b7b8bd`）
+- macOS 改用原生 Apple 芯片与 Intel 两台 runner（`682247c`）
+- 三平台自动构建、版本号、changelog 与 Release 下载页（`25b9870`）
+
