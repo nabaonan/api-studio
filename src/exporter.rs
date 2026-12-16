@@ -139,10 +139,52 @@ pub fn to_openapi(ws: &Workspace) -> Value {
     root
 }
 
+/// A single environment as a portable JSON document for 导出环境.
+///
+/// The shape is intentionally small and readable: the name plus every
+/// variable (including the 前置 URL row) with its value, description and
+/// enabled flag. Copying it to the clipboard is enough to move a whole
+/// environment to another project or machine.
+pub fn environment_json(env: &crate::model::Environment) -> Value {
+    let variables: Vec<Value> = env
+        .vars
+        .iter()
+        .map(|row| {
+            json!({
+                "key": row.key,
+                "value": row.value,
+                "description": row.desc,
+                "enabled": row.enabled
+            })
+        })
+        .collect();
+    json!({
+        "format": "rustapi-environment",
+        "version": 1,
+        "name": env.name,
+        "variables": variables
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::seed;
+
+    #[test]
+    fn exports_environment_with_every_variable() {
+        let ws = seed::demo_workspace();
+        let env = ws.active_environment().expect("seed has an environment");
+        let doc = environment_json(env);
+        assert_eq!(doc["format"], "rustapi-environment");
+        assert_eq!(doc["name"], env.name);
+        let vars = doc["variables"].as_array().unwrap();
+        assert_eq!(vars.len(), env.vars.len());
+        assert!(vars.iter().any(|row| row["key"] == "baseUrl"));
+        assert!(vars
+            .iter()
+            .all(|row| row.get("enabled").is_some() && row.get("description").is_some()));
+    }
 
     #[test]
     fn exports_seeded_paths() {

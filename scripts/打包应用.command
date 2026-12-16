@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 双击运行：编译 RustAPI Studio，并在 dist 文件夹里生成可直接安装的压缩包。
+# 双击运行：编译 RustAPI Studio，并在 dist 文件夹里生成可直接安装的磁盘映像。
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -21,7 +21,7 @@ cargo build --release --locked
 bash scripts/package-macos.sh "$VERSION" target/release/apifox-studio dist "$ARCH_LABEL"
 
 echo
-echo "打包完成。安装包已经放在 dist 文件夹里："
+echo "打包完成。磁盘映像已经放在 dist 文件夹里："
 ls -1 dist | sed 's/^/  /'
 open dist
 echo

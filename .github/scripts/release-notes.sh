@@ -37,7 +37,7 @@ BASE="https://github.com/$REPO/releases/download/v$VERSION"
 } >"$ENTRY"
 
 {
-  echo "## RustAPI Studio v$VERSION"
+  echo "## v$VERSION"
   echo
   echo "> 由 GitHub Actions 自动构建与发布，对应提交 [\`$SHORT\`](https://github.com/$REPO/commit/$SHA)。"
   echo
@@ -56,17 +56,8 @@ BASE="https://github.com/$REPO/releases/download/v$VERSION"
       *-macOS-x64.dmg)
         label="macOS 14+（Intel）"
         ;;
-      *-macOS-arm64.zip)
-        label="macOS 14+（Apple 芯片，ZIP）"
-        ;;
-      *-macOS-x64.zip)
-        label="macOS 14+（Intel，ZIP）"
-        ;;
       *-macOS-universal.dmg)
         label="macOS 14+（Universal，Apple 芯片与 Intel）"
-        ;;
-      *-macOS-universal.zip)
-        label="macOS 14+（ZIP 免安装）"
         ;;
       *-windows-*.zip)
         label="Windows 10/11（x86_64 便携版）"

@@ -144,6 +144,8 @@ pub enum Dialog {
     None,
     Import,
     Environments,
+    RenameEnv { id: Id, back: bool },
+    DeleteEnv { id: Id, back: bool },
     NewApi(Id),
     NewFolder { module: Id, parent: Option<Id> },
     NewModule,
@@ -614,6 +616,16 @@ impl State {
                 self.dialog = Dialog::Environments;
                 self.env_tab = EnvTab::Environment;
             }
+            "envctx" => {
+                self.dialog = Dialog::Environments;
+                self.env_tab = EnvTab::Environment;
+            }
+            "envrename" => {
+                if let Some(id) = self.ws.environments.first().map(|e| e.id) {
+                    self.env_selected = Some(id);
+                    self.dialog = Dialog::RenameEnv { id, back: false };
+                }
+            }
             "envglobals" => {
                 self.dialog = Dialog::Environments;
                 self.env_tab = EnvTab::GlobalVars;
@@ -1071,6 +1083,17 @@ pub struct Ctx {
     pub add_target: Signal<Option<(Id, Option<Id>)>>,
     pub tree_menu: Signal<Option<(TreeMenuTarget, f32, f32)>>,
     pub tab_menu: Signal<Option<(TabId, f32, f32)>>,
+    /// The environment row whose right-click menu is open, and where.
+    pub env_menu: Signal<Option<(Id, f32, f32)>>,
+    /// Whether the project switcher is open.
+    pub project_menu: Signal<bool>,
+    /// True when the switcher was opened from the sidebar project header
+    /// rather than the 项目 tab button.
+    pub project_menu_sidebar: Signal<bool>,
+    /// The 项目 tab button the switcher drops down from.
+    pub project_anchor: ElementRef,
+    /// The project name at the top of the sidebar, the other entry point.
+    pub sidebar_project_anchor: ElementRef,
     /// The body row whose type menu is open: interface, row, page position.
     pub body_kind_menu: Signal<Option<KindMenu>>,
     pub search: Signal<String>,
@@ -1301,18 +1324,22 @@ fn WorkspaceShell() -> impl IntoElement {
     let state = stored(State::load());
     let rev = signal(0_u64);
     let preview = std::env::var("RUSTAPI_PREVIEW").unwrap_or_default();
-    let active = signal(if preview == "envpage" {
-        TabId::Env
-    } else if preview == "home" || preview == "projects" {
-        TabId::Welcome
-    } else {
-        state.with(|s| s.active)
-    });
-    let rail_sig = signal(if preview == "envpage" {
-        Rail::Env
-    } else {
-        state.with(|s| s.rail)
-    });
+    let active = signal(
+        if preview == "envpage" || preview == "envrowmenu" || preview == "envrename" {
+            TabId::Env
+        } else if preview == "home" || preview == "projects" {
+            TabId::Welcome
+        } else {
+            state.with(|s| s.active)
+        },
+    );
+    let rail_sig = signal(
+        if preview == "envpage" || preview == "envrowmenu" || preview == "envrename" {
+            Rail::Env
+        } else {
+            state.with(|s| s.rail)
+        },
+    );
     let editor_tab = signal(state.with(|s| s.editor_tab));
     let api_mode = signal(if preview == "runmode" {
         ApiMode::Run
@@ -1336,6 +1363,10 @@ fn WorkspaceShell() -> impl IntoElement {
     });
     let add_open = signal(preview == "addmenu");
     let add_anchor = element_ref();
+    let project_menu_open = signal(preview == "projectmenu" || preview == "projectmenusidebar");
+    let project_menu_sidebar = signal(preview == "projectmenusidebar");
+    let project_anchor = element_ref();
+    let sidebar_project_anchor = element_ref();
     let add_target = signal(None::<(Id, Option<Id>)>);
     let tab_menu = signal(if preview == "tabmenu" {
         state.with(|s| {
@@ -1348,6 +1379,23 @@ fn WorkspaceShell() -> impl IntoElement {
         None
     });
     let body_kind_menu = signal(None::<KindMenu>);
+    let env_menu = signal(if preview == "envrowmenu" {
+        state.with(|s| {
+            s.ws.environments
+                .get(1)
+                .or_else(|| s.ws.environments.first())
+                .map(|e| (e.id, 430.0, 470.0))
+        })
+    } else if preview == "envctx" {
+        state.with(|s| {
+            s.ws.environments
+                .get(1)
+                .or_else(|| s.ws.environments.first())
+                .map(|e| (e.id, 560.0, 430.0))
+        })
+    } else {
+        None
+    });
     let tree_menu = signal(if preview == "modulemenu" {
         state.with(|s| {
             s.ws.modules
@@ -1447,7 +1495,16 @@ fn WorkspaceShell() -> impl IntoElement {
             }));
         }
     }
-    let code_lang = signal(crate::codegen::default_language());
+    let code_lang = signal(
+        std::env::var("RUSTAPI_CODE_LANG")
+            .ok()
+            .and_then(|name| {
+                crate::codegen::LANGUAGES
+                    .iter()
+                    .position(|language| language.name.eq_ignore_ascii_case(&name))
+            })
+            .unwrap_or_else(crate::codegen::default_language),
+    );
     let code_tab = signal(0_usize);
     if preview == "expectdrawer" || preview == "expectsamples" {
         let api = state.with(|s| s.ws.apis.first().map(|a| a.id).unwrap_or(0));
@@ -1477,6 +1534,11 @@ fn WorkspaceShell() -> impl IntoElement {
         add_target,
         tree_menu,
         tab_menu,
+        env_menu,
+        project_menu: project_menu_open,
+        project_menu_sidebar,
+        project_anchor,
+        sidebar_project_anchor,
         body_kind_menu,
         search,
         sidebar_w,
@@ -1601,9 +1663,27 @@ fn WorkspaceShell() -> impl IntoElement {
             )
             .otherwise(move || Vec::<AnyElement>::new()),
         )
+        // The project switcher is rendered at the root so the same menu can
+        // drop down from the tab strip or from the sidebar project header.
+        .child(
+            when(
+                move || ctx.project_menu.get(),
+                move || {
+                    let mut out = vec![dropdown_scrim(ctx.project_menu)];
+                    if ctx.project_menu_sidebar.get() {
+                        out.push(project_menu(ctx, &ctx.sidebar_project_anchor));
+                    } else {
+                        out.push(project_menu(ctx, &ctx.project_anchor));
+                    }
+                    out
+                },
+            )
+            .otherwise(move || Vec::<AnyElement>::new()),
+        )
         .child(expectation_drawer_host(ctx))
         .child(case_drawer_host(ctx))
         .child(dialog_host(ctx))
+        .child(env_menu_host(ctx))
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,7 +1836,17 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                         .py(px(3.0))
                         .rounded(px(7.0))
                         .hover(|s| s.bg(ui::tok("muted")))
-                        .on_press(move || ctx.open_home(None))
+                        .element_ref(&ctx.sidebar_project_anchor)
+                        .on_press(move || {
+                            // The project name and chevron open the switcher;
+                            // the team home is reached from its menu instead of
+                            // replacing the page the person is reading.
+                            ctx.project_menu_sidebar.set(true);
+                            ctx.project_menu.update(|v| *v = !*v);
+                            ctx.method_open.set(false);
+                            ctx.env_open.set(false);
+                            ctx.bump();
+                        })
                         .child(
                             view()
                                 .flex_row()
@@ -3754,11 +3844,12 @@ fn env_sidebar(ctx: Ctx) -> Vec<AnyElement> {
         .child(ui::caption("环境"))
         .child(view().flex_1())
         .child(ui::icon_button(icons::Plus, "新建环境", move || {
-            ctx.state.with(|s| {
+            let new_id = ctx.state.with(|s| {
                 let id = s.ws.alloc_id();
+                let name = s.ws.unique_environment_name("新环境");
                 s.ws.environments.push(crate::model::Environment {
                     id,
-                    name: format!("环境 {}", s.ws.environments.len() + 1),
+                    name,
                     vars: vec![KvRow::new(
                         "baseUrl",
                         "https://api.example.com",
@@ -3768,6 +3859,11 @@ fn env_sidebar(ctx: Ctx) -> Vec<AnyElement> {
                 s.env_selected = Some(id);
                 s.ws.active_env = Some(id);
                 s.touch();
+                id
+            });
+            ctx.dialog.set(Dialog::RenameEnv {
+                id: new_id,
+                back: false,
             });
             ctx.bump();
         }))
@@ -3791,6 +3887,12 @@ fn env_sidebar(ctx: Ctx) -> Vec<AnyElement> {
                     AdaptiveColor::TRANSPARENT
                 })
                 .hover(|s| s.bg(ui::tok("muted")))
+                .on_context_menu(move |event: &ContextMenuEvent| {
+                    ctx.env_menu
+                        .set(Some((id, event.page_position.x.0, event.page_position.y.0)));
+                    ctx.add_open.set(false);
+                    ctx.bump();
+                })
                 .on_press(move || {
                     ctx.state.with(|s| {
                         s.env_selected = Some(id);
@@ -3816,6 +3918,15 @@ fn env_sidebar(ctx: Ctx) -> Vec<AnyElement> {
                         .text_size(px(10.5))
                         .text_color(ui::muted()),
                 )
+                .into_element(),
+        );
+    }
+    if !envs.is_empty() {
+        out.push(
+            view()
+                .px(px(8.0))
+                .pt(px(3.0))
+                .child(ui::hint("右键环境可重命名、复制、导出或删除"))
                 .into_element(),
         );
     }
@@ -3933,9 +4044,20 @@ fn tab_bar(ctx: Ctx) -> impl IntoElement {
         .bg(ui::card())
         .border_b(px(1.0))
         .border_b_color(ui::line())
+        // The project button sits before the tabs and switches projects in a
+        // drop-down instead of leaving the current page for the team home.
+        .child(project_switcher(ctx))
+        .child(view().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(ui::line()))
         .child(scroll().horizontal().flex_1().child(dynamic(move || {
             ctx.rev.get();
-            let tabs = ctx.state.with(|s| s.tabs.clone());
+            // The project switcher above stands in for the old home tab.
+            let tabs: Vec<TabId> = ctx.state.with(|s| {
+                s.tabs
+                    .iter()
+                    .copied()
+                    .filter(|t| *t != TabId::Welcome)
+                    .collect()
+            });
             let active = ctx.active.get();
             let mut out: Vec<AnyElement> = Vec::new();
             for tab in tabs {
@@ -3969,6 +4091,192 @@ fn tab_bar(ctx: Ctx) -> impl IntoElement {
                     ctx.bump();
                 })),
         )
+}
+
+/// The 项目 control at the start of the tab strip. Pressing it opens a
+/// drop-down of the projects so switching one never leaves the page the
+/// person is reading for the team home.
+fn project_switcher(ctx: Ctx) -> impl IntoElement {
+    let open = ctx.project_menu;
+    view().child(
+        view()
+            .element_ref(&ctx.project_anchor)
+            .h(px(30.0))
+            .px(px(9.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .bg(if open.get() && !ctx.project_menu_sidebar.get() {
+                ui::primary().opacity(0.10)
+            } else {
+                AdaptiveColor::TRANSPARENT
+            })
+            .hover(|s| s.bg(ui::tok("muted")))
+            .active(|s| s.opacity(0.7))
+            .on_press(move || {
+                ctx.project_menu_sidebar.set(false);
+                open.update(|v| *v = !*v);
+                ctx.method_open.set(false);
+                ctx.env_open.set(false);
+                ctx.bump();
+            })
+            .child(ui::icon(icons::Folder, 13.0, ui::primary()))
+            .child(text("项目").text_size(px(12.0)).text_color(ui::ink()))
+            .child(ui::icon(icons::ChevronDown, 10.0, ui::muted())),
+    )
+}
+
+/// The project list under the 项目 button: every project grouped by team, with
+/// the current one marked, plus ways to open the home page or add a project.
+fn project_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
+    let (teams, active_project, active_team, active_apis) = ctx.state.with(|s| {
+        (
+            s.ws.teams.clone(),
+            s.ws.active_project,
+            s.ws.active_team,
+            s.ws.apis.len(),
+        )
+    });
+    let total: usize = ctx.state.with(|s| s.ws.projects.len());
+
+    let mut ordered = teams.clone();
+    // The team being worked in comes first; the rest stay in their saved
+    // order so the list does not jump around between openings.
+    ordered.sort_by_key(|t| if t.id == active_team { 0 } else { 1 });
+
+    let multi_team = ordered.len() > 1;
+    let mut list = view().flex_col().gap(px(1.0));
+    for team in &ordered {
+        let projects: Vec<Project> = ctx.state.with(|s| {
+            s.ws.projects_in_team(team.id)
+                .into_iter()
+                .cloned()
+                .collect()
+        });
+        if projects.is_empty() {
+            continue;
+        }
+        if multi_team {
+            list = list.child(
+                view()
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::icon(icons::Users, 11.0, ui::muted()))
+                    .child(
+                        text(team.name.clone())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::muted()),
+                    ),
+            );
+        }
+        for project in projects {
+            let selected = project.id == active_project;
+            let id = project.id;
+            let name = project.name.clone();
+            let toast_name = name.clone();
+            let count = if selected {
+                active_apis
+            } else {
+                project.data.apis.len()
+            };
+            let accent = if selected { ui::primary() } else { ui::muted() };
+            list = list.child(
+                view()
+                    .h(px(36.0))
+                    .px(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        ui::primary().opacity(0.08)
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    })
+                    .hover(|s| s.bg(ui::tok("muted")))
+                    .on_press(move || {
+                        ctx.project_menu.set(false);
+                        if selected {
+                            ctx.bump();
+                            return;
+                        }
+                        ctx.open_project(id);
+                        ctx.toast(format!("已切换到「{toast_name}」"), ToastKind::Success);
+                    })
+                    .child(ui::icon(
+                        if selected {
+                            icons::Check
+                        } else {
+                            icons::Folder
+                        },
+                        12.0,
+                        accent,
+                    ))
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                text(name)
+                                    .number_of_lines(1)
+                                    .text_size(px(12.0))
+                                    .text_color(if selected { ui::primary() } else { ui::ink() }),
+                            )
+                            .child(
+                                text(format!("{count} 个接口"))
+                                    .text_size(px(9.5))
+                                    .text_color(ui::muted()),
+                            ),
+                    ),
+            );
+        }
+    }
+    if total == 0 {
+        list = list.child(
+            view()
+                .px(px(8.0))
+                .py(px(8.0))
+                .child(ui::hint("这个团队还没有项目")),
+        );
+    }
+
+    let card = view()
+        .flex_col()
+        .gap(px(1.0))
+        .child(
+            view()
+                .h(px(30.0))
+                .px(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui::caption("切换项目"))
+                .child(view().flex_1())
+                .child(
+                    text(format!("{total} 个项目"))
+                        .text_size(px(10.0))
+                        .text_color(ui::muted()),
+                ),
+        )
+        .child(scroll().max_h(px(360.0)).child(list))
+        .child(ui::divider())
+        .child(menu_row("项目管理…", false, move || {
+            ctx.project_menu.set(false);
+            ctx.open_home(None);
+        }))
+        .child(menu_row("新建项目", false, move || {
+            ctx.project_menu.set(false);
+            ctx.dialog.set(Dialog::NewProject(active_team));
+            ctx.bump();
+        }));
+
+    dropdown_panel(anchor, Align::Start, 300.0, card)
 }
 
 fn tab_item(ctx: Ctx, tab: TabId, selected: bool) -> AnyElement {
@@ -4146,6 +4454,179 @@ fn tab_menu_scrim(ctx: Ctx) -> AnyElement {
             ctx.tab_menu.set(None);
             ctx.bump();
         })
+        .into_element()
+}
+
+/// The right-click menu on an environment: rename, duplicate, export, make
+/// current, delete. It is rendered at the root so it sits above the
+/// 环境管理 dialog as well as the normal environment sidebar.
+fn env_menu_host(ctx: Ctx) -> AnyElement {
+    dynamic(move || {
+        // Inside a dialog the menu is drawn by dialog_host's own layer, so
+        // this non-dialog host stays out of the way.
+        if ctx.dialog.get() != Dialog::None {
+            return Vec::<AnyElement>::new();
+        }
+        let Some((id, x, y)) = ctx.env_menu.get() else {
+            return Vec::<AnyElement>::new();
+        };
+        vec![env_menu_scrim(ctx), env_context_menu(ctx, id, x, y)]
+    })
+    .into_element()
+}
+
+fn env_menu_scrim(ctx: Ctx) -> AnyElement {
+    overlay()
+        .absolute()
+        .inset(px(0.0))
+        .w_full()
+        .h_full()
+        .on_press(move || {
+            ctx.env_menu.set(None);
+            ctx.bump();
+        })
+        .into_element()
+}
+
+fn env_context_menu(ctx: Ctx, id: Id, x: f32, y: f32) -> AnyElement {
+    if ctx.state.with(|s| s.ws.env(id).is_none()) {
+        return view().into_element();
+    }
+    let is_active = ctx.state.with(|s| s.ws.active_env == Some(id));
+    let mut card = view().p(px(4.0)).flex_col().gap(px(1.0));
+
+    card = card
+        .child(tree_menu_row(
+            icons::Edit,
+            "重命名环境",
+            false,
+            move || {
+                let back = ctx.dialog.get() == Dialog::Environments;
+                ctx.env_menu.set(None);
+                ctx.dialog.set(Dialog::RenameEnv { id, back });
+                ctx.bump();
+            },
+        ))
+        .child(tree_menu_row(
+            icons::Copy,
+            "复制环境",
+            false,
+            move || {
+                let new_id = ctx.state.with(|s| s.ws.duplicate_environment(id));
+                ctx.env_menu.set(None);
+                if let Some(new_id) = new_id {
+                    ctx.state.with(|s| {
+                        s.env_selected = Some(new_id);
+                        s.env_tab = EnvTab::Environment;
+                        if s.ws.active_env.is_none() {
+                            s.ws.active_env = Some(new_id);
+                        }
+                        s.touch();
+                    });
+                    ctx.save();
+                    ctx.toast("已复制环境，可在副本上继续编辑", ToastKind::Success);
+                }
+                ctx.bump();
+            },
+        ))
+        .child(tree_menu_row(
+            icons::Download,
+            "导出环境",
+            false,
+            move || {
+                let exported = ctx.state.with(|s| {
+                    s.ws.env(id).map(|env| {
+                        (
+                            env.name.clone(),
+                            serde_json::to_string_pretty(&crate::exporter::environment_json(env))
+                                .unwrap_or_default(),
+                        )
+                    })
+                });
+                let Some((name, text)) = exported else {
+                    ctx.env_menu.set(None);
+                    ctx.toast("这个环境已经不存在了", ToastKind::Error);
+                    ctx.bump();
+                    return;
+                };
+                // Ask for the destination while the press is still being
+                // handled, then write the document once the panel answers.
+                let request = request_export_environment(&name);
+                ctx.env_menu.set(None);
+                Owner::detached().run(|| {
+                    spawn(async move {
+                        match request.await {
+                            Ok(Some(path)) => match std::fs::write(&path, text) {
+                                Ok(()) => ctx.toast(
+                                    format!("环境“{name}”已导出到 {}", path.display()),
+                                    ToastKind::Success,
+                                ),
+                                Err(error) => ctx
+                                    .toast(format!("无法写入导出文件：{error}"), ToastKind::Error),
+                            },
+                            Ok(None) => {}
+                            Err(error) => {
+                                ctx.toast(format!("无法打开保存面板：{error}"), ToastKind::Error)
+                            }
+                        }
+                        ctx.bump();
+                    });
+                });
+            },
+        ))
+        .child(ui::divider());
+    if !is_active {
+        card = card.child(tree_menu_row(
+            icons::Check,
+            "设为当前环境",
+            false,
+            move || {
+                ctx.state.with(|s| {
+                    s.ws.active_env = Some(id);
+                    s.env_selected = Some(id);
+                    s.touch();
+                });
+                ctx.env_menu.set(None);
+                ctx.save();
+                ctx.toast("已切换当前环境", ToastKind::Success);
+                ctx.bump();
+            },
+        ));
+    }
+    card = card.child(ui::divider()).child(tree_menu_row(
+        icons::Trash,
+        "删除环境",
+        true,
+        move || {
+            let back = ctx.dialog.get() == Dialog::Environments;
+            ctx.env_menu.set(None);
+            ctx.dialog.set(Dialog::DeleteEnv { id, back });
+            ctx.bump();
+        },
+    ));
+
+    // Keep the menu on screen: near the right edge it opens leftwards, and
+    // in the lower part of the window it opens upwards.
+    let window_size = window();
+    let x = x.clamp(8.0, (window_size.width.0 - 230.0).max(8.0));
+    let above = y > window_size.height.0 * 0.62;
+    let anchor = point(px(x), px(y));
+    overlay()
+        .anchor_point(move || anchor)
+        .placement(if above {
+            Placement::Top
+        } else {
+            Placement::Bottom
+        })
+        .align(Align::Start)
+        .w(px(214.0))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .shadow_lg()
+        .child(card)
         .into_element()
 }
 
@@ -12741,11 +13222,12 @@ fn render_env(ctx: Ctx) -> AnyElement {
                 "环境保存前置 URL 和 token 等变量；每个接口的地址都拼在环境的前置 URL 后面。",
             ))
             .child(ui::primary_button("新建环境", move || {
-                ctx.state.with(|s| {
+                let new_id = ctx.state.with(|s| {
                     let id = s.ws.alloc_id();
+                    let name = s.ws.unique_environment_name("新环境");
                     s.ws.environments.push(crate::model::Environment {
                         id,
-                        name: "新环境".to_string(),
+                        name,
                         vars: vec![KvRow::new(
                             "baseUrl",
                             "https://api.example.com",
@@ -12755,6 +13237,11 @@ fn render_env(ctx: Ctx) -> AnyElement {
                     s.ws.active_env = Some(id);
                     s.env_selected = Some(id);
                     s.touch();
+                    id
+                });
+                ctx.dialog.set(Dialog::RenameEnv {
+                    id: new_id,
+                    back: false,
                 });
                 ctx.bump();
             }))
@@ -12847,12 +13334,28 @@ fn render_env(ctx: Ctx) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .on_context_menu(move |event: &ContextMenuEvent| {
+                    ctx.env_menu.set(Some((
+                        env.id,
+                        event.page_position.x.0,
+                        event.page_position.y.0,
+                    )));
+                    ctx.bump();
+                })
                 .child(
                     text(env.name.clone())
                         .text_size(px(19.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
+                .child(ui::icon_button(icons::Edit, "重命名环境", move || {
+                    ctx.env_menu.set(None);
+                    ctx.dialog.set(Dialog::RenameEnv {
+                        id: env.id,
+                        back: false,
+                    });
+                    ctx.bump();
+                }))
                 .child(if is_active {
                     ui::badge("当前环境", ui::tok("success"))
                 } else {
@@ -13250,6 +13753,8 @@ fn dialog_host(ctx: Ctx) -> impl IntoElement {
             Dialog::None => Vec::new(),
             Dialog::Import => vec![import_dialog(ctx)],
             Dialog::Environments => vec![env_dialog(ctx)],
+            Dialog::RenameEnv { id, back } => vec![rename_env_dialog(ctx, id, back)],
+            Dialog::DeleteEnv { id, back } => vec![delete_env_dialog(ctx, id, back)],
             Dialog::NewApi(folder) => vec![new_api_dialog(ctx, folder)],
             Dialog::NewFolder { module, parent } => {
                 vec![new_folder_dialog(ctx, module, parent)]
@@ -13494,6 +13999,14 @@ fn dialog_host(ctx: Ctx) -> impl IntoElement {
             Dialog::Settings => vec![settings_dialog(ctx)],
             Dialog::About => vec![about_dialog(ctx)],
         });
+        // A dialog is drawn in its own overlay layer, so the environment
+        // menu has to join that layer to appear above the dialog card.
+        if ctx.dialog.get() != Dialog::None {
+            if let Some((id, x, y)) = ctx.env_menu.get() {
+                overlays.push(env_menu_scrim(ctx));
+                overlays.push(env_context_menu(ctx, id, x, y));
+            }
+        }
         overlays
     })
 }
@@ -13806,6 +14319,39 @@ fn pick_import_file(ctx: Ctx, destination: Option<(Id, Option<Id>)>) {
             }
         });
     });
+}
+
+/// Ask the system where to save an exported environment document.
+fn request_export_environment(
+    name: &str,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<std::path::PathBuf>, String>> + 'static>,
+> {
+    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let safe = safe.trim();
+    let file_name = format!(
+        "{}.json",
+        if safe.is_empty() { "environment" } else { safe }
+    );
+    if let Ok(path) = std::env::var("RUSTAPI_EXPORT_PATH") {
+        return Box::pin(async move { Ok(Some(std::path::PathBuf::from(path))) });
+    }
+    let request = SaveDialog::new()
+        .file_name(file_name)
+        .filter(FileFilter::new("环境 JSON", ["json"]))
+        .title("导出环境")
+        .button_label("导出");
+    Box::pin(pick_save_path(request))
 }
 
 /// The interface document types the open panel offers.
@@ -15069,6 +15615,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
         .child(view().px(px(4.0)).pb(px(3.0)).child(ui::caption("全局")))
         .child(env_nav_item(
             ctx,
+            None,
             "全局变量",
             icons::Database,
             tab == EnvTab::GlobalVars,
@@ -15080,6 +15627,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
         ))
         .child(env_nav_item(
             ctx,
+            None,
             "全局参数",
             icons::Sliders,
             tab == EnvTab::GlobalParams,
@@ -15123,11 +15671,12 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
                         .rounded(px(4.0))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .on_press(move || {
-                            ctx.state.with(|s| {
+                            let new_id = ctx.state.with(|s| {
                                 let id = s.ws.alloc_id();
+                                let name = s.ws.unique_environment_name("新环境");
                                 s.ws.environments.push(crate::model::Environment {
                                     id,
-                                    name: format!("环境 {}", s.ws.environments.len() + 1),
+                                    name,
                                     vars: vec![KvRow::new(
                                         "baseUrl",
                                         "https://api.example.com",
@@ -15138,6 +15687,12 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
                                 s.env_tab = EnvTab::Environment;
                                 s.ws.active_env = Some(id);
                                 s.touch();
+                                id
+                            });
+                            ctx.env_menu.set(None);
+                            ctx.dialog.set(Dialog::RenameEnv {
+                                id: new_id,
+                                back: true,
                             });
                             ctx.bump();
                         })
@@ -15153,6 +15708,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
             .then(|| "当前".to_string());
         nav = nav.child(env_nav_item(
             ctx,
+            Some(id),
             &name,
             icons::Globe,
             tab == EnvTab::Environment && selected == Some(id),
@@ -15218,7 +15774,9 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
                     .items_center()
                     .justify_end()
                     .gap(px(6.0))
-                    .child(ui::hint("修改会立即保存到本机工作区"))
+                    .child(ui::hint(
+                        "右键环境可重命名、复制、导出或删除 · 修改立即保存",
+                    ))
                     .child(view().flex_1())
                     .child(ui::outline_button("保存并关闭", move || {
                         ctx.save();
@@ -15238,14 +15796,14 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
 
 fn env_nav_item(
     ctx: Ctx,
+    env: Option<Id>,
     label: &str,
     icon: nsh_icon::Icon,
     active: bool,
     count: usize,
     on_press: impl Fn() + 'static,
 ) -> View {
-    let _ = ctx;
-    view()
+    let mut item = view()
         .px(px(8.0))
         .py(px(6.0))
         .rounded(px(6.0))
@@ -15278,7 +15836,15 @@ fn env_nav_item(
         )
         .when(count > 0, |v| {
             v.child(ui::badge(count.to_string(), ui::muted()))
-        })
+        });
+    if let Some(id) = env {
+        item = item.on_context_menu(move |event: &ContextMenuEvent| {
+            ctx.env_menu
+                .set(Some((id, event.page_position.x.0, event.page_position.y.0)));
+            ctx.bump();
+        });
+    }
+    item
 }
 
 /// 全局变量: project-wide names shared by every environment. The debugger
@@ -16471,6 +17037,139 @@ fn new_module_dialog(ctx: Ctx) -> AnyElement {
                         ctx.dialog.set(Dialog::None);
                         ctx.save();
                         ctx.toast(format!("已创建模块“{label}”"), ToastKind::Success);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn rename_env_dialog(ctx: Ctx, id: Id, back: bool) -> AnyElement {
+    let initial = ctx
+        .state
+        .with(|s| s.ws.env(id).map(|e| e.name.clone()).unwrap_or_default());
+    let name = signal(initial);
+    let card = overlay_card(400.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title(
+                "重命名环境",
+                "名称会显示在环境列表和顶部环境切换器里",
+                ctx,
+            ))
+            .child(field_label("环境名称"))
+            .child(
+                input()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(12.5))
+                    .text_color(ui::ink())
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_string())),
+            )
+            .child(ui::hint(
+                "以后也可以随时在环境列表里右键环境，选择「重命名环境」。",
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.dialog.set(if back {
+                            Dialog::Environments
+                        } else {
+                            Dialog::None
+                        });
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("保存", move || {
+                        let name = name.get();
+                        ctx.state.with(|s| {
+                            if let Some(env) = s.ws.environments.iter_mut().find(|e| e.id == id) {
+                                env.name = if name.trim().is_empty() {
+                                    "未命名环境".to_string()
+                                } else {
+                                    name.trim().to_string()
+                                };
+                                s.touch();
+                            }
+                            s.dialog = Dialog::None;
+                        });
+                        ctx.dialog.set(if back {
+                            Dialog::Environments
+                        } else {
+                            Dialog::None
+                        });
+                        ctx.save();
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+fn delete_env_dialog(ctx: Ctx, id: Id, back: bool) -> AnyElement {
+    let (name, is_active, only_one) = ctx.state.with(|s| {
+        (
+            s.ws.env(id).map(|e| e.name.clone()).unwrap_or_default(),
+            s.ws.active_env == Some(id),
+            s.ws.environments.len() <= 1,
+        )
+    });
+    let message = if only_one {
+        "这是最后一个环境。删除后接口仍会保留，但请求不再有环境变量。"
+    } else if is_active {
+        "它是当前环境，删除后会自动切换到另一个环境；接口与测试不会被删除。"
+    } else {
+        "它的前置 URL 与全部变量会一起删除；接口与测试不会被删除。"
+    };
+    let card = overlay_card(400.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(dialog_title("删除环境", message, ctx))
+            .child(ui::hint(format!("环境名称：{name}")))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(ui::outline_button("取消", move || {
+                        ctx.env_menu.set(None);
+                        ctx.dialog.set(if back {
+                            Dialog::Environments
+                        } else {
+                            Dialog::None
+                        });
+                        ctx.bump();
+                    }))
+                    .child(ui::primary_button("删除环境", move || {
+                        ctx.state.with(|s| {
+                            if s.ws.remove_environment(id) {
+                                if s.env_selected == Some(id) {
+                                    s.env_selected = s.ws.environments.first().map(|e| e.id);
+                                }
+                                s.touch();
+                            }
+                        });
+                        let active = ctx.state.with(|s| s.active);
+                        ctx.active.set(active);
+                        ctx.env_menu.set(None);
+                        ctx.dialog.set(if back {
+                            Dialog::Environments
+                        } else {
+                            Dialog::None
+                        });
+                        ctx.save();
+                        ctx.toast(format!("已删除环境“{name}”"), ToastKind::Info);
                         ctx.bump();
                     })),
             ),
@@ -18812,6 +19511,23 @@ fn json_spans(line: &str) -> Vec<(String, AdaptiveColor)> {
     out
 }
 
+/// The colour of one highlighted token in the generated-code pane.
+fn syntax_color(token: crate::syntax::Token) -> AdaptiveColor {
+    use crate::syntax::Token;
+    match token {
+        Token::Plain => ui::ink(),
+        Token::Keyword => ui::tok("syntax-keyword"),
+        Token::Type => ui::tok("syntax-type"),
+        Token::String => ui::tok("syntax-string"),
+        Token::Number => ui::tok("syntax-number"),
+        Token::Comment => ui::tok("syntax-comment"),
+        Token::Function => ui::tok("syntax-function"),
+        Token::Variable => ui::tok("syntax-variable"),
+        Token::Property => ui::tok("syntax-property"),
+        Token::Operator | Token::Punctuation => ui::tok("syntax-operator"),
+    }
+}
+
 fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
     let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
         return view().into_element();
@@ -18934,16 +19650,31 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                             .rounded(px(8.0))
                             .bg(ui::tok("muted"))
                             .flex_col()
-                            .children(code.lines().map(|line| {
-                                text(if line.is_empty() {
-                                    " ".to_string()
-                                } else {
-                                    line.to_string()
+                            .children({
+                                let highlighted = crate::syntax::highlight(language.name, &code);
+                                highlighted.into_iter().map(|spans| {
+                                    let mut row = view().flex_row().flex_shrink_0();
+                                    if spans.is_empty()
+                                        || spans.iter().all(|(part, _)| part.trim().is_empty())
+                                    {
+                                        row = row.child(
+                                            text(" ")
+                                                .text_size(px(11.5))
+                                                .font_family(ui::mono())
+                                                .text_color(ui::muted()),
+                                        );
+                                    } else {
+                                        row =
+                                            row.children(spans.into_iter().map(|(part, token)| {
+                                                text(part)
+                                                    .text_size(px(11.5))
+                                                    .font_family(ui::mono())
+                                                    .text_color(syntax_color(token))
+                                            }));
+                                    }
+                                    row
                                 })
-                                .text_size(px(11.5))
-                                .font_family(ui::mono())
-                                .text_color(ui::ink())
-                            })),
+                            }),
                     ),
                 ),
             ),

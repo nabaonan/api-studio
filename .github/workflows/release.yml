@@ -87,7 +87,7 @@ jobs:
             -output target/universal/release/apifox-studio
           lipo -info target/universal/release/apifox-studio
 
-      - name: Package dmg and zip
+      - name: Package dmg
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: bash scripts/package-macos.sh "$VERSION" target/universal/release/apifox-studio dist universal
@@ -95,9 +95,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos-universal
-          path: |
-            dist/*.dmg
-            dist/*.zip
+          path: dist/*.dmg
           if-no-files-found: error
 
   windows:
@@ -197,7 +195,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
-          name: RustAPI Studio ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
           body_path: release-notes.md
           files: dist/*
           fail_on_unmatched_files: true

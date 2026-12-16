@@ -12,6 +12,7 @@ pub mod importer;
 pub mod mock;
 pub mod model;
 pub mod seed;
+pub mod syntax;
 pub mod ui;
 pub mod ws;
 

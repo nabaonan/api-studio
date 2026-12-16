@@ -45,7 +45,16 @@
       "json-key": "#2563EB",
       "json-string": "#0E9F6E",
       "json-number": "#C2410C",
-      "json-literal": "#7C5CFC"
+      "json-literal": "#7C5CFC",
+      "syntax-keyword": "#7C3AED",
+      "syntax-string": "#0E8A5F",
+      "syntax-number": "#C2410C",
+      "syntax-comment": "#8A94A6",
+      "syntax-function": "#2563EB",
+      "syntax-type": "#0F766E",
+      "syntax-variable": "#BE185D",
+      "syntax-property": "#0369A1",
+      "syntax-operator": "#64748B"
     },
     "dark": {
       "background": "#141518",
@@ -88,7 +97,16 @@
       "json-key": "#78A9FF",
       "json-string": "#5DDBA1",
       "json-number": "#FFB86B",
-      "json-literal": "#C4A7FF"
+      "json-literal": "#C4A7FF",
+      "syntax-keyword": "#C4A7FF",
+      "syntax-string": "#5DDBA1",
+      "syntax-number": "#FFB86B",
+      "syntax-comment": "#7A8494",
+      "syntax-function": "#78A9FF",
+      "syntax-type": "#5EEAD4",
+      "syntax-variable": "#F9A8D4",
+      "syntax-property": "#7DD3FC",
+      "syntax-operator": "#A3ADBB"
     }
   }
 }

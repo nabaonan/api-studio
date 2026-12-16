@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the macOS app bundle, a universal .dmg for sharing and a .zip.
+# Build the macOS app bundle and a universal .dmg for sharing.
 #
 # Usage: scripts/package-macos.sh <version> [binary] [output-dir] [arch]
 set -euo pipefail
@@ -61,8 +61,8 @@ PLIST
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 fi
-# Extended attributes (quarantine, Finder info) turn into AppleDouble `._*`
-# files inside the zip; drop them so the download unpacks cleanly.
+# Extended attributes (quarantine, Finder info) would be carried into the
+# disk image; drop them so the download mounts cleanly.
 xattr -cr "$APP" 2>/dev/null || true
 
 mkdir -p "$STAGE"
@@ -70,22 +70,18 @@ cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 
 DMG="$OUT_DIR/RustAPI-Studio-$VERSION-macOS-$ARCH.dmg"
-ZIP="$OUT_DIR/RustAPI-Studio-$VERSION-macOS-$ARCH.zip"
 
-rm -f "$DMG" "$ZIP"
-# The dmg is the nicest download, but a sandboxed or headless macOS may not
-# allow attaching a disk image. The zip is always produced, so packaging and
-# the release still work there.
-if hdiutil create \
+rm -f "$DMG"
+# The dmg is the only macOS download. Fail loudly instead of silently
+# publishing a different, unexpected artifact.
+if ! hdiutil create \
   -volname "$APP_NAME" \
   -srcfolder "$STAGE" \
   -ov -format UDZO \
   "$DMG" >/dev/null 2>&1; then
-  echo "package-macos: wrote $DMG"
-else
   rm -f "$DMG"
-  echo "package-macos: warning: this machine cannot create a dmg; keeping the zip" >&2
+  echo "package-macos: this machine cannot create a dmg" >&2
+  exit 1
 fi
-ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
 
-echo "package-macos: wrote $ZIP"
+echo "package-macos: wrote $DMG"

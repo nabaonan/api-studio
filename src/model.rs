@@ -1979,6 +1979,52 @@ impl Workspace {
             }
         })
     }
+
+    /// A name that is free in this workspace. Used by 新建环境 and 复制环境 so
+    /// two rows never look the same in the environment list.
+    pub fn unique_environment_name(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() { "新环境" } else { base };
+        if !self.environments.iter().any(|e| e.name == base) {
+            return base.to_string();
+        }
+        let mut index = 2;
+        loop {
+            let candidate = format!("{base} {index}");
+            if !self.environments.iter().any(|e| e.name == candidate) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+
+    /// Copy an environment (its 前置 URL and every variable) under a free
+    /// name. Returns the new environment's id so the caller can select it.
+    pub fn duplicate_environment(&mut self, id: Id) -> Option<Id> {
+        let original = self.env(id)?.clone();
+        let name = self.unique_environment_name(&format!("{} 副本", original.name));
+        let new_id = self.alloc_id();
+        self.environments.push(Environment {
+            id: new_id,
+            name,
+            vars: original.vars,
+        });
+        Some(new_id)
+    }
+
+    /// Delete an environment. If it was the active one, the first remaining
+    /// environment takes over so requests keep resolving variables.
+    pub fn remove_environment(&mut self, id: Id) -> bool {
+        let before = self.environments.len();
+        self.environments.retain(|e| e.id != id);
+        if self.environments.len() == before {
+            return false;
+        }
+        if self.active_env == Some(id) {
+            self.active_env = self.environments.first().map(|e| e.id);
+        }
+        true
+    }
     /// Environment variables plus the project's global variables, ready for
     /// `{{variable}}` lookup. Environment values win when both define a name,
     /// and the result is built fresh for every request so editing a variable
@@ -2482,6 +2528,35 @@ mod tests {
                 .push(api.id);
         }
         assert!(per_module.len() >= 2);
+    }
+
+    #[test]
+    fn duplicate_environment_copies_vars_and_avoids_duplicate_names() {
+        let mut ws = crate::seed::demo_workspace();
+        let original = ws
+            .active_environment()
+            .cloned()
+            .expect("seed has an environment");
+        let copy = ws.duplicate_environment(original.id).expect("copy exists");
+        let copied = ws.env(copy).expect("copied environment");
+        assert_ne!(copied.id, original.id);
+        assert_eq!(copied.vars.len(), original.vars.len());
+        assert_eq!(copied.base_url(), original.base_url());
+        assert!(copied.name.ends_with("副本"));
+        assert!(copied.name != original.name);
+        // A second copy gets its own free name instead of colliding.
+        let second = ws.duplicate_environment(original.id).unwrap();
+        assert_ne!(ws.env(second).unwrap().name, ws.env(copy).unwrap().name);
+    }
+
+    #[test]
+    fn removing_the_active_environment_selects_another() {
+        let mut ws = crate::seed::demo_workspace();
+        let first = ws.environments.first().map(|e| e.id).unwrap();
+        ws.active_env = Some(first);
+        assert!(ws.remove_environment(first));
+        assert_eq!(ws.active_env, ws.environments.first().map(|e| e.id));
+        assert!(!ws.remove_environment(999_999));
     }
 
     #[test]
