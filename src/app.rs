@@ -10,6 +10,7 @@ use nsh_core::prelude::*;
 use crate::mock;
 use crate::model::*;
 use crate::seed;
+use crate::theme::{self, ThemePrefs};
 use crate::ui::{self, icons};
 use crate::ws::{WsSession, WsStatus};
 
@@ -170,6 +171,15 @@ pub enum Dialog {
     NewSuite,
     Code(Id),
     Settings,
+    About,
+}
+
+/// Which pane the 设置 window shows: the appearance controls, the general
+/// workspace facts, or the about text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SettingsTab {
+    Appearance,
+    General,
     About,
 }
 
@@ -772,7 +782,7 @@ impl State {
                     self.api_mode = ApiMode::Mock;
                 }
             }
-            "settings" => {
+            "settings" | "settingsgeneral" | "settingsabout" => {
                 self.dialog = Dialog::Settings;
             }
             "newmodule" => {
@@ -1130,11 +1140,33 @@ pub struct Ctx {
     /// not reset when the window redraws.
     pub code_lang: Signal<usize>,
     pub code_tab: Signal<usize>,
+    /// A pane opened from the 设置 window's navigation, drawn as its own
+    /// layer above 设置. Closing it must return to the window, not dismiss
+    /// the window as well.
+    pub settings_popup: Signal<Option<SettingsTab>>,
+    /// Appearance choices shared by the whole app: mode, accent, style and
+    /// text size.
+    pub theme_prefs: Signal<ThemePrefs>,
 }
 
 impl Ctx {
     pub fn bump(&self) {
         self.rev.update(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Remember an appearance choice and let the effect repaint the app.
+    pub fn set_theme(&self, prefs: ThemePrefs) {
+        let prefs = prefs.normalized();
+        self.theme_prefs.set(prefs.clone());
+        theme::publish(&prefs);
+        set_color_scheme(prefs.appearance());
+        set_tokens(theme::tokens_for(&prefs));
+        self.state.with(|s| {
+            prefs.write_to(&mut s.ws);
+            s.touch();
+        });
+        self.save();
+        self.bump();
     }
 
     pub fn toast(&self, text: impl Into<String>, kind: ToastKind) {
@@ -1426,6 +1458,12 @@ fn WorkspaceShell() -> impl IntoElement {
     let sidebar_drag_from = signal(276.0_f32);
     let sidebar_dragging = signal(preview == "resize");
     let dialog = signal(state.with(|s| s.dialog.clone()));
+    let settings_popup = signal(match preview.as_str() {
+        "settingsgeneral" => Some(SettingsTab::General),
+        "settingsabout" => Some(SettingsTab::About),
+        _ => None,
+    });
+    let theme_prefs = signal(ThemePrefs::startup());
     let var_pick = signal(None::<VarPick>);
     if preview == "varpick" {
         let api = state.with(|s| s.ws.apis.first().map(|a| a.id).unwrap_or(0));
@@ -1557,6 +1595,8 @@ fn WorkspaceShell() -> impl IntoElement {
         case_tab,
         code_lang,
         code_tab,
+        settings_popup,
+        theme_prefs,
     };
 
     // Keep the local Mock service alive and its routes in step with edits.
@@ -1699,13 +1739,13 @@ fn rail_item(
     let current = ctx.rail.get();
     let selected = current == target;
     view()
-        .w(px(92.0))
+        .w(px(ui::font(92.0).max(80.0)))
         .h(px(36.0))
         .flex_row()
         .items_center()
         .gap(px(7.0))
         .px(px(9.0))
-        .rounded(px(7.0))
+        .rounded(px(ui::round(7.0)))
         .bg(if selected {
             ui::primary().opacity(0.12)
         } else {
@@ -1748,7 +1788,7 @@ fn rail_item(
         ))
         .child(
             text(label)
-                .text_size(px(11.0))
+                .text_size(px(ui::font(11.0)))
                 .font_weight(if selected {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1775,7 +1815,7 @@ fn rail(ctx: Ctx) -> impl IntoElement {
                 .h(px(32.0))
                 .items_center()
                 .justify_center()
-                .rounded(px(9.0))
+                .rounded(px(ui::round(9.0)))
                 .bg(ui::primary())
                 .mb(px(10.0))
                 .hover(|s| s.opacity(0.9))
@@ -1789,6 +1829,7 @@ fn rail(ctx: Ctx) -> impl IntoElement {
         .child(rail_item(ctx, icons::Globe, "环境", Rail::Env))
         .child(view().flex_1())
         .child(ui::icon_button(icons::Sliders, "设置", move || {
+            ctx.settings_popup.set(None);
             ctx.dialog.set(Dialog::Settings);
             ctx.bump();
         }))
@@ -1834,7 +1875,7 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                         .gap(px(1.0))
                         .px(px(4.0))
                         .py(px(3.0))
-                        .rounded(px(7.0))
+                        .rounded(px(ui::round(7.0)))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .element_ref(&ctx.sidebar_project_anchor)
                         .on_press(move || {
@@ -1858,7 +1899,7 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                                         .h(px(15.0))
                                         .items_center()
                                         .justify_center()
-                                        .rounded(px(4.0))
+                                        .rounded(px(ui::round(4.0)))
                                         .bg(ui::primary().opacity(0.12))
                                         .child(
                                             text(move || {
@@ -1869,7 +1910,7 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                                                         .unwrap_or_else(|| "团".to_string())
                                                 })
                                             })
-                                            .text_size(px(8.5))
+                                            .text_size(px(ui::font(8.5)))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(ui::primary()),
                                         ),
@@ -1883,7 +1924,7 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                                                 .unwrap_or_else(|| "我的团队".to_string())
                                         })
                                     })
-                                    .text_size(px(10.0))
+                                    .text_size(px(ui::font(10.0)))
                                     .text_color(ui::muted()),
                                 )
                                 .child(view().flex_1())
@@ -1895,7 +1936,7 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                                             .with(|s| (s.ws.apis.len(), s.ws.modules.len()));
                                         format!("{modules} 模块 · {apis} 接口")
                                     })
-                                    .text_size(px(9.0))
+                                    .text_size(px(ui::font(9.0)))
                                     .text_color(ui::muted()),
                                 ),
                         )
@@ -1910,7 +1951,7 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                                         ctx.state.with(|s| s.ws.name.clone())
                                     })
                                     .number_of_lines(1)
-                                    .text_size(px(13.5))
+                                    .text_size(px(ui::font(13.5)))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(ui::ink()),
                                 )
@@ -1940,13 +1981,13 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                     .items_center()
                     .gap(px(6.0))
                     .px(px(8.0))
-                    .rounded(px(7.0))
+                    .rounded(px(ui::round(7.0)))
                     .bg(ui::tok("muted"))
                     .child(ui::icon(icons::Search, 13.0, ui::muted()))
                     .child(
                         input()
                             .flex_1()
-                            .text_size(px(12.5))
+                            .text_size(px(ui::font(12.5)))
                             .text_color(ui::ink())
                             .placeholder("搜索接口或场景…")
                             .placeholder_color(ui::muted().light)
@@ -1992,7 +2033,7 @@ fn sidebar(ctx: Ctx) -> impl IntoElement {
                                         .unwrap_or_else(|| "未选择环境".to_string())
                                 })
                             })
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::muted()),
                         )
                         .child(view().flex_1())
@@ -2018,12 +2059,12 @@ fn sidebar_width_badge(ctx: Ctx) -> impl IntoElement {
         .right(px(12.0))
         .px(px(8.0))
         .py(px(4.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .bg(ui::primary())
         .pointer_events(PointerEvents::None)
         .child(
             text(move || format!("目录宽度 {} px", ctx.sidebar_w.get().round() as i32))
-                .text_size(px(10.0))
+                .text_size(px(ui::font(10.0)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui::tok("primary-foreground")),
         )
@@ -2087,7 +2128,7 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                     let count = ctx.state.with(|s| s.ws.modules.len());
                     format!("· {count} 个模块")
                 })
-                .text_size(px(10.0))
+                .text_size(px(ui::font(10.0)))
                 .text_color(ui::muted()),
             )
             .child(view().flex_1())
@@ -2102,7 +2143,7 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                     .flex_row()
                     .items_center()
                     .gap(px(3.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .border(px(1.0))
                     .border_color(ui::line())
                     .bg(ui::card())
@@ -2114,7 +2155,11 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                         ctx.bump();
                     })
                     .child(ui::icon(icons::Plus, 12.0, ui::primary()))
-                    .child(text("添加").text_size(px(11.5)).text_color(ui::primary())),
+                    .child(
+                        text("添加")
+                            .text_size(px(ui::font(11.5)))
+                            .text_color(ui::primary()),
+                    ),
             )
             .into_element(),
     );
@@ -2160,7 +2205,7 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .hover(|s| s.bg(ui::tok("muted")))
                 .on_context_menu(move |event: &ContextMenuEvent| {
                     ctx.tree_menu.set(Some((
@@ -2192,14 +2237,14 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                 .child(ui::icon(icons::Layers, 14.0, ui::primary()))
                 .child(
                     text(module.name.clone())
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::ink()),
                 )
                 .child(view().flex_1())
                 .child(
                     text(count.to_string())
-                        .text_size(px(10.0))
+                        .text_size(px(ui::font(10.0)))
                         .text_color(ui::muted()),
                 )
                 .into_element(),
@@ -2328,13 +2373,13 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                 .child(
                     text("未分组")
                         .flex_1()
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ui::ink()),
                 )
                 .child(
                     text(orphans.len().to_string())
-                        .text_size(px(10.5))
+                        .text_size(px(ui::font(10.5)))
                         .text_color(ui::muted()),
                 )
                 .into_element(),
@@ -2357,7 +2402,7 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .border(px(1.0))
             .border_color(ui::line().opacity(0.0))
             .hover(|s| s.bg(ui::tok("muted")))
@@ -2367,7 +2412,11 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                 ctx.bump();
             })
             .child(ui::icon(icons::Plus, 12.0, ui::muted()))
-            .child(text("新建模块").text_size(px(11.5)).text_color(ui::muted()))
+            .child(
+                text("新建模块")
+                    .text_size(px(ui::font(11.5)))
+                    .text_color(ui::muted()),
+            )
             .into_element(),
     );
 
@@ -2447,7 +2496,7 @@ fn tree_section_row(
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .hover(|s| s.bg(ui::tok("muted")))
         .on_press(move || {
             ctx.state.with(|s| {
@@ -2474,13 +2523,13 @@ fn tree_section_row(
         .child(ui::icon(icon, 12.0, ui::tok("primary")))
         .child(
             text(label)
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui::muted()),
         )
         .child(
             text(count.to_string())
-                .text_size(px(10.0))
+                .text_size(px(ui::font(10.0)))
                 .text_color(ui::muted()),
         )
         .child(view().flex_1())
@@ -2490,7 +2539,7 @@ fn tree_section_row(
                 .h(px(20.0))
                 .items_center()
                 .justify_center()
-                .rounded(px(4.0))
+                .rounded(px(ui::round(4.0)))
                 .hover(|s| s.bg(ui::tok("muted")))
                 .on_press(move || {
                     match section {
@@ -2533,7 +2582,7 @@ fn tree_model_row(ctx: Ctx, model: &DataModel, depth: f32) -> AnyElement {
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .bg(if selected {
             ui::primary().opacity(0.10)
         } else {
@@ -2554,13 +2603,13 @@ fn tree_model_row(ctx: Ctx, model: &DataModel, depth: f32) -> AnyElement {
         .child(
             text(model.name.clone())
                 .flex_1()
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .number_of_lines(1)
                 .text_color(if selected { ui::primary() } else { ui::ink() }),
         )
         .child(
             text(format!("{} 字段", model.fields.len()))
-                .text_size(px(9.5))
+                .text_size(px(ui::font(9.5)))
                 .text_color(ui::muted()),
         )
         .into_element()
@@ -2577,13 +2626,13 @@ fn tree_component_group_row(group: &str, count: usize, depth: f32) -> AnyElement
         .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()))
         .child(
             text(group.to_string())
-                .text_size(px(11.0))
+                .text_size(px(ui::font(11.0)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ui::ink()),
         )
         .child(
             text(format!("（{count}）"))
-                .text_size(px(10.0))
+                .text_size(px(ui::font(10.0)))
                 .text_color(ui::muted()),
         )
         .into_element()
@@ -2599,7 +2648,7 @@ fn tree_component_row(ctx: Ctx, component: &ComponentDef, depth: f32) -> AnyElem
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .bg(if selected {
             ui::primary().opacity(0.10)
         } else {
@@ -2620,11 +2669,40 @@ fn tree_component_row(ctx: Ctx, component: &ComponentDef, depth: f32) -> AnyElem
         .child(
             text(component.name.clone())
                 .flex_1()
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .number_of_lines(1)
                 .text_color(if selected { ui::primary() } else { ui::ink() }),
         )
         .into_element()
+}
+
+/// The left directory shows shortened method names (at most four characters)
+/// in a fixed-width column, so interface names line up no matter the method.
+/// The interface detail page keeps using the full method name.
+fn tree_method_label(method: &str) -> View {
+    let label = short_method(method);
+    view()
+        .w(px(ui::font(10.5) * 2.95))
+        .flex_shrink_0()
+        .items_start()
+        .child(
+            text(label)
+                .number_of_lines(1)
+                .text_size(px(ui::font(10.5)))
+                .font_weight(FontWeight::BOLD)
+                .text_color(method_color(method)),
+        )
+}
+
+fn short_method(method: &str) -> String {
+    let upper = method.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "DELETE" => "DEL".to_string(),
+        "PATCH" => "PAT".to_string(),
+        "OPTIONS" => "OPT".to_string(),
+        "WEBSOCKET" => "WS".to_string(),
+        other => other.chars().take(4).collect(),
+    }
 }
 
 fn tree_api_row(ctx: Ctx, api: &ApiDef, depth: f32, active: TabId) -> AnyElement {
@@ -2643,7 +2721,7 @@ fn tree_api_row(ctx: Ctx, api: &ApiDef, depth: f32, active: TabId) -> AnyElement
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .bg(if selected {
             ui::primary().opacity(0.10)
         } else {
@@ -2660,11 +2738,11 @@ fn tree_api_row(ctx: Ctx, api: &ApiDef, depth: f32, active: TabId) -> AnyElement
             ctx.bump();
         })
         .on_press(move || ctx.open_api(id))
-        .child(ui::method_tag(&method))
+        .child(tree_method_label(&method))
         .child(
             text(name)
                 .flex_1()
-                .text_size(px(12.5))
+                .text_size(px(ui::font(12.5)))
                 .number_of_lines(1)
                 .text_color(if selected { ui::primary() } else { ui::ink() }),
         )
@@ -2715,7 +2793,7 @@ fn tree_folder_rows(
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .hover(|s| s.bg(ui::tok("muted")))
                 .on_context_menu(move |event: &ContextMenuEvent| {
                     ctx.tree_menu.set(Some((
@@ -2748,7 +2826,7 @@ fn tree_folder_rows(
                 .child(
                     text(format!("{}（{}）", folder.name, count))
                         .flex_1()
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .number_of_lines(1)
                         .text_color(ui::ink()),
@@ -2816,7 +2894,7 @@ fn tree_menu_scrim(ctx: Ctx) -> AnyElement {
 fn menu_section(title: &'static str) -> View {
     view().px(px(8.0)).py(px(4.0)).child(
         text(title)
-            .text_size(px(10.0))
+            .text_size(px(ui::font(10.0)))
             .font_weight(FontWeight::MEDIUM)
             .text_color(ui::muted()),
     )
@@ -2834,7 +2912,7 @@ fn tree_menu_row(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .rounded(px(5.0))
+        .rounded(px(ui::round(5.0)))
         .hover(|s| s.bg(ui::tok("muted")))
         .on_press(on_press)
         .child(ui::icon(
@@ -2849,7 +2927,7 @@ fn tree_menu_row(
         .child(
             text(label.into())
                 .flex_1()
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .text_color(if danger {
                     ui::tok("destructive")
                 } else {
@@ -3313,7 +3391,7 @@ fn tree_context_menu(ctx: Ctx, target: TreeMenuTarget, x: f32, y: f32) -> AnyEle
         .align(Align::Start)
         .w(px(206.0))
         .p(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -3659,7 +3737,7 @@ fn suite_list(ctx: Ctx) -> Vec<AnyElement> {
                 .flex_col()
                 .justify_center()
                 .gap(px(1.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.10)
                 } else {
@@ -3680,7 +3758,7 @@ fn suite_list(ctx: Ctx) -> Vec<AnyElement> {
                             text(name)
                                 .flex_1()
                                 .number_of_lines(1)
-                                .text_size(px(12.5))
+                                .text_size(px(ui::font(12.5)))
                                 .text_color(ui::ink()),
                         )
                         .child(match last {
@@ -3691,7 +3769,7 @@ fn suite_list(ctx: Ctx) -> Vec<AnyElement> {
                 )
                 .child(
                     text(format!("{} 个步骤", count))
-                        .text_size(px(10.5))
+                        .text_size(px(ui::font(10.5)))
                         .text_color(ui::muted()),
                 )
                 .into_element(),
@@ -3713,7 +3791,7 @@ fn history_list(ctx: Ctx) -> Vec<AnyElement> {
         .child(view().flex_1())
         .child(
             text(format!("{}", history.len()))
-                .text_size(px(10.5))
+                .text_size(px(ui::font(10.5)))
                 .text_color(ui::muted()),
         )
         .into_element()];
@@ -3732,7 +3810,7 @@ fn history_list(ctx: Ctx) -> Vec<AnyElement> {
                 .py(px(6.0))
                 .flex_col()
                 .gap(px(2.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(if is_sel {
                     ui::primary().opacity(0.10)
                 } else {
@@ -3756,7 +3834,7 @@ fn history_list(ctx: Ctx) -> Vec<AnyElement> {
                             text(name)
                                 .flex_1()
                                 .number_of_lines(1)
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .text_color(ui::ink()),
                         )
                         .child(match status {
@@ -3770,10 +3848,14 @@ fn history_list(ctx: Ctx) -> Vec<AnyElement> {
                 .child(
                     text(url)
                         .number_of_lines(1)
-                        .text_size(px(10.0))
+                        .text_size(px(ui::font(10.0)))
                         .text_color(ui::muted()),
                 )
-                .child(text(at).text_size(px(9.5)).text_color(ui::muted()))
+                .child(
+                    text(at)
+                        .text_size(px(ui::font(9.5)))
+                        .text_color(ui::muted()),
+                )
                 .into_element(),
         );
     }
@@ -3794,7 +3876,7 @@ fn mock_sidebar(ctx: Ctx) -> Vec<AnyElement> {
         .gap(px(8.0))
         .child(
             text("本地 Mock 服务")
-                .text_size(px(13.0))
+                .text_size(px(ui::font(13.0)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui::ink()),
         )
@@ -3816,13 +3898,13 @@ fn mock_sidebar(ctx: Ctx) -> Vec<AnyElement> {
                 ))
                 .child(
                     text(format!("端口 {}", port))
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .text_color(ui::muted()),
                 ),
         )
         .child(
             text(format!("{} 个接口已启用 Mock", enabled))
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .text_color(ui::muted()),
         )
         .child(ui::primary_button("打开 Mock 面板", move || {
@@ -3880,7 +3962,7 @@ fn env_sidebar(ctx: Ctx) -> Vec<AnyElement> {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(if is_sel {
                     ui::primary().opacity(0.10)
                 } else {
@@ -3909,13 +3991,13 @@ fn env_sidebar(ctx: Ctx) -> Vec<AnyElement> {
                 .child(
                     text(name)
                         .flex_1()
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .number_of_lines(1)
                         .text_color(ui::ink()),
                 )
                 .child(
                     text(format!("{}", env.vars.len()))
-                        .text_size(px(10.5))
+                        .text_size(px(ui::font(10.5)))
                         .text_color(ui::muted()),
                 )
                 .into_element(),
@@ -3941,11 +4023,15 @@ fn empty_state(title: &'static str, hint: &'static str) -> View {
         .gap(px(4.0))
         .child(
             text(title)
-                .text_size(px(12.5))
+                .text_size(px(ui::font(12.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ui::muted()),
         )
-        .child(text(hint).text_size(px(10.5)).text_color(ui::muted()))
+        .child(
+            text(hint)
+                .text_size(px(ui::font(10.5)))
+                .text_color(ui::muted()),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -3986,7 +4072,7 @@ fn main_area(ctx: Ctx, wide: impl Fn() -> bool + Copy + 'static) -> impl IntoEle
                                         ctx.state.with(|s| s.ws.name.clone())
                                     })
                                     .number_of_lines(1)
-                                    .text_size(px(13.5))
+                                    .text_size(px(ui::font(13.5)))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(ui::ink()),
                                 )
@@ -4001,7 +4087,7 @@ fn main_area(ctx: Ctx, wide: impl Fn() -> bool + Copy + 'static) -> impl IntoEle
                                         format!("RustAPI Studio · {team}")
                                     })
                                     .number_of_lines(1)
-                                    .text_size(px(9.5))
+                                    .text_size(px(ui::font(9.5)))
                                     .text_color(ui::muted()),
                                 ),
                         )
@@ -4106,7 +4192,7 @@ fn project_switcher(ctx: Ctx) -> impl IntoElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .bg(if open.get() && !ctx.project_menu_sidebar.get() {
                 ui::primary().opacity(0.10)
             } else {
@@ -4122,7 +4208,11 @@ fn project_switcher(ctx: Ctx) -> impl IntoElement {
                 ctx.bump();
             })
             .child(ui::icon(icons::Folder, 13.0, ui::primary()))
-            .child(text("项目").text_size(px(12.0)).text_color(ui::ink()))
+            .child(
+                text("项目")
+                    .text_size(px(ui::font(12.0)))
+                    .text_color(ui::ink()),
+            )
             .child(ui::icon(icons::ChevronDown, 10.0, ui::muted())),
     )
 }
@@ -4168,7 +4258,7 @@ fn project_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
                     .child(ui::icon(icons::Users, 11.0, ui::muted()))
                     .child(
                         text(team.name.clone())
-                            .text_size(px(10.5))
+                            .text_size(px(ui::font(10.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::muted()),
                     ),
@@ -4192,7 +4282,7 @@ fn project_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .rounded(px(5.0))
+                    .rounded(px(ui::round(5.0)))
                     .bg(if selected {
                         ui::primary().opacity(0.08)
                     } else {
@@ -4225,12 +4315,12 @@ fn project_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
                             .child(
                                 text(name)
                                     .number_of_lines(1)
-                                    .text_size(px(12.0))
+                                    .text_size(px(ui::font(12.0)))
                                     .text_color(if selected { ui::primary() } else { ui::ink() }),
                             )
                             .child(
                                 text(format!("{count} 个接口"))
-                                    .text_size(px(9.5))
+                                    .text_size(px(ui::font(9.5)))
                                     .text_color(ui::muted()),
                             ),
                     ),
@@ -4260,7 +4350,7 @@ fn project_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
                 .child(view().flex_1())
                 .child(
                     text(format!("{total} 个项目"))
-                        .text_size(px(10.0))
+                        .text_size(px(ui::font(10.0)))
                         .text_color(ui::muted()),
                 ),
         )
@@ -4314,7 +4404,7 @@ fn tab_item(ctx: Ctx, tab: TabId, selected: bool) -> AnyElement {
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .bg(if selected {
             ui::primary().opacity(0.10)
         } else {
@@ -4360,11 +4450,11 @@ fn tab_item(ctx: Ctx, tab: TabId, selected: bool) -> AnyElement {
                 } else {
                     ui::method_tag(&method).into_element()
                 })
-                .child(text(label).text_size(px(12.0)).text_color(if selected {
-                    ui::ink()
-                } else {
-                    ui::muted()
-                })),
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(12.0)))
+                        .text_color(if selected { ui::ink() } else { ui::muted() }),
+                ),
         )
         .when(!pinned, |v| {
             v.child(
@@ -4373,7 +4463,7 @@ fn tab_item(ctx: Ctx, tab: TabId, selected: bool) -> AnyElement {
                     .h(px(16.0))
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.0))
+                    .rounded(px(ui::round(4.0)))
                     .hover(|s| s.bg(ui::line()))
                     .on_press(move || ctx.close_tab(tab))
                     .child(ui::icon(icons::Close, 10.0, ui::muted())),
@@ -4435,7 +4525,7 @@ fn tab_context_menu(ctx: Ctx, tab: TabId, x: f32, y: f32) -> AnyElement {
         .align(Align::Start)
         .w(px(202.0))
         .p(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -4621,7 +4711,7 @@ fn env_context_menu(ctx: Ctx, id: Id, x: f32, y: f32) -> AnyElement {
         .align(Align::Start)
         .w(px(214.0))
         .p(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -4833,7 +4923,7 @@ fn kind_popup(ctx: Ctx, menu: KindMenu) -> AnyElement {
         .align(Align::Start)
         .w(px(154.0))
         .p(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -4855,7 +4945,7 @@ fn kind_box(ctx: Ctx, kind: &str, menu: KindMenu, width: f32) -> impl IntoElemen
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .rounded(px(5.0))
+        .rounded(px(ui::round(5.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -4874,7 +4964,7 @@ fn kind_box(ctx: Ctx, kind: &str, menu: KindMenu, width: f32) -> impl IntoElemen
         .child(
             text(kind)
                 .flex_1()
-                .text_size(px(11.0))
+                .text_size(px(ui::font(11.0)))
                 .text_color(ui::ink()),
         )
         .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()))
@@ -4976,7 +5066,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                                 .h(px(30.0))
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(8.0))
+                                .rounded(px(ui::round(8.0)))
                                 .bg(ui::primary())
                                 .child(ui::icon(icons::Zap, 15.0, ui::tok("primary-foreground"))),
                         )
@@ -4986,13 +5076,13 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                                 .gap(px(1.0))
                                 .child(
                                     text("RustAPI Studio")
-                                        .text_size(px(13.0))
+                                        .text_size(px(ui::font(13.0)))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(ui::ink()),
                                 )
                                 .child(
                                     text("接口协作工作台")
-                                        .text_size(px(10.0))
+                                        .text_size(px(ui::font(10.0)))
                                         .text_color(ui::muted()),
                                 ),
                         ),
@@ -5007,7 +5097,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                         .child(view().flex_1())
                         .child(
                             text(format!("{team_count}"))
-                                .text_size(px(10.0))
+                                .text_size(px(ui::font(10.0)))
                                 .text_color(ui::muted()),
                         ),
                 );
@@ -5024,7 +5114,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(9.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.10)
                 } else {
@@ -5043,7 +5133,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
-                        .rounded(px(7.0))
+                        .rounded(px(ui::round(7.0)))
                         .bg(if selected {
                             ui::primary()
                         } else {
@@ -5051,7 +5141,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                         })
                         .child(
                             text(initial)
-                                .text_size(px(11.0))
+                                .text_size(px(ui::font(11.0)))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if selected {
                                     ui::tok("primary-foreground")
@@ -5066,7 +5156,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                         text(name)
                             .flex_1()
                             .number_of_lines(1)
-                            .text_size(px(12.5))
+                            .text_size(px(ui::font(12.5)))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -5076,7 +5166,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                     )
                     .child(
                         text(format!("{count}"))
-                            .text_size(px(10.0))
+                            .text_size(px(ui::font(10.0)))
                             .text_color(ui::muted()),
                     );
             }
@@ -5089,7 +5179,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(9.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .hover(|s| s.bg(ui::tok("muted")))
                 .label("新建团队")
                 .on_press(move || {
@@ -5103,7 +5193,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
-                        .rounded(px(7.0))
+                        .rounded(px(ui::round(7.0)))
                         .border(px(1.0))
                         .border_color(ui::line())
                         .child(ui::icon(icons::Plus, 13.0, ui::primary())),
@@ -5111,7 +5201,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                 .when(!compact, |v| {
                     v.child(
                         text("新建团队")
-                            .text_size(px(12.0))
+                            .text_size(px(ui::font(12.0)))
                             .text_color(ui::primary()),
                     )
                 }),
@@ -5121,7 +5211,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
             panel = panel.child(ui::divider()).child(
                 view().px(px(4.0)).py(px(9.0)).child(
                     text("数据保存在本机")
-                        .text_size(px(9.5))
+                        .text_size(px(ui::font(9.5)))
                         .text_color(ui::muted()),
                 ),
             );
@@ -5136,7 +5226,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(11.0))
+        .rounded(px(ui::round(11.0)))
         .bg(ui::primary().opacity(0.12))
         .child(
             text(
@@ -5145,7 +5235,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                     .map(|t| team_initial(&t.name))
                     .unwrap_or_else(|| "团".to_string()),
             )
-            .text_size(px(18.0))
+            .text_size(px(ui::font(18.0)))
             .font_weight(FontWeight::BOLD)
             .text_color(ui::primary()),
         );
@@ -5155,7 +5245,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
         .gap(px(2.0))
         .child(
             text(team_name.clone())
-                .text_size(px(if compact { 18.0 } else { 22.0 }))
+                .text_size(px(ui::font(if compact { 18.0 } else { 22.0 })))
                 .font_weight(FontWeight::BOLD)
                 .text_color(ui::ink()),
         )
@@ -5163,7 +5253,7 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
             text(format!(
                 "{project_count} 个项目 · 本地团队空间 · 所有接口与 Mock 数据都保存在这台设备"
             ))
-            .text_size(px(11.5))
+            .text_size(px(ui::font(11.5)))
             .text_color(ui::muted()),
         );
     let team_actions = view()
@@ -5213,19 +5303,19 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
             .gap(px(6.0))
             .child(
                 text("项目")
-                    .text_size(px(14.0))
+                    .text_size(px(ui::font(14.0)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::ink()),
             )
             .child(
                 text(format!("{project_count}"))
-                    .text_size(px(10.5))
+                    .text_size(px(ui::font(10.5)))
                     .text_color(ui::muted()),
             )
             .child(view().flex_1())
             .child(
                 text("点按卡片进入项目")
-                    .text_size(px(10.5))
+                    .text_size(px(ui::font(10.5)))
                     .text_color(ui::muted()),
             ),
     );
@@ -5260,11 +5350,15 @@ fn render_welcome(ctx: Ctx) -> AnyElement {
                         .gap(px(6.0))
                         .child(
                             text("继续编辑")
-                                .text_size(px(13.0))
+                                .text_size(px(ui::font(13.0)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui::ink()),
                         )
-                        .child(text("当前项目").text_size(px(10.5)).text_color(ui::muted())),
+                        .child(
+                            text("当前项目")
+                                .text_size(px(ui::font(10.5)))
+                                .text_color(ui::muted()),
+                        ),
                 )
                 .child(recent_apis(ctx)),
         );
@@ -5313,7 +5407,7 @@ fn project_card(ctx: Ctx, project: &Project, active_project: Id, width: f32) -> 
         .p(px(14.0))
         .flex_col()
         .gap(px(7.0))
-        .rounded(px(10.0))
+        .rounded(px(ui::round(10.0)))
         .bg(ui::card())
         .border(px(if is_active { 1.5 } else { 1.0 }))
         .border_color(if is_active {
@@ -5336,11 +5430,11 @@ fn project_card(ctx: Ctx, project: &Project, active_project: Id, width: f32) -> 
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
-                        .rounded(px(9.0))
+                        .rounded(px(ui::round(9.0)))
                         .bg(ui::primary().opacity(0.12))
                         .child(
                             text(initial)
-                                .text_size(px(14.0))
+                                .text_size(px(ui::font(14.0)))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(ui::primary()),
                         ),
@@ -5360,7 +5454,7 @@ fn project_card(ctx: Ctx, project: &Project, active_project: Id, width: f32) -> 
                                     text(name)
                                         .flex_1()
                                         .number_of_lines(1)
-                                        .text_size(px(13.5))
+                                        .text_size(px(ui::font(13.5)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(ui::ink()),
                                 )
@@ -5368,7 +5462,7 @@ fn project_card(ctx: Ctx, project: &Project, active_project: Id, width: f32) -> 
                         )
                         .child(
                             text(format!("{modules} 个模块 · {apis} 个接口"))
-                                .text_size(px(10.0))
+                                .text_size(px(ui::font(10.0)))
                                 .text_color(ui::muted()),
                         ),
                 )
@@ -5384,7 +5478,7 @@ fn project_card(ctx: Ctx, project: &Project, active_project: Id, width: f32) -> 
                 description
             })
             .number_of_lines(2)
-            .text_size(px(11.5))
+            .text_size(px(ui::font(11.5)))
             .text_color(ui::muted()),
         )
         .child(view().flex_1())
@@ -5396,7 +5490,7 @@ fn project_card(ctx: Ctx, project: &Project, active_project: Id, width: f32) -> 
                 .child(ui::icon(icons::Clock, 11.0, ui::muted()))
                 .child(
                     text(format!("更新于 {updated}"))
-                        .text_size(px(9.5))
+                        .text_size(px(ui::font(9.5)))
                         .text_color(ui::muted()),
                 )
                 .child(view().flex_1())
@@ -5409,7 +5503,7 @@ fn project_card(ctx: Ctx, project: &Project, active_project: Id, width: f32) -> 
                         .h(px(24.0))
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .active(|s| s.opacity(0.6))
                         .accessibility_label("进入项目")
@@ -5429,7 +5523,7 @@ fn new_project_card(ctx: Ctx, team: Id, team_name: &str, width: f32) -> AnyEleme
         .justify_center()
         .flex_col()
         .gap(px(7.0))
-        .rounded(px(10.0))
+        .rounded(px(ui::round(10.0)))
         .border(px(1.0))
         .border_color(ui::line())
         .bg(ui::page())
@@ -5448,20 +5542,20 @@ fn new_project_card(ctx: Ctx, team: Id, team_name: &str, width: f32) -> AnyEleme
                 .h(px(34.0))
                 .items_center()
                 .justify_center()
-                .rounded(px(17.0))
+                .rounded(px(ui::round(17.0)))
                 .bg(ui::primary().opacity(0.10))
                 .child(ui::icon(icons::Plus, 16.0, ui::primary())),
         )
         .child(
             text("新建项目")
-                .text_size(px(12.5))
+                .text_size(px(ui::font(12.5)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui::primary()),
         )
         .child(
             text(format!("在「{label}」下创建"))
                 .number_of_lines(1)
-                .text_size(px(9.5))
+                .text_size(px(ui::font(9.5)))
                 .text_color(ui::muted()),
         )
         .into_element()
@@ -5484,19 +5578,23 @@ fn recent_apis(ctx: Ctx) -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
                 .hover(|s| s.bg(ui::tok("muted")))
                 .on_press(move || ctx.open_api(id))
                 .child(ui::method_tag(&method))
-                .child(text(name).text_size(px(12.5)).text_color(ui::ink()))
+                .child(
+                    text(name)
+                        .text_size(px(ui::font(12.5)))
+                        .text_color(ui::ink()),
+                )
                 .child(view().flex_1())
                 .child(
                     text(url)
                         .number_of_lines(1)
-                        .text_size(px(10.5))
+                        .text_size(px(ui::font(10.5)))
                         .text_color(ui::muted()),
                 ),
         );
@@ -5610,20 +5708,20 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
                     .gap(px(7.0))
                     .child(
                         text(item.at.clone())
-                            .text_size(px(10.0))
+                            .text_size(px(ui::font(10.0)))
                             .font_family(ui::mono())
                             .text_color(ui::muted()),
                     )
                     .child(
                         text(arrow)
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .font_family(ui::mono())
                             .text_color(color),
                     )
                     .child(
                         text(item.text.clone())
                             .flex_1()
-                            .text_size(px(12.0))
+                            .text_size(px(ui::font(12.0)))
                             .font_family(ui::mono())
                             .text_color(if item.kind == "system" {
                                 ui::muted()
@@ -5641,7 +5739,7 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
         .child(
             view()
                 .p(px(14.0))
-                .rounded(px(10.0))
+                .rounded(px(ui::round(10.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -5655,7 +5753,7 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
                         .child(ui::dot(status_color))
                         .child(
                             text(status_label)
-                                .text_size(px(13.0))
+                                .text_size(px(ui::font(13.0)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(status_color),
                         )
@@ -5663,7 +5761,7 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
                             text(url)
                                 .flex_1()
                                 .number_of_lines(1)
-                                .text_size(px(11.0))
+                                .text_size(px(ui::font(11.0)))
                                 .font_family(ui::mono())
                                 .text_color(ui::muted()),
                         )
@@ -5686,11 +5784,11 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
                     Some(error) => view()
                         .px(px(9.0))
                         .py(px(6.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .bg(ui::tok("destructive").opacity(0.10))
                         .child(
                             text(error)
-                                .text_size(px(11.0))
+                                .text_size(px(ui::font(11.0)))
                                 .text_color(ui::tok("destructive")),
                         )
                         .into_element(),
@@ -5703,7 +5801,7 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
         .child(
             view()
                 .p(px(12.0))
-                .rounded(px(9.0))
+                .rounded(px(ui::round(9.0)))
                 .bg(ui::tok("muted"))
                 .min_h(px(260.0))
                 .max_h(px(380.0))
@@ -5713,7 +5811,7 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
         .child(
             view()
                 .p(px(12.0))
-                .rounded(px(9.0))
+                .rounded(px(ui::round(9.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -5725,9 +5823,9 @@ fn render_websocket(ctx: Ctx, id: Id) -> AnyElement {
                         .h(px(74.0))
                         .px(px(9.0))
                         .py(px(7.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .bg(ui::tok("muted"))
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("输入要发送的文本消息…")
@@ -5818,11 +5916,11 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                         input()
                             .h(px(28.0))
                             .px(px(7.0))
-                            .rounded(px(5.0))
+                            .rounded(px(ui::round(5.0)))
                             .bg(ui::card())
                             .border(px(1.0))
                             .border_color(ui::line())
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::ink())
                             .value(move || name.clone())
                             .on_change(move |text: &str| {
@@ -5842,11 +5940,11 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                         input()
                             .h(px(28.0))
                             .px(px(7.0))
-                            .rounded(px(5.0))
+                            .rounded(px(ui::round(5.0)))
                             .bg(ui::card())
                             .border(px(1.0))
                             .border_color(ui::line())
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::ink())
                             .value(move || kind.clone())
                             .on_change(move |text: &str| {
@@ -5884,11 +5982,11 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                         input()
                             .h(px(28.0))
                             .px(px(7.0))
-                            .rounded(px(5.0))
+                            .rounded(px(ui::round(5.0)))
                             .bg(ui::card())
                             .border(px(1.0))
                             .border_color(ui::line())
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::ink())
                             .placeholder("说明")
                             .placeholder_color(ui::muted().light)
@@ -5910,11 +6008,11 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                         input()
                             .h(px(28.0))
                             .px(px(7.0))
-                            .rounded(px(5.0))
+                            .rounded(px(ui::round(5.0)))
                             .bg(ui::card())
                             .border(px(1.0))
                             .border_color(ui::line())
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::ink())
                             .placeholder("示例")
                             .placeholder_color(ui::muted().light)
@@ -5936,7 +6034,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                         .w(px(24.0))
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.0))
+                        .rounded(px(ui::round(4.0)))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .on_press(move || {
                             ctx.state.with(|s| {
@@ -5982,7 +6080,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                         .h(px(34.0))
                         .items_center()
                         .justify_center()
-                        .rounded(px(8.0))
+                        .rounded(px(ui::round(8.0)))
                         .bg(ui::primary().opacity(0.12))
                         .child(ui::icon(icons::Database, 17.0, ui::primary())),
                 )
@@ -5991,7 +6089,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                         input()
                             .h(px(32.0))
                             .px(px(4.0))
-                            .text_size(px(18.0))
+                            .text_size(px(ui::font(18.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ui::ink())
                             .value({
@@ -6034,14 +6132,14 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                     .child(
                         view().w_full().flex_col().gap(px(4.0)).child(
                             text(model.description.clone())
-                                .text_size(px(12.5))
+                                .text_size(px(ui::font(12.5)))
                                 .text_color(ui::muted()),
                         ),
                     )
                     .child(
                         view()
                             .w_full()
-                            .rounded(px(9.0))
+                            .rounded(px(ui::round(9.0)))
                             .border(px(1.0))
                             .border_color(ui::line())
                             .bg(ui::card())
@@ -6057,7 +6155,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                                     .child(ui::icon(icons::Database, 13.0, ui::primary()))
                                     .child(
                                         text("模型结构")
-                                            .text_size(px(12.0))
+                                            .text_size(px(ui::font(12.0)))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ui::ink()),
                                     )
@@ -6078,7 +6176,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                                     .child(
                                         text("说明")
                                             .flex_1()
-                                            .text_size(px(9.5))
+                                            .text_size(px(ui::font(9.5)))
                                             .text_color(ui::muted()),
                                     )
                                     .child(column_label("示例", 150.0))
@@ -6089,7 +6187,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                     .child(
                         view()
                             .w_full()
-                            .rounded(px(9.0))
+                            .rounded(px(ui::round(9.0)))
                             .border(px(1.0))
                             .border_color(ui::line())
                             .bg(ui::card())
@@ -6105,7 +6203,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                                     .child(ui::icon(icons::Code, 13.0, ui::primary()))
                                     .child(
                                         text("JSON 预览")
-                                            .text_size(px(12.0))
+                                            .text_size(px(ui::font(12.0)))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ui::ink()),
                                     )
@@ -6116,7 +6214,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
                                 view().p(px(12.0)).child(
                                     text(json)
                                         .font_family(ui::mono())
-                                        .text_size(px(11.5))
+                                        .text_size(px(ui::font(11.5)))
                                         .text_color(ui::ink()),
                                 ),
                             ),
@@ -6129,7 +6227,7 @@ fn render_data_model(ctx: Ctx, id: Id) -> AnyElement {
 fn column_label(label: &'static str, width: f32) -> View {
     view().w(px(width)).child(
         text(label)
-            .text_size(px(9.5))
+            .text_size(px(ui::font(9.5)))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ui::muted()),
     )
@@ -6154,7 +6252,7 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.12)
                 } else {
@@ -6169,11 +6267,11 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
                     });
                     ctx.bump();
                 })
-                .child(text(group).text_size(px(11.0)).text_color(if selected {
-                    ui::primary()
-                } else {
-                    ui::muted()
-                })),
+                .child(
+                    text(group)
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                ),
         );
     }
     let body = component.body.clone();
@@ -6196,7 +6294,7 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
                         .h(px(34.0))
                         .items_center()
                         .justify_center()
-                        .rounded(px(8.0))
+                        .rounded(px(ui::round(8.0)))
                         .bg(ui::primary().opacity(0.12))
                         .child(ui::icon(icons::Layers, 17.0, ui::primary())),
                 )
@@ -6205,7 +6303,7 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
                         input()
                             .h(px(32.0))
                             .px(px(4.0))
-                            .text_size(px(18.0))
+                            .text_size(px(ui::font(18.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ui::ink())
                             .value({
@@ -6256,11 +6354,11 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
                                 input()
                                     .h(px(32.0))
                                     .px(px(9.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(ui::round(6.0)))
                                     .bg(ui::card())
                                     .border(px(1.0))
                                     .border_color(ui::line())
-                                    .text_size(px(12.0))
+                                    .text_size(px(ui::font(12.0)))
                                     .text_color(ui::ink())
                                     .value({
                                         let description = component.description.clone();
@@ -6279,7 +6377,7 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
                     .child(
                         view()
                             .w_full()
-                            .rounded(px(9.0))
+                            .rounded(px(ui::round(9.0)))
                             .border(px(1.0))
                             .border_color(ui::line())
                             .bg(ui::card())
@@ -6295,7 +6393,7 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
                                     .child(ui::icon(icons::Code, 13.0, ui::primary()))
                                     .child(
                                         text("组件内容")
-                                            .text_size(px(12.0))
+                                            .text_size(px(ui::font(12.0)))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ui::ink()),
                                     )
@@ -6310,12 +6408,12 @@ fn render_component(ctx: Ctx, id: Id) -> AnyElement {
                                         .w_full()
                                         .px(px(9.0))
                                         .py(px(8.0))
-                                        .rounded(px(6.0))
+                                        .rounded(px(ui::round(6.0)))
                                         .bg(ui::tok("muted"))
                                         .border(px(1.0))
                                         .border_color(ui::line())
                                         .font_family(ui::mono())
-                                        .text_size(px(11.5))
+                                        .text_size(px(ui::font(11.5)))
                                         .text_color(ui::ink())
                                         .value(move || body.clone())
                                         .on_change(move |text: &str| {
@@ -6431,7 +6529,7 @@ fn api_identity(ctx: Ctx, id: Id) -> AnyElement {
                     input()
                         .flex_1()
                         .h(px(32.0))
-                        .text_size(px(20.0))
+                        .text_size(px(ui::font(20.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink())
                         .placeholder("接口名称")
@@ -6458,11 +6556,11 @@ fn api_identity(ctx: Ctx, id: Id) -> AnyElement {
                 .h(px(56.0))
                 .px(px(8.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(ui::tok("muted"))
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .text_color(ui::ink())
                 .placeholder("描述接口用途、参数与返回值…")
                 .placeholder_color(ui::muted().light)
@@ -6539,13 +6637,13 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
             .px(px(11.0))
             .flex_row()
             .items_center()
-            .rounded(px(7.0))
+            .rounded(px(ui::round(7.0)))
             .bg(ui::tok("method-patch").opacity(0.12))
             .border(px(1.0))
             .border_color(ui::tok("method-patch").opacity(0.20))
             .child(
                 text("WS")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .font_weight(FontWeight::BOLD)
                     .text_color(ui::tok("method-patch")),
             )
@@ -6560,11 +6658,11 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
                     .flex_1()
                     .h(px(36.0))
                     .px(px(10.0))
-                    .rounded(px(7.0))
+                    .rounded(px(ui::round(7.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::tok("input"))
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .font_family(ui::mono())
                     .text_color(ui::ink())
                     .placeholder("ws://localhost:8080/ws")
@@ -6616,7 +6714,7 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
                     .flex_row()
                     .items_center()
                     .gap(px(5.0))
-                    .rounded(px(7.0))
+                    .rounded(px(ui::round(7.0)))
                     .bg(ui::tok("muted"))
                     .border(px(1.0))
                     .border_color(ui::line())
@@ -6630,7 +6728,7 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
                     .child(
                         view().max_w(px(prefix_width)).child(
                             text(prefix_display)
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .font_family(ui::mono())
                                 .text_color(ui::muted()),
                         ),
@@ -6642,11 +6740,11 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
                     .flex_1()
                     .h(px(36.0))
                     .px(px(10.0))
-                    .rounded(px(7.0))
+                    .rounded(px(ui::round(7.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::tok("input"))
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .font_family(ui::mono())
                     .text_color(ui::ink())
                     .placeholder("/users")
@@ -6713,11 +6811,11 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
                     .flex_1()
                     .h(px(36.0))
                     .px(px(10.0))
-                    .rounded(px(7.0))
+                    .rounded(px(ui::round(7.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::tok("input"))
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .font_family(ui::mono())
                     .text_color(ui::ink())
                     .placeholder("/users")
@@ -6850,7 +6948,7 @@ fn api_mode_bar(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                 ))
                 .child(
                     text(mode.label())
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .font_weight(if selected {
                             FontWeight::SEMIBOLD
                         } else {
@@ -6863,9 +6961,9 @@ fn api_mode_bar(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                         text(count.to_string())
                             .px(px(5.0))
                             .py(px(1.0))
-                            .rounded(px(8.0))
+                            .rounded(px(ui::round(8.0)))
                             .bg(ui::primary().opacity(0.10))
-                            .text_size(px(9.5))
+                            .text_size(px(ui::font(9.5)))
                             .text_color(ui::primary()),
                     )
                 }),
@@ -6901,7 +6999,7 @@ fn method_select(ctx: Ctx, id: Id, method: &str) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .bg(color.opacity(0.12))
                 .border(px(1.0))
                 .border_color(color.opacity(0.20))
@@ -6913,7 +7011,7 @@ fn method_select(ctx: Ctx, id: Id, method: &str) -> impl IntoElement {
                 })
                 .child(
                     text(current.clone())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(color),
                 )
@@ -6943,7 +7041,7 @@ fn method_menu(ctx: Ctx, id: Id, anchor: &ElementRef, current: &str) -> AnyEleme
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     color.opacity(0.10)
                 } else {
@@ -6963,7 +7061,7 @@ fn method_menu(ctx: Ctx, id: Id, anchor: &ElementRef, current: &str) -> AnyEleme
                 .child(
                     text(method)
                         .flex_1()
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(color),
                 )
@@ -6992,7 +7090,7 @@ fn env_switcher(ctx: Ctx) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .border(px(1.0))
                 .border_color(ui::line())
                 .bg(ui::card())
@@ -7003,7 +7101,11 @@ fn env_switcher(ctx: Ctx) -> impl IntoElement {
                     ctx.bump();
                 })
                 .child(ui::icon(icons::Globe, 12.0, ui::primary()))
-                .child(text(name).text_size(px(11.5)).text_color(ui::ink()))
+                .child(
+                    text(name)
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(ui::ink()),
+                )
                 .child(ui::icon(icons::ChevronDown, 10.0, ui::muted())),
         )
         .child(when(
@@ -7074,7 +7176,7 @@ fn prefix_env_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
                 .py(px(6.0))
                 .flex_col()
                 .gap(px(2.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.08)
                 } else {
@@ -7099,7 +7201,7 @@ fn prefix_env_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
                         .child(
                             text(name)
                                 .flex_1()
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -7117,7 +7219,7 @@ fn prefix_env_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
                     } else {
                         base
                     })
-                    .text_size(px(10.0))
+                    .text_size(px(ui::font(10.0)))
                     .font_family(ui::mono())
                     .text_color(ui::muted()),
                 ),
@@ -7143,7 +7245,7 @@ fn dropdown_panel(anchor: &ElementRef, align: Align, width: f32, content: View) 
         .offset(px(6.0))
         .w(px(width))
         .p(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -7159,7 +7261,7 @@ fn menu_row(label: impl Into<SharedString>, selected: bool, on_press: impl Fn() 
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .rounded(px(5.0))
+        .rounded(px(ui::round(5.0)))
         .bg(if selected {
             ui::primary().opacity(0.08)
         } else {
@@ -7170,7 +7272,7 @@ fn menu_row(label: impl Into<SharedString>, selected: bool, on_press: impl Fn() 
         .child(
             text(label.into())
                 .flex_1()
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .text_color(if selected { ui::primary() } else { ui::ink() }),
         )
         .when(selected, |v| {
@@ -7253,7 +7355,7 @@ fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                 })
                 .child(
                     text(label)
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .font_weight(if selected {
                             FontWeight::SEMIBOLD
                         } else {
@@ -7264,7 +7366,7 @@ fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                 .when(count > 0, |v| {
                     v.child(
                         text(count.to_string())
-                            .text_size(px(9.5))
+                            .text_size(px(ui::font(9.5)))
                             .text_color(ui::muted()),
                     )
                 }),
@@ -7274,7 +7376,7 @@ fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
     if window().width.0 >= 820.0 {
         row = row.child(
             text(format!("{} ms 超时", api.timeout_ms))
-                .text_size(px(10.5))
+                .text_size(px(ui::font(10.5)))
                 .text_color(ui::muted()),
         );
     }
@@ -7325,7 +7427,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                         view()
                             .w(px(14.0))
                             .h(px(14.0))
-                            .rounded(px(4.0))
+                            .rounded(px(ui::round(4.0)))
                             .items_center()
                             .justify_center()
                             .bg(if enabled {
@@ -7364,11 +7466,11 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .w(px(190.0))
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
                         .value(key)
                         .on_change(move |text: &str| {
@@ -7394,11 +7496,11 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .h(px(30.0))
                         .pl(px(8.0))
                         .pr(px(30.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
                         .placeholder("值，可写 {{变量}}")
                         .placeholder_color(ui::muted().light)
@@ -7420,11 +7522,11 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .w(px(150.0))
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(ui::muted())
                         .value(desc)
                         .on_change(move |text: &str| {
@@ -7464,7 +7566,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -7479,7 +7581,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加一行")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -7506,7 +7608,7 @@ fn request_body(ctx: Ctx, id: Id) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.12)
                 } else {
@@ -7549,7 +7651,7 @@ fn request_body(ctx: Ctx, id: Id) -> AnyElement {
                 })
                 .child(
                     text(kind.label())
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .text_color(if selected { ui::primary() } else { ui::muted() }),
                 ),
         );
@@ -7624,11 +7726,11 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .w(px(176.0))
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("参数名")
@@ -7668,11 +7770,11 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .h(px(30.0))
                         .pl(px(8.0))
                         .pr(px(30.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("示例值，可写 {{变量}}")
@@ -7694,11 +7796,11 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .w(px(160.0))
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(ui::muted())
                         .placeholder("说明")
                         .placeholder_color(ui::muted().light)
@@ -7738,7 +7840,7 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -7752,7 +7854,7 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加参数")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -7775,7 +7877,7 @@ fn required_checkbox(ctx: Ctx, checked: bool, toggle: impl Fn() + 'static) -> Vi
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(4.0))
+        .rounded(px(ui::round(4.0)))
         .bg(if checked {
             ui::primary()
         } else {
@@ -7811,7 +7913,7 @@ fn file_value_cell(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>, value: Str
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .rounded(px(5.0))
+        .rounded(px(ui::round(5.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -7822,13 +7924,17 @@ fn file_value_cell(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>, value: Str
                 .flex_row()
                 .items_center()
                 .gap(px(3.0))
-                .rounded(px(4.0))
+                .rounded(px(ui::round(4.0)))
                 .border(px(1.0))
                 .border_color(ui::primary().opacity(0.35))
                 .hover(|s| s.bg(ui::primary().opacity(0.08)))
                 .on_press(move || pick_value_file(ctx, id, area, path.clone()))
                 .child(ui::icon(icons::File, 10.0, ui::primary()))
-                .child(text("Upload").text_size(px(10.5)).text_color(ui::primary())),
+                .child(
+                    text("Upload")
+                        .text_size(px(ui::font(10.5)))
+                        .text_color(ui::primary()),
+                ),
         )
         .child(
             text(if picked {
@@ -7838,7 +7944,7 @@ fn file_value_cell(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>, value: Str
             })
             .flex_1()
             .number_of_lines(1)
-            .text_size(px(11.0))
+            .text_size(px(ui::font(11.0)))
             .font_family(ui::mono())
             .text_color(if picked { ui::ink() } else { ui::muted() }),
         )
@@ -7849,7 +7955,7 @@ fn file_value_cell(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>, value: Str
                     .h(px(18.0))
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.0))
+                    .rounded(px(ui::round(4.0)))
                     .hover(|s| s.bg(ui::tok("muted")))
                     .on_press(move || {
                         ctx.state.with(|s| {
@@ -7949,7 +8055,7 @@ fn body_value_cell(ctx: Ctx, id: Id, path: Vec<usize>, row: &KvRow) -> AnyElemen
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::tok("muted"))
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -7962,18 +8068,22 @@ fn body_value_cell(ctx: Ctx, id: Id, path: Vec<usize>, row: &KvRow) -> AnyElemen
                     11.0,
                     ui::muted(),
                 ))
-                .child(text(label).text_size(px(11.0)).text_color(ui::muted()))
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::muted()),
+                )
                 .into_element()
         }
         _ => input()
             .flex_1()
             .h(px(28.0))
             .px(px(7.0))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .bg(ui::card())
             .border(px(1.0))
             .border_color(ui::line())
-            .text_size(px(11.5))
+            .text_size(px(ui::font(11.5)))
             .font_family(ui::mono())
             .text_color(ui::ink())
             .placeholder(if kind == "引用模型" {
@@ -8048,7 +8158,7 @@ fn body_row_view(
     line = line.child(if array_child {
         view().w(px(188.0)).child(
             text(format!("[{index}]"))
-                .text_size(px(11.0))
+                .text_size(px(ui::font(11.0)))
                 .font_family(ui::mono())
                 .text_color(ui::muted()),
         )
@@ -8057,11 +8167,11 @@ fn body_row_view(
             input()
                 .h(px(28.0))
                 .px(px(7.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .font_family(ui::mono())
                 .text_color(ui::ink())
                 .placeholder("参数名")
@@ -8101,11 +8211,11 @@ fn body_row_view(
             input()
                 .h(px(28.0))
                 .px(px(7.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .text_color(ui::ink())
                 .placeholder("说明")
                 .placeholder_color(ui::muted().light)
@@ -8127,7 +8237,7 @@ fn body_row_view(
             .w(px(24.0))
             .items_center()
             .justify_center()
-            .rounded(px(4.0))
+            .rounded(px(ui::round(4.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -8172,7 +8282,7 @@ fn body_row_view(
                         .flex_row()
                         .items_center()
                         .gap(px(5.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .on_press(move || {
                             ctx.state.with(|s| {
@@ -8188,7 +8298,7 @@ fn body_row_view(
                         .child(ui::icon(icons::Plus, 11.0, ui::primary()))
                         .child(
                             text(add_label)
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .text_color(ui::primary()),
                         ),
                 ),
@@ -8217,7 +8327,7 @@ fn body_form_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
             .child(
                 text("说明")
                     .flex_1()
-                    .text_size(px(9.5))
+                    .text_size(px(ui::font(9.5)))
                     .text_color(ui::muted()),
             )
             .child(view().w(px(24.0))),
@@ -8232,7 +8342,7 @@ fn body_form_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -8246,7 +8356,7 @@ fn body_form_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加参数")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -8260,7 +8370,7 @@ fn body_form_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
         .gap(px(4.0))
         .child(
             view()
-                .rounded(px(8.0))
+                .rounded(px(ui::round(8.0)))
                 .border(px(1.0))
                 .border_color(ui::line())
                 .bg(ui::card())
@@ -8313,11 +8423,11 @@ fn body_raw_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
                 .pl(px(10.0))
                 .pr(px(34.0))
                 .py(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(12.5))
+                .text_size(px(ui::font(12.5)))
                 .font_family(ui::mono())
                 .text_color(ui::ink())
                 .placeholder(placeholder)
@@ -8352,7 +8462,7 @@ fn request_auth(ctx: Ctx, id: Id) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.12)
                 } else {
@@ -8367,11 +8477,11 @@ fn request_auth(ctx: Ctx, id: Id) -> AnyElement {
                     });
                     ctx.bump();
                 })
-                .child(text(label).text_size(px(11.0)).text_color(if selected {
-                    ui::primary()
-                } else {
-                    ui::muted()
-                })),
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                ),
         );
     }
     let mut body = view().flex_col().gap(px(10.0)).child(row);
@@ -8414,11 +8524,11 @@ fn field_input(ctx: Ctx, id: Id, label: &'static str, field: AuthField, secret: 
             input()
                 .h(px(32.0))
                 .px(px(9.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(12.5))
+                .text_size(px(ui::font(12.5)))
                 .text_color(ui::ink())
                 .masked(secret)
                 .value(move || {
@@ -8465,7 +8575,7 @@ fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .bg(ui::tok("muted"))
             .child(view().w(px(190.0)).child(ui::caption("校验方式")))
             .child(view().w(px(220.0)).child(ui::caption("目标 / 值")))
@@ -8489,7 +8599,7 @@ fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .bg(ui::card())
             .border(px(1.0))
             .border_color(if open { ui::primary() } else { ui::line() })
@@ -8503,14 +8613,14 @@ fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
             .child(
                 text(kind.label())
                     .flex_1()
-                    .text_size(px(11.5))
+                    .text_size(px(ui::font(11.5)))
                     .text_color(ui::ink()),
             )
             .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()));
         list = list.child(
             view()
                 .p(px(7.0))
-                .rounded(px(8.0))
+                .rounded(px(ui::round(8.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -8527,11 +8637,11 @@ fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
                                 .w(px(220.0))
                                 .h(px(30.0))
                                 .px(px(8.0))
-                                .rounded(px(5.0))
+                                .rounded(px(ui::round(5.0)))
                                 .bg(ui::card())
                                 .border(px(1.0))
                                 .border_color(ui::line())
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .text_color(ui::ink())
                                 .placeholder(kind.hint())
                                 .value(target)
@@ -8551,11 +8661,11 @@ fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
                                 .flex_1()
                                 .h(px(30.0))
                                 .px(px(8.0))
-                                .rounded(px(5.0))
+                                .rounded(px(ui::round(5.0)))
                                 .bg(ui::card())
                                 .border(px(1.0))
                                 .border_color(ui::line())
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .text_color(ui::ink())
                                 .value(expected)
                                 .on_change(move |text: &str| {
@@ -8604,7 +8714,7 @@ fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -8619,7 +8729,7 @@ fn request_tests(ctx: Ctx, id: Id) -> AnyElement {
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加断言")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -8765,6 +8875,7 @@ fn md_runs(line: &str) -> Vec<(String, MdRun)> {
 
 /// One formatted line, with nested text spans for its runs.
 fn md_text(line: &str, size: f32, color: AdaptiveColor) -> Text {
+    let size = ui::font(size);
     let runs = md_runs(line);
     let mut out = text("")
         .text_size(px(size))
@@ -8830,14 +8941,14 @@ fn markdown_blocks(markdown: &str) -> Vec<AnyElement> {
                 view()
                     .w_full()
                     .p(px(10.0))
-                    .rounded(px(7.0))
+                    .rounded(px(ui::round(7.0)))
                     .bg(ui::tok("muted"))
                     .border(px(1.0))
                     .border_color(ui::line())
                     .child(
                         text(code)
                             .font_family(ui::mono())
-                            .text_size(px(12.0))
+                            .text_size(px(ui::font(12.0)))
                             .line_height(px(18.0))
                             .text_color(ui::ink()),
                     )
@@ -8897,7 +9008,11 @@ fn markdown_blocks(markdown: &str) -> Vec<AnyElement> {
                     .flex_row()
                     .items_start()
                     .gap(px(7.0))
-                    .child(text("•").text_size(px(12.5)).text_color(ui::primary()))
+                    .child(
+                        text("•")
+                            .text_size(px(ui::font(12.5)))
+                            .text_color(ui::primary()),
+                    )
                     .child(md_text(item, 12.5, ui::ink()).flex_1().min_w(px(0.0)))
                     .into_element(),
             );
@@ -8919,7 +9034,7 @@ fn markdown_blocks(markdown: &str) -> Vec<AnyElement> {
                     .gap(px(7.0))
                     .child(
                         text(format!("{number}."))
-                            .text_size(px(12.0))
+                            .text_size(px(ui::font(12.0)))
                             .text_color(ui::muted()),
                     )
                     .child(md_text(item, 12.5, ui::ink()).flex_1().min_w(px(0.0)))
@@ -8991,7 +9106,7 @@ fn response_definition_editor(ctx: Ctx, id: Id) -> AnyElement {
                     .gap(px(3.0))
                     .child(
                         text("返回响应")
-                            .text_size(px(17.0))
+                            .text_size(px(ui::font(17.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ui::ink()),
                     )
@@ -9041,7 +9156,7 @@ fn response_definition_editor(ctx: Ctx, id: Id) -> AnyElement {
         col = col.child(
             view()
                 .p(px(16.0))
-                .rounded(px(9.0))
+                .rounded(px(ui::round(9.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -9049,7 +9164,7 @@ fn response_definition_editor(ctx: Ctx, id: Id) -> AnyElement {
                 .gap(px(6.0))
                 .child(
                     text("还没有定义返回响应")
-                        .text_size(px(13.0))
+                        .text_size(px(ui::font(13.0)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::ink()),
                 )
@@ -9086,7 +9201,7 @@ fn response_card(
         body.clone()
     };
     let mut card = view()
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -9107,9 +9222,9 @@ fn response_card(
                     input()
                         .h(px(28.0))
                         .px(px(7.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::tok("muted"))
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .font_family(ui::mono())
                         .text_color(ui::tok("success"))
@@ -9133,11 +9248,11 @@ fn response_card(
                     .w(px(190.0))
                     .h(px(28.0))
                     .px(px(7.0))
-                    .rounded(px(5.0))
+                    .rounded(px(ui::round(5.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::ink())
                     .placeholder("响应名称")
                     .value(move || name.clone())
@@ -9157,11 +9272,11 @@ fn response_card(
                     .w(px(210.0))
                     .h(px(28.0))
                     .px(px(7.0))
-                    .rounded(px(5.0))
+                    .rounded(px(ui::round(5.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(11.5))
+                    .text_size(px(ui::font(11.5)))
                     .font_family(ui::mono())
                     .text_color(ui::muted())
                     .placeholder("application/json")
@@ -9207,7 +9322,7 @@ fn response_card(
             .child(ui::icon(icons::Layers, 12.0, ui::primary()))
             .child(
                 text("根节点")
-                    .text_size(px(11.5))
+                    .text_size(px(ui::font(11.5)))
                     .font_family(ui::mono())
                     .text_color(ui::ink()),
             )
@@ -9252,7 +9367,7 @@ fn response_card(
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(6.0))
+            .rounded(px(ui::round(6.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -9268,7 +9383,7 @@ fn response_card(
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加字段")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -9319,43 +9434,42 @@ fn response_card(
         } else {
             example.name.clone()
         };
-        example_tabs = example_tabs.child(
-            view()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if selected_here {
-                    ui::primary().opacity(0.12)
-                } else {
-                    ui::tok("muted")
-                })
-                .on_press(move || {
-                    ctx.state.with(|s| {
-                        if let Some(a) = s.ws.api_mut(id) {
-                            if let Some(r) = a.responses.get_mut(response_index) {
-                                r.selected_example = example_index;
-                                s.touch();
+        example_tabs =
+            example_tabs.child(
+                view()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(ui::round(5.0)))
+                    .bg(if selected_here {
+                        ui::primary().opacity(0.12)
+                    } else {
+                        ui::tok("muted")
+                    })
+                    .on_press(move || {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    r.selected_example = example_index;
+                                    s.touch();
+                                }
                             }
-                        }
-                    });
-                    ctx.bump();
-                })
-                .child(
-                    text(label)
-                        .text_size(px(11.0))
-                        .text_color(if selected_here {
+                        });
+                        ctx.bump();
+                    })
+                    .child(text(label).text_size(px(ui::font(11.0))).text_color(
+                        if selected_here {
                             ui::primary()
                         } else {
                             ui::muted()
-                        }),
-                ),
-        );
+                        },
+                    )),
+            );
     }
     example_tabs = example_tabs.child(
         view()
             .px(px(7.0))
             .py(px(3.0))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -9377,7 +9491,7 @@ fn response_card(
             })
             .child(
                 text("+ 新建示例")
-                    .text_size(px(11.0))
+                    .text_size(px(ui::font(11.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -9409,11 +9523,11 @@ fn response_card(
                             .w(px(200.0))
                             .h(px(28.0))
                             .px(px(7.0))
-                            .rounded(px(5.0))
+                            .rounded(px(ui::round(5.0)))
                             .bg(ui::card())
                             .border(px(1.0))
                             .border_color(ui::line())
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::ink())
                             .placeholder("示例名称")
                             .value(move || selected_name.clone())
@@ -9475,7 +9589,7 @@ fn response_card(
                 view()
                     .w_full()
                     .h(px(190.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .border(px(1.0))
                     .border_color(ui::line())
                     .bg(ui::tok("muted"))
@@ -9511,7 +9625,7 @@ fn response_card(
         example_section = example_section.child(
             view()
                 .p(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(ui::tok("muted"))
                 .child(ui::hint(
                     "还没有示例数据。新建一组，或点“使用当前响应”把调试得到的响应存进来。",
@@ -9574,7 +9688,7 @@ fn response_field_row(
     line = line.child(if array_child {
         view().w(px(176.0)).child(
             text(format!("[{index}]"))
-                .text_size(px(11.0))
+                .text_size(px(ui::font(11.0)))
                 .font_family(ui::mono())
                 .text_color(ui::muted()),
         )
@@ -9583,11 +9697,11 @@ fn response_field_row(
             input()
                 .h(px(28.0))
                 .px(px(7.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .font_family(ui::mono())
                 .text_color(ui::ink())
                 .placeholder("字段名")
@@ -9624,11 +9738,11 @@ fn response_field_row(
             input()
                 .h(px(28.0))
                 .px(px(7.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .font_family(ui::mono())
                 .text_color(ui::ink())
                 .placeholder("示例值")
@@ -9654,11 +9768,11 @@ fn response_field_row(
             input()
                 .h(px(28.0))
                 .px(px(7.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .text_color(ui::muted())
                 .placeholder("说明")
                 .placeholder_color(ui::muted().light)
@@ -9682,7 +9796,7 @@ fn response_field_row(
             .w(px(24.0))
             .items_center()
             .justify_center()
-            .rounded(px(4.0))
+            .rounded(px(ui::round(4.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -9730,7 +9844,7 @@ fn response_field_row(
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .on_press(move || {
                             ctx.state.with(|s| {
@@ -9750,7 +9864,7 @@ fn response_field_row(
                         .child(ui::icon(icons::Plus, 10.0, ui::primary()))
                         .child(
                             text(add_label)
-                                .text_size(px(10.5))
+                                .text_size(px(ui::font(10.5)))
                                 .text_color(ui::primary()),
                         ),
                 ),
@@ -9869,7 +9983,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                         text(api.name.clone())
                             .flex_1()
                             .number_of_lines(1)
-                            .text_size(px(24.0))
+                            .text_size(px(ui::font(24.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ui::ink()),
                     )
@@ -9893,7 +10007,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                     .child(ui::method_tag(&api.method))
                     .child(
                         text(path_display)
-                            .text_size(px(13.0))
+                            .text_size(px(ui::font(13.0)))
                             .font_family(ui::mono())
                             .text_color(ui::ink()),
                     )
@@ -10098,20 +10212,22 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                     .child(
                         view().flex_1().pl(px(depth as f32 * 16.0)).child(
                             text(name)
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .font_family(ui::mono())
                                 .text_color(ui::ink()),
                         ),
                     )
                     .child(
-                        view()
-                            .w(px(92.0))
-                            .child(text(kind).text_size(px(11.0)).text_color(ui::primary())),
+                        view().w(px(92.0)).child(
+                            text(kind)
+                                .text_size(px(ui::font(11.0)))
+                                .text_color(ui::primary()),
+                        ),
                     )
                     .child(
                         view().w(px(54.0)).child(
                             text(if required { "是" } else { "否" })
-                                .text_size(px(11.0))
+                                .text_size(px(ui::font(11.0)))
                                 .text_color(ui::muted()),
                         ),
                     )
@@ -10123,7 +10239,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                                 example
                             })
                             .number_of_lines(1)
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .font_family(ui::mono())
                             .text_color(ui::muted()),
                         ),
@@ -10136,14 +10252,14 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                                 description
                             })
                             .number_of_lines(1)
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .text_color(ui::muted()),
                         ),
                     ),
             );
         }
         view()
-            .rounded(px(7.0))
+            .rounded(px(ui::round(7.0)))
             .border(px(1.0))
             .border_color(ui::line())
             .child(table)
@@ -10154,7 +10270,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
         json_view(&api.body).into_element()
     } else {
         text(api.body.clone())
-            .text_size(px(12.0))
+            .text_size(px(ui::font(12.0)))
             .font_family(ui::mono())
             .text_color(ui::ink())
             .into_element()
@@ -10162,7 +10278,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
 
     col = col.child(
         view()
-            .rounded(px(10.0))
+            .rounded(px(ui::round(10.0)))
             .bg(ui::card())
             .border(px(1.0))
             .border_color(ui::line())
@@ -10178,7 +10294,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                     .border_b_color(ui::line())
                     .child(
                         text("请求体")
-                            .text_size(px(12.5))
+                            .text_size(px(ui::font(12.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::ink()),
                     )
@@ -10214,7 +10330,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                 .child(ui::icon(icons::Layers, 12.0, ui::primary()))
                 .child(
                     text("根节点")
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink()),
                 )
@@ -10254,20 +10370,22 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                     .child(
                         view().flex_1().pl(px(depth as f32 * 16.0)).child(
                             text(name)
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .font_family(ui::mono())
                                 .text_color(ui::ink()),
                         ),
                     )
                     .child(
-                        view()
-                            .w(px(82.0))
-                            .child(text(kind).text_size(px(11.0)).text_color(ui::primary())),
+                        view().w(px(82.0)).child(
+                            text(kind)
+                                .text_size(px(ui::font(11.0)))
+                                .text_color(ui::primary()),
+                        ),
                     )
                     .child(
                         view().w(px(54.0)).child(
                             text(if required { "是" } else { "否" })
-                                .text_size(px(11.0))
+                                .text_size(px(ui::font(11.0)))
                                 .text_color(ui::muted()),
                         ),
                     )
@@ -10279,7 +10397,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                                 example
                             })
                             .number_of_lines(1)
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .font_family(ui::mono())
                             .text_color(ui::muted()),
                         ),
@@ -10292,7 +10410,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                                 description
                             })
                             .number_of_lines(1)
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .text_color(ui::muted()),
                         ),
                     ),
@@ -10312,7 +10430,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                     view()
                         .px(px(8.0))
                         .py(px(2.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(if selected_here {
                             ui::primary().opacity(0.12)
                         } else {
@@ -10329,15 +10447,13 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                             });
                             ctx.bump();
                         })
-                        .child(
-                            text(label)
-                                .text_size(px(10.5))
-                                .text_color(if selected_here {
-                                    ui::primary()
-                                } else {
-                                    ui::muted()
-                                }),
-                        ),
+                        .child(text(label).text_size(px(ui::font(10.5))).text_color(
+                            if selected_here {
+                                ui::primary()
+                            } else {
+                                ui::muted()
+                            },
+                        )),
                 );
             }
         }
@@ -10347,7 +10463,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
         }
         col = col.child(
             view()
-                .rounded(px(10.0))
+                .rounded(px(ui::round(10.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -10363,7 +10479,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                         .border_b_color(ui::line())
                         .child(
                             text("返回响应")
-                                .text_size(px(12.5))
+                                .text_size(px(ui::font(12.5)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui::ink()),
                         )
@@ -10377,7 +10493,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                         ))
                         .child(
                             text(response_name)
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .text_color(ui::muted()),
                         )
                         .child(ui::badge(content_type, ui::muted()))
@@ -10406,7 +10522,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                         )
                         .child(
                             view()
-                                .rounded(px(7.0))
+                                .rounded(px(ui::round(7.0)))
                                 .border(px(1.0))
                                 .border_color(ui::line())
                                 .child(field_rows),
@@ -10432,7 +10548,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                             json_view(&body).into_element()
                         } else {
                             text(body)
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .font_family(ui::mono())
                                 .text_color(ui::ink())
                                 .into_element()
@@ -10452,19 +10568,19 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                     .child(ui::dot(ui::primary()))
                     .child(
                         text(assertion.kind.label())
-                            .text_size(px(12.0))
+                            .text_size(px(ui::font(12.0)))
                             .text_color(ui::ink()),
                     )
                     .child(
                         text(format!("期望：{}", assertion.expected))
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .text_color(ui::muted()),
                     ),
             );
         }
         col = col.child(
             view()
-                .rounded(px(10.0))
+                .rounded(px(ui::round(10.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -10483,10 +10599,14 @@ fn doc_meta_item(label: &'static str, value: String) -> View {
     view()
         .flex_col()
         .gap(px(2.0))
-        .child(text(label).text_size(px(10.5)).text_color(ui::muted()))
+        .child(
+            text(label)
+                .text_size(px(ui::font(10.5)))
+                .text_color(ui::muted()),
+        )
         .child(
             text(value)
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ui::ink()),
         )
@@ -10494,7 +10614,7 @@ fn doc_meta_item(label: &'static str, value: String) -> View {
 
 fn doc_section_heading(label: &'static str) -> Text {
     text(label)
-        .text_size(px(14.0))
+        .text_size(px(ui::font(14.0)))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ui::ink())
 }
@@ -10521,7 +10641,7 @@ fn plain_table(
         head = head.child(cell.child(ui::caption(*label)));
     }
     let mut card = view()
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -10550,7 +10670,7 @@ fn plain_table(
                     line = line.child(
                         cell.child(
                             text(value)
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .font_family(ui::mono())
                                 .text_color(ui::primary())
                                 .hover(|s| s.opacity(0.75))
@@ -10560,13 +10680,13 @@ fn plain_table(
                         ),
                     );
                 } else {
-                    line = line.child(cell.child(
-                        text(value).text_size(px(11.5)).text_color(if index == 0 {
-                            ui::ink()
-                        } else {
-                            ui::muted()
-                        }),
-                    ));
+                    line = line.child(
+                        cell.child(
+                            text(value)
+                                .text_size(px(ui::font(11.5)))
+                                .text_color(if index == 0 { ui::ink() } else { ui::muted() }),
+                        ),
+                    );
                 }
             }
             card = card.child(line);
@@ -10599,7 +10719,7 @@ fn doc_table(
         head = head.child(cell.child(ui::caption(*label)));
     }
     let mut card = view()
-        .rounded(px(10.0))
+        .rounded(px(ui::round(10.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -10615,7 +10735,7 @@ fn doc_table(
                 .border_b_color(ui::line())
                 .child(
                     text(title)
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::ink()),
                 )
@@ -10642,13 +10762,13 @@ fn doc_table(
                     Some(width) => view().w(px(*width)),
                     None => view().flex_1(),
                 };
-                line = line.child(cell.child(
-                    text(value).text_size(px(11.5)).text_color(if index == 0 {
-                        ui::ink()
-                    } else {
-                        ui::muted()
-                    }),
-                ));
+                line = line.child(
+                    cell.child(
+                        text(value)
+                            .text_size(px(ui::font(11.5)))
+                            .text_color(if index == 0 { ui::ink() } else { ui::muted() }),
+                    ),
+                );
             }
             card = card.child(line);
         }
@@ -10685,7 +10805,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
                     .gap(px(3.0))
                     .child(
                         text("测试用例")
-                            .text_size(px(18.0))
+                            .text_size(px(ui::font(18.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ui::ink()),
                     )
@@ -10739,7 +10859,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
@@ -10757,7 +10877,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
                 })
                 .child(
                     text(label.to_string())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_weight(if selected_group {
                             FontWeight::MEDIUM
                         } else {
@@ -10771,7 +10891,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
                 )
                 .child(
                     text(count.to_string())
-                        .text_size(px(10.0))
+                        .text_size(px(ui::font(10.0)))
                         .text_color(ui::muted()),
                 ),
         );
@@ -10796,7 +10916,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
         col = col.child(
             view()
                 .p(px(28.0))
-                .rounded(px(10.0))
+                .rounded(px(ui::round(10.0)))
                 .border(px(1.0))
                 .border_color(ui::line())
                 .bg(ui::card())
@@ -10811,7 +10931,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
                     } else {
                         "这个分组还没有用例"
                     })
-                    .text_size(px(13.0))
+                    .text_size(px(ui::font(13.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ui::ink()),
                 )
@@ -10828,7 +10948,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
         let open = selected == Some(case.id);
         let case_id = case.id;
         let card = view()
-            .rounded(px(9.0))
+            .rounded(px(ui::round(9.0)))
             .bg(ui::card())
             .border(px(1.0))
             .border_color(if open {
@@ -10860,7 +10980,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
                                     .gap(px(5.0))
                                     .child(
                                         text(case.name.clone())
-                                            .text_size(px(12.5))
+                                            .text_size(px(ui::font(12.5)))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ui::ink()),
                                     )
@@ -10868,7 +10988,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
                             )
                             .child(
                                 text(format!("{}  {}", api.method, api.url))
-                                    .text_size(px(10.5))
+                                    .text_size(px(ui::font(10.5)))
                                     .text_color(ui::muted())
                                     .font_family(ui::mono()),
                             ),
@@ -10892,7 +11012,7 @@ fn render_api_cases(ctx: Ctx, id: Id) -> AnyElement {
                             .w(px(26.0))
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.0))
+                            .rounded(px(ui::round(5.0)))
                             .hover(|s| s.bg(ui::tok("muted")))
                             .on_press(move || {
                                 ctx.selected_case.set(Some(case_id));
@@ -10951,11 +11071,11 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                             input()
                                 .h(px(30.0))
                                 .px(px(9.0))
-                                .rounded(px(6.0))
+                                .rounded(px(ui::round(6.0)))
                                 .bg(ui::card())
                                 .border(px(1.0))
                                 .border_color(ui::line())
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .text_color(ui::ink())
                                 .value(case.name.clone())
                                 .on_change(move |text: &str| {
@@ -10983,7 +11103,7 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                         view()
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(5.0))
+                            .rounded(px(ui::round(5.0)))
                             .bg(if selected {
                                 ui::primary().opacity(0.12)
                             } else {
@@ -11003,11 +11123,11 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                                 });
                                 ctx.bump();
                             })
-                            .child(text(*item).text_size(px(11.0)).text_color(if selected {
-                                ui::primary()
-                            } else {
-                                ui::muted()
-                            }))
+                            .child(
+                                text(*item)
+                                    .text_size(px(ui::font(11.0)))
+                                    .text_color(if selected { ui::primary() } else { ui::muted() }),
+                            )
                     }))
                     .child(ui::hint("用例会出现在对应分组里")),
             )
@@ -11022,11 +11142,11 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                             .px(px(8.0))
                             .flex_row()
                             .items_center()
-                            .rounded(px(6.0))
+                            .rounded(px(ui::round(6.0)))
                             .bg(ui::primary().opacity(0.10))
                             .child(
                                 text(method)
-                                    .text_size(px(11.0))
+                                    .text_size(px(ui::font(11.0)))
                                     .font_weight(FontWeight::BOLD)
                                     .font_family(ui::mono())
                                     .text_color(ui::primary()),
@@ -11044,11 +11164,11 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                                 .h(px(30.0))
                                 .pl(px(9.0))
                                 .pr(px(30.0))
-                                .rounded(px(6.0))
+                                .rounded(px(ui::round(6.0)))
                                 .bg(ui::card())
                                 .border(px(1.0))
                                 .border_color(ui::line())
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .font_family(ui::mono())
                                 .text_color(ui::ink())
                                 .placeholder("{{baseUrl}}/users，留空则用接口地址")
@@ -11092,7 +11212,7 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
     if let Some(response) = &case.last_response {
         body = body.child(
             view()
-                .rounded(px(8.0))
+                .rounded(px(ui::round(8.0)))
                 .bg(ui::tok("muted"))
                 .p(px(10.0))
                 .flex_col()
@@ -11118,7 +11238,7 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                 )
                 .child(
                     text(response.body.clone())
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .font_family(ui::mono())
                         .text_color(ui::ink()),
                 ),
@@ -11172,7 +11292,7 @@ fn case_tabs(ctx: Ctx, _api_id: Id, case: &ApiCase) -> impl IntoElement {
             })
             .child(
                 text(label)
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
@@ -11246,7 +11366,7 @@ fn case_kv_editor(ctx: Ctx, api_id: Id, case_id: Id, target: CaseKv) -> AnyEleme
             .child(
                 text("参数值")
                     .flex_1()
-                    .text_size(px(9.5))
+                    .text_size(px(ui::font(9.5)))
                     .text_color(ui::muted()),
             )
             .child(view().w(px(24.0))),
@@ -11277,11 +11397,11 @@ fn case_kv_editor(ctx: Ctx, api_id: Id, case_id: Id, target: CaseKv) -> AnyEleme
                         .w(px(180.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(ui::ink())
                         .placeholder(key_placeholder)
                         .value(key)
@@ -11310,11 +11430,11 @@ fn case_kv_editor(ctx: Ctx, api_id: Id, case_id: Id, target: CaseKv) -> AnyEleme
                         .h(px(28.0))
                         .pl(px(8.0))
                         .pr(px(28.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder(value_placeholder)
@@ -11358,7 +11478,7 @@ fn case_kv_editor(ctx: Ctx, api_id: Id, case_id: Id, target: CaseKv) -> AnyEleme
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -11375,7 +11495,7 @@ fn case_kv_editor(ctx: Ctx, api_id: Id, case_id: Id, target: CaseKv) -> AnyEleme
             .child(ui::icon(icons::Plus, 11.0, ui::primary()))
             .child(
                 text(add_label)
-                    .text_size(px(11.5))
+                    .text_size(px(ui::font(11.5)))
                     .text_color(ui::primary()),
             ),
     );
@@ -11394,7 +11514,7 @@ fn case_body_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.12)
                 } else {
@@ -11438,7 +11558,7 @@ fn case_body_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                 })
                 .child(
                     text(kind.label())
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .text_color(if selected { ui::primary() } else { ui::muted() }),
                 ),
         );
@@ -11497,11 +11617,11 @@ fn case_body_raw_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                 .pl(px(10.0))
                 .pr(px(34.0))
                 .py(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(12.5))
+                .text_size(px(ui::font(12.5)))
                 .font_family(ui::mono())
                 .text_color(ui::ink())
                 .placeholder(placeholder)
@@ -11536,7 +11656,7 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
             .child(
                 text("参数值")
                     .flex_1()
-                    .text_size(px(9.5))
+                    .text_size(px(ui::font(9.5)))
                     .text_color(ui::muted()),
             )
             .child(column_label("类型", 84.0))
@@ -11569,11 +11689,11 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                         .w(px(170.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(ui::ink())
                         .placeholder("参数名")
                         .value(key)
@@ -11602,11 +11722,11 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                         .h(px(28.0))
                         .pl(px(8.0))
                         .pr(px(28.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder(placeholder)
@@ -11632,7 +11752,7 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                         .h(px(28.0))
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::tok("muted"))
                         .hover(|s| s.bg(ui::primary().opacity(0.10)))
                         .on_press(move || {
@@ -11656,7 +11776,7 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                         })
                         .child(
                             text(kind)
-                                .text_size(px(10.0))
+                                .text_size(px(ui::font(10.0)))
                                 .font_family(ui::mono())
                                 .text_color(ui::muted()),
                         ),
@@ -11684,7 +11804,7 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -11701,7 +11821,7 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
             .child(ui::icon(icons::Plus, 11.0, ui::primary()))
             .child(
                 text("添加参数")
-                    .text_size(px(11.5))
+                    .text_size(px(ui::font(11.5)))
                     .text_color(ui::primary()),
             ),
     );
@@ -11710,7 +11830,7 @@ fn case_body_form_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
         .gap(px(4.0))
         .child(
             view()
-                .rounded(px(8.0))
+                .rounded(px(ui::round(8.0)))
                 .border(px(1.0))
                 .border_color(ui::line())
                 .bg(ui::card())
@@ -11740,7 +11860,7 @@ fn case_auth_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.12)
                 } else {
@@ -11758,11 +11878,11 @@ fn case_auth_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                     });
                     ctx.bump();
                 })
-                .child(text(label).text_size(px(11.0)).text_color(if selected {
-                    ui::primary()
-                } else {
-                    ui::muted()
-                })),
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                ),
         );
     }
     let mut column = view()
@@ -11862,11 +11982,11 @@ fn case_auth_input(
             input()
                 .h(px(28.0))
                 .px(px(8.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .font_family(ui::mono())
                 .text_color(ui::ink())
                 .placeholder(placeholder)
@@ -11917,7 +12037,7 @@ fn open_expectation_drawer(ctx: Ctx, api: &ApiDef, expectation: Option<&MockExpe
 /// The 名称 / 条件 / 创建者 table on the Mock tab. Each row opens the drawer.
 fn mock_expectations_table(ctx: Ctx, api: &ApiDef) -> View {
     let mut card = view()
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -11958,14 +12078,14 @@ fn mock_expectations_table(ctx: Ctx, api: &ApiDef) -> View {
                 .child(
                     view().w(px(180.0)).child(
                         text(expectation.name.clone())
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::ink()),
                     ),
                 )
                 .child(
                     view().flex_1().child(
                         text(expectation.condition_summary())
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .font_family(ui::mono())
                             .text_color(ui::muted()),
                     ),
@@ -12013,7 +12133,7 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
                             view()
                                 .px(px(9.0))
                                 .py(px(4.0))
-                                .rounded(px(6.0))
+                                .rounded(px(ui::round(6.0)))
                                 .bg(if enabled {
                                     ui::tok("success").opacity(0.12)
                                 } else {
@@ -12036,7 +12156,7 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
                                     } else {
                                         "启用 Mock"
                                     })
-                                    .text_size(px(11.5))
+                                    .text_size(px(ui::font(11.5)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if enabled {
                                         ui::tok("success")
@@ -12114,7 +12234,7 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
                 .child(
                     view()
                         .p(px(12.0))
-                        .rounded(px(9.0))
+                        .rounded(px(ui::round(9.0)))
                         .bg(ui::tok("muted"))
                         .child(ui::hint(
                             "启用 Mock 后，打开上方地址即可返回这里的响应；无需启动后端服务。",
@@ -12140,11 +12260,11 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
                                         .w(px(100.0))
                                         .h(px(30.0))
                                         .px(px(8.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(ui::round(5.0)))
                                         .bg(ui::card())
                                         .border(px(1.0))
                                         .border_color(ui::line())
-                                        .text_size(px(12.0))
+                                        .text_size(px(ui::font(12.0)))
                                         .text_color(ui::ink())
                                         .value(move || {
                                             ctx.rev.get();
@@ -12174,11 +12294,11 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
                                         .w(px(100.0))
                                         .h(px(30.0))
                                         .px(px(8.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(ui::round(5.0)))
                                         .bg(ui::card())
                                         .border(px(1.0))
                                         .border_color(ui::line())
-                                        .text_size(px(12.0))
+                                        .text_size(px(ui::font(12.0)))
                                         .text_color(ui::ink())
                                         .value(move || {
                                             ctx.rev.get();
@@ -12226,7 +12346,7 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
                             view()
                                 .w_full()
                                 .h(px(190.0))
-                                .rounded(px(7.0))
+                                .rounded(px(ui::round(7.0)))
                                 .border(px(1.0))
                                 .border_color(ui::line())
                                 .bg(ui::card())
@@ -12294,7 +12414,7 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                 .border_b_color(ui::line())
                 .child(
                     text("响应")
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::ink()),
                 )
@@ -12317,7 +12437,7 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                         Some(resp) => format!("{} ms · {}", resp.time_ms, bytes(resp.size)),
                         None => "点击发送运行这个请求".to_string(),
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(ui::font(10.5)))
                     .text_color(ui::muted()),
                 )
                 .child(view().flex_1())
@@ -12342,7 +12462,7 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                     .bg(ui::tok("destructive").opacity(0.08))
                     .child(
                         text(send_error.clone().unwrap_or_default())
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::tok("destructive")),
                     )
             })
@@ -12374,7 +12494,7 @@ fn response_body(
             view()
                 .px(px(8.0))
                 .py(px(3.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if selected {
                     ui::primary().opacity(0.12)
                 } else {
@@ -12384,11 +12504,11 @@ fn response_body(
                     ctx.response_tab.set(tab);
                     ctx.bump();
                 })
-                .child(text(label).text_size(px(11.5)).text_color(if selected {
-                    ui::primary()
-                } else {
-                    ui::muted()
-                })),
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                ),
         );
     }
     let content = match current {
@@ -12396,14 +12516,14 @@ fn response_body(
             let body_view: AnyElement = match &response {
                 Some(resp) if resp.is_json() => json_view(&resp.body).into_element(),
                 Some(resp) => text(pretty_body(&resp.body))
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .font_family(ui::mono())
                     .text_color(ui::ink())
                     .into_element(),
                 None => text(
                     "还没有响应。\n\n发送请求后，这里会显示状态码、耗时、大小和格式化后的响应体。",
                 )
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .text_color(ui::muted())
                 .into_element(),
             };
@@ -12424,14 +12544,14 @@ fn response_body(
                             .child(
                                 text(key.clone())
                                     .w(px(190.0))
-                                    .text_size(px(11.5))
+                                    .text_size(px(ui::font(11.5)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ui::muted()),
                             )
                             .child(
                                 text(value.clone())
                                     .flex_1()
-                                    .text_size(px(11.5))
+                                    .text_size(px(ui::font(11.5)))
                                     .text_color(ui::ink()),
                             ),
                     );
@@ -12483,12 +12603,12 @@ fn response_body(
                         .child(
                             text(check.label)
                                 .flex_1()
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .text_color(ui::ink()),
                         )
                         .child(
                             text(check.actual)
-                                .text_size(px(11.0))
+                                .text_size(px(ui::font(11.0)))
                                 .text_color(ui::muted()),
                         ),
                 );
@@ -12509,7 +12629,7 @@ fn response_body(
                     .bg(ui::tok("destructive").opacity(0.08))
                     .child(
                         text("有断言未通过，请检查响应")
-                            .text_size(px(10.5))
+                            .text_size(px(ui::font(10.5)))
                             .text_color(ui::tok("destructive")),
                     )
             })
@@ -12548,20 +12668,20 @@ fn render_suite(ctx: Ctx, id: Id) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .rounded(px(7.0))
+                .rounded(px(ui::round(7.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
                 .child(
                     text(format!("{}", index + 1))
-                        .text_size(px(10.5))
+                        .text_size(px(ui::font(10.5)))
                         .text_color(ui::muted()),
                 )
                 .child(ui::method_tag(&api.method))
                 .child(
                     text(api.name.clone())
                         .flex_1()
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .text_color(ui::ink()),
                 )
                 .child(match &step {
@@ -12610,7 +12730,7 @@ fn render_suite(ctx: Ctx, id: Id) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(ui::tok("muted"))
                 .hover(|s| s.bg(ui::tok("accent")))
                 .on_press(move || {
@@ -12627,7 +12747,7 @@ fn render_suite(ctx: Ctx, id: Id) -> AnyElement {
                 .child(
                     text(api.name.clone())
                         .flex_1()
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(ui::ink()),
                 )
                 .child(ui::icon(icons::Plus, 12.0, ui::primary())),
@@ -12651,7 +12771,7 @@ fn render_suite(ctx: Ctx, id: Id) -> AnyElement {
                         .gap(px(8.0))
                         .child(
                             text(suite.name.clone())
-                                .text_size(px(19.0))
+                                .text_size(px(ui::font(19.0)))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(ui::ink()),
                         )
@@ -12727,7 +12847,7 @@ fn run_report_view(report: Option<RunReport>) -> AnyElement {
     let Some(report) = report else {
         return view()
             .p(px(14.0))
-            .rounded(px(8.0))
+            .rounded(px(ui::round(8.0)))
             .bg(ui::tok("muted"))
             .child(ui::hint(
                 "运行一次后，这里会显示每一步的状态、耗时与断言结果。",
@@ -12757,19 +12877,19 @@ fn run_report_view(report: Option<RunReport>) -> AnyElement {
                 .child(
                     text(step.name.clone())
                         .flex_1()
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(ui::ink()),
                 )
                 .child(
                     text(format!("{} ms", step.time_ms))
-                        .text_size(px(10.5))
+                        .text_size(px(ui::font(10.5)))
                         .text_color(ui::muted()),
                 ),
         );
     }
     view()
         .p(px(14.0))
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
         .border_color(ui::line())
@@ -12782,7 +12902,7 @@ fn run_report_view(report: Option<RunReport>) -> AnyElement {
                 .gap(px(8.0))
                 .child(
                     text("运行报告")
-                        .text_size(px(13.0))
+                        .text_size(px(ui::font(13.0)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::ink()),
                 )
@@ -12828,7 +12948,7 @@ fn render_history(ctx: Ctx) -> AnyElement {
                 .child(
                     text(entry.name.clone())
                         .flex_1()
-                        .text_size(px(16.0))
+                        .text_size(px(ui::font(16.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
@@ -12852,7 +12972,7 @@ fn render_history(ctx: Ctx) -> AnyElement {
                 .gap(px(8.0))
                 .child(
                     text(entry.url.clone())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::muted()),
                 )
                 .child(
@@ -12870,7 +12990,7 @@ fn render_history(ctx: Ctx) -> AnyElement {
                                             .unwrap_or_else(|| "没有响应".to_string())
                                     }),
                             )
-                            .text_size(px(12.0))
+                            .text_size(px(ui::font(12.0)))
                             .text_color(ui::ink()),
                         ),
                     ),
@@ -12910,13 +13030,13 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(ui::tok("muted"))
                 .child(ui::icon(icons::Database, 12.0, ui::primary()))
                 .child(
                     text(name.clone())
                         .w(px(150.0))
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(ui::ink()),
                 )
                 .child(ui::hint("/m1/"))
@@ -12927,7 +13047,7 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                         mock_id.clone()
                     })
                     .flex_1()
-                    .text_size(px(11.0))
+                    .text_size(px(ui::font(11.0)))
                     .font_family(ui::mono())
                     .text_color(ui::muted()),
                 )
@@ -12955,7 +13075,7 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .bg(ui::card())
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -12967,12 +13087,12 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                         .gap(px(1.0))
                         .child(
                             text(api.name.clone())
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .text_color(ui::ink()),
                         )
                         .child(
                             text(url.clone())
-                                .text_size(px(10.0))
+                                .text_size(px(ui::font(10.0)))
                                 .font_family(ui::mono())
                                 .text_color(ui::primary())
                                 .hover(|s| s.opacity(0.75))
@@ -13021,19 +13141,19 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(ui::tok("muted"))
                 .child(ui::badge(hit.status.to_string(), ui::tok("success")))
                 .child(
                     text(format!("{} {}", hit.method, hit.path))
                         .flex_1()
-                        .text_size(px(10.5))
+                        .text_size(px(ui::font(10.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink()),
                 )
                 .child(
                     text(hit.at.clone())
-                        .text_size(px(9.5))
+                        .text_size(px(ui::font(9.5)))
                         .text_color(ui::muted()),
                 ),
         );
@@ -13049,7 +13169,7 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                 .gap(px(8.0))
                 .child(
                     text("本地 Mock 服务")
-                        .text_size(px(19.0))
+                        .text_size(px(ui::font(19.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
@@ -13115,7 +13235,7 @@ fn render_mock(ctx: Ctx) -> AnyElement {
         .child(
             view()
                 .p(px(12.0))
-                .rounded(px(8.0))
+                .rounded(px(ui::round(8.0)))
                 .bg(ui::tok("muted"))
                 .flex_col()
                 .gap(px(7.0))
@@ -13126,7 +13246,7 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .gap(px(7.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .bg(ui::card())
                         .on_press({
                             let base = project_base.clone();
@@ -13138,7 +13258,7 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                         .child(
                             text(project_base.clone())
                                 .flex_1()
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .font_family(ui::mono())
                                 .text_color(ui::primary()),
                         )
@@ -13149,17 +13269,21 @@ fn render_mock(ctx: Ctx) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(text("端口").text_size(px(11.0)).text_color(ui::muted()))
+                        .child(
+                            text("端口")
+                                .text_size(px(ui::font(11.0)))
+                                .text_color(ui::muted()),
+                        )
                         .child(
                             input()
                                 .w(px(90.0))
                                 .h(px(28.0))
                                 .px(px(8.0))
-                                .rounded(px(5.0))
+                                .rounded(px(ui::round(5.0)))
                                 .bg(ui::card())
                                 .border(px(1.0))
                                 .border_color(ui::line())
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .text_color(ui::ink())
                                 .value(port.clone())
                                 .on_change(move |text: &str| {
@@ -13214,7 +13338,7 @@ fn render_env(ctx: Ctx) -> AnyElement {
             .gap(px(10.0))
             .child(
                 text("还没有环境")
-                    .text_size(px(18.0))
+                    .text_size(px(ui::font(18.0)))
                     .font_weight(FontWeight::BOLD)
                     .text_color(ui::ink()),
             )
@@ -13267,11 +13391,11 @@ fn render_env(ctx: Ctx) -> AnyElement {
                         .w(px(200.0))
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
                         .value(key)
                         .on_change(move |text: &str| {
@@ -13292,11 +13416,11 @@ fn render_env(ctx: Ctx) -> AnyElement {
                         .flex_1()
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
                         .value(value)
                         .on_change(move |text: &str| {
@@ -13344,7 +13468,7 @@ fn render_env(ctx: Ctx) -> AnyElement {
                 })
                 .child(
                     text(env.name.clone())
-                        .text_size(px(19.0))
+                        .text_size(px(ui::font(19.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
@@ -13387,7 +13511,7 @@ fn render_env(ctx: Ctx) -> AnyElement {
             // it read-only and appends its own path.
             view()
                 .p(px(12.0))
-                .rounded(px(8.0))
+                .rounded(px(ui::round(8.0)))
                 .bg(ui::tok("muted"))
                 .border(px(1.0))
                 .border_color(ui::line())
@@ -13401,7 +13525,7 @@ fn render_env(ctx: Ctx) -> AnyElement {
                         .child(ui::icon(icons::Globe, 13.0, ui::primary()))
                         .child(
                             text("前置 URL")
-                                .text_size(px(12.5))
+                                .text_size(px(ui::font(12.5)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui::ink()),
                         )
@@ -13414,11 +13538,11 @@ fn render_env(ctx: Ctx) -> AnyElement {
                         .h(px(34.0))
                         .w_full()
                         .px(px(9.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::tok("input"))
-                        .text_size(px(12.5))
+                        .text_size(px(ui::font(12.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("https://api.example.com")
@@ -13467,7 +13591,7 @@ fn render_env(ctx: Ctx) -> AnyElement {
                 .child(ui::icon(icons::Plus, 12.0, ui::primary()))
                 .child(
                     text("添加变量")
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::primary()),
                 ),
         )
@@ -13575,7 +13699,7 @@ fn var_picker(ctx: Ctx) -> AnyElement {
             view()
                 .px(px(8.0))
                 .py(px(5.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -13584,7 +13708,7 @@ fn var_picker(ctx: Ctx) -> AnyElement {
                 .child(
                     text(format!("{{{{{}}}}}", row.key))
                         .w(px(190.0))
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::primary()),
                 )
@@ -13592,7 +13716,7 @@ fn var_picker(ctx: Ctx) -> AnyElement {
                     text(value)
                         .flex_1()
                         .number_of_lines(1)
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 ),
@@ -13620,7 +13744,7 @@ fn var_picker(ctx: Ctx) -> AnyElement {
             view()
                 .px(px(8.0))
                 .py(px(5.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -13629,7 +13753,7 @@ fn var_picker(ctx: Ctx) -> AnyElement {
                 .child(
                     text(format!("{{{{{}}}}}", row.key))
                         .w(px(190.0))
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::primary()),
                 )
@@ -13637,7 +13761,7 @@ fn var_picker(ctx: Ctx) -> AnyElement {
                     text(value)
                         .flex_1()
                         .number_of_lines(1)
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 ),
@@ -13705,7 +13829,7 @@ fn var_icon(ctx: Ctx, api: Id, field: VarField, top: f32) -> AnyElement {
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(4.0))
+        .rounded(px(ui::round(4.0)))
         .opacity(0.0)
         .group_hover(|s| s.opacity(1.0))
         .hover(|s| s.bg(ui::tok("muted")))
@@ -13999,6 +14123,17 @@ fn dialog_host(ctx: Ctx) -> impl IntoElement {
             Dialog::Settings => vec![settings_dialog(ctx)],
             Dialog::About => vec![about_dialog(ctx)],
         });
+        // 通用 and 关于 are popups *above* 设置, so they form a second layer
+        // rather than replacing the window. Their close button only clears
+        // this layer.
+        if ctx.dialog.get() == Dialog::Settings {
+            let prefs = ctx.theme_prefs.get();
+            match ctx.settings_popup.get() {
+                Some(SettingsTab::General) => overlays.push(general_settings(ctx, &prefs)),
+                Some(SettingsTab::About) => overlays.push(about_settings(ctx)),
+                _ => {}
+            }
+        }
         // A dialog is drawn in its own overlay layer, so the environment
         // menu has to join that layer to appear above the dialog card.
         if ctx.dialog.get() != Dialog::None {
@@ -14037,7 +14172,7 @@ impl DialogCard {
             .min_w(px(0.0))
             .max_w(px(self.width))
             .p(px(18.0))
-            .rounded(px(12.0))
+            .rounded(px(ui::round(12.0)))
             .bg(ui::card())
             .border(px(1.0))
             .border_color(ui::line())
@@ -14072,6 +14207,398 @@ fn overlay_card(width: f32) -> DialogCard {
 }
 
 fn settings_dialog(ctx: Ctx) -> AnyElement {
+    let prefs = ctx.theme_prefs.get();
+    let narrow = window().width.0 < 760.0;
+    let pane_height = (window().height.0 - 88.0).clamp(360.0, 748.0);
+    // 通用 and 关于 are separate popups layered above this window, not panes
+    // inside it. Keeping the base window on 外观 means closing either popup
+    // reveals 设置 again, so the person can carry on switching themes.
+    let body = appearance_settings(ctx, &prefs);
+    let pane = if narrow {
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .h(px(pane_height))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(settings_nav_item(ctx, SettingsTab::Appearance, "外观"))
+                    .child(settings_nav_item(ctx, SettingsTab::General, "通用"))
+                    .child(settings_nav_item(ctx, SettingsTab::About, "关于")),
+            )
+            .child(body)
+    } else {
+        view()
+            .flex_row()
+            .gap(px(18.0))
+            .h(px(566.0))
+            .child(
+                view()
+                    .w(px(178.0))
+                    .h_full()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(8.0))
+                    .rounded(px(ui::round(10.0)))
+                    .bg(ui::tok("muted"))
+                    .child(
+                        text("设置")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_size(px(ui::font(14.0)))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(settings_nav_caption("偏好设置"))
+                    .child(settings_nav_item(ctx, SettingsTab::Appearance, "外观"))
+                    .child(settings_nav_item(ctx, SettingsTab::General, "通用"))
+                    .child(settings_nav_caption("应用"))
+                    .child(settings_nav_item(ctx, SettingsTab::About, "关于 RustAPI"))
+                    .child(view().flex_1())
+                    .child(
+                        text("RustAPI Studio 1.0")
+                            .px(px(8.0))
+                            .text_size(px(ui::font(10.5)))
+                            .text_color(ui::muted()),
+                    ),
+            )
+            .child(body)
+    };
+    overlay_card(900.0).child(pane).into_element()
+}
+
+fn settings_nav_caption(label: &'static str) -> View {
+    view().px(px(8.0)).py(px(7.0)).child(
+        text(label)
+            .text_size(px(ui::font(10.5)))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ui::muted()),
+    )
+}
+
+fn settings_nav_item(ctx: Ctx, tab: SettingsTab, label: &'static str) -> View {
+    let selected = if tab == SettingsTab::Appearance {
+        ctx.settings_popup.get().is_none()
+    } else {
+        ctx.settings_popup.get() == Some(tab)
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(ui::round(7.0)))
+        .bg(if selected {
+            ui::primary().opacity(0.12)
+        } else {
+            AdaptiveColor::TRANSPARENT
+        })
+        .hover(|s| s.bg(ui::primary().opacity(0.08)))
+        .active(|s| s.opacity(0.7))
+        .on_press(move || {
+            // 外观 is the window itself; the other two are popups that
+            // close back to this window.
+            if tab == SettingsTab::Appearance {
+                ctx.settings_popup.set(None);
+            } else {
+                ctx.settings_popup.set(Some(tab));
+            }
+            ctx.bump();
+        })
+        .child(
+            text(label)
+                .text_size(px(ui::font(12.0)))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { ui::primary() } else { ui::ink() }),
+        )
+}
+
+fn appearance_settings(ctx: Ctx, prefs: &ThemePrefs) -> AnyElement {
+    let workspace = workspace_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "尚未选择工作区".to_string());
+    let workspace_tail = if workspace.chars().count() > 64 {
+        let skip = workspace.chars().count() - 60;
+        format!("…{}", workspace.chars().skip(skip).collect::<String>())
+    } else {
+        workspace.clone()
+    };
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(16.0))
+        .child(dialog_title("外观", "背景、主色、字体大小与界面风格", ctx))
+        .child(settings_block(
+            "背景",
+            "跟随系统时，电脑切换浅色或深色会立即生效",
+            view().flex_row().flex_wrap().gap(px(10.0)).children(vec![
+                appearance_card(
+                    ctx,
+                    "system",
+                    icons::Monitor,
+                    "跟随系统",
+                    "与电脑外观保持一致",
+                ),
+                appearance_card(ctx, "light", icons::Sun, "浅色", "始终使用亮色背景"),
+                appearance_card(ctx, "dark", icons::Moon, "深色", "始终使用暗色背景"),
+            ]),
+        ))
+        .child(settings_block(
+            "主色",
+            "按钮、链接与高亮文字会使用这里的颜色",
+            view().flex_row().flex_wrap().gap(px(12.0)).children(
+                theme::ACCENTS
+                    .iter()
+                    .map(|accent| accent_swatch(ctx, prefs, accent)),
+            ),
+        ))
+        .child(settings_block(
+            "字体大小",
+            "调整整个界面文字的大小",
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(
+                            theme::FONT_SCALES
+                                .iter()
+                                .map(|scale| font_scale_choice(ctx, prefs, *scale)),
+                        ),
+                )
+                .child(
+                    text("预览：接口调试、自动化测试与本地 Mock")
+                        .text_size(px(ui::font(13.0)))
+                        .text_color(ui::ink()),
+                ),
+        ))
+        .child(settings_block(
+            "界面风格",
+            "圆角与描边的整体手感",
+            view().flex_row().flex_wrap().gap(px(10.0)).children(
+                theme::STYLES
+                    .iter()
+                    .map(|style| style_choice(ctx, prefs, style)),
+            ),
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(format!("工作区：{workspace_tail}"))
+                        .flex_1()
+                        .text_size(px(ui::font(10.5)))
+                        .text_color(ui::muted()),
+                )
+                .child(ui::outline_button("恢复默认", move || {
+                    ctx.set_theme(ThemePrefs::default());
+                    ctx.toast("外观已恢复默认", ToastKind::Success);
+                }))
+                .child(ui::primary_button("完成", move || {
+                    ctx.dialog.set(Dialog::None);
+                    ctx.bump();
+                })),
+        );
+    scroll().flex_1().min_w(px(0.0)).child(body).into_element()
+}
+
+fn settings_block(title: &'static str, detail: &'static str, content: View) -> View {
+    view()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            text(title)
+                .text_size(px(ui::font(12.5)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::ink()),
+        )
+        .child(
+            text(detail)
+                .text_size(px(ui::font(10.5)))
+                .text_color(ui::muted()),
+        )
+        .child(content)
+}
+
+fn appearance_card(
+    ctx: Ctx,
+    mode: &'static str,
+    icon: nsh_icon::Icon,
+    name: &'static str,
+    detail: &'static str,
+) -> View {
+    let selected = ctx.theme_prefs.get().mode == mode;
+    view()
+        .flex_1()
+        .min_w(px(140.0))
+        .p(px(11.0))
+        .rounded(px(ui::round(9.0)))
+        .bg(if selected {
+            ui::primary().opacity(0.08)
+        } else {
+            ui::card()
+        })
+        .border(px(if selected { 2.0 } else { 1.0 }))
+        .border_color(if selected { ui::primary() } else { ui::line() })
+        .hover(|s| s.border_color(ui::primary().opacity(0.6)))
+        .active(|s| s.opacity(0.75))
+        .on_press(move || {
+            let mut prefs = ctx.theme_prefs.get();
+            prefs.mode = mode.to_string();
+            ctx.set_theme(prefs);
+        })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(ui::icon(
+                    icon,
+                    16.0,
+                    if selected { ui::primary() } else { ui::muted() },
+                ))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text(name)
+                                .text_size(px(ui::font(12.0)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui::ink()),
+                        )
+                        .child(
+                            text(detail)
+                                .text_size(px(ui::font(10.0)))
+                                .text_color(ui::muted()),
+                        ),
+                ),
+        )
+}
+
+fn accent_swatch(ctx: Ctx, prefs: &ThemePrefs, accent: &'static theme::Accent) -> View {
+    let selected = prefs.accent == accent.id;
+    let color = AdaptiveColor::rgb(accent.light, accent.dark);
+    let on_color = AdaptiveColor::new(color.light.readable_text(), color.dark.readable_text());
+    view()
+        .flex_1()
+        .min_w(px(54.0))
+        .flex_col()
+        .items_center()
+        .gap(px(4.0))
+        .on_press(move || {
+            let mut prefs = ctx.theme_prefs.get();
+            prefs.accent = accent.id.to_string();
+            ctx.set_theme(prefs);
+        })
+        .child(
+            view()
+                .w(px(27.0))
+                .h(px(27.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(14.0))
+                .bg(color)
+                .border(px(if selected { 2.0 } else { 1.0 }))
+                .border_color(if selected { ui::ink() } else { ui::line() })
+                .child(if selected {
+                    ui::icon(icons::Check, 13.0, on_color).into_element()
+                } else {
+                    view().into_element()
+                }),
+        )
+        .child(
+            text(accent.name)
+                .text_size(px(ui::font(10.0)))
+                .text_color(if selected { ui::ink() } else { ui::muted() }),
+        )
+}
+
+fn font_scale_choice(ctx: Ctx, prefs: &ThemePrefs, scale: f32) -> nsh_base::ButtonElement {
+    let selected = (prefs.font_scale - scale).abs() < 0.001;
+    nsh_base::button()
+        .px(px(11.0))
+        .py(px(5.0))
+        .rounded(px(ui::round(6.0)))
+        .bg(if selected {
+            ui::primary()
+        } else {
+            ui::tok("card")
+        })
+        .border(px(1.0))
+        .border_color(if selected { ui::primary() } else { ui::line() })
+        .hover(|s| s.bg(ui::primary().opacity(0.12)))
+        .active(|s| s.opacity(0.7))
+        .on_press(move || {
+            let mut prefs = ctx.theme_prefs.get();
+            prefs.font_scale = scale;
+            ctx.set_theme(prefs);
+        })
+        .child(
+            text(format!("{}%", (scale * 100.0).round() as i32))
+                .text_size(px(ui::font(11.0)))
+                .text_color(if selected {
+                    ui::tok("primary-foreground")
+                } else {
+                    ui::ink()
+                }),
+        )
+}
+
+fn style_choice(ctx: Ctx, prefs: &ThemePrefs, style: &'static theme::Style) -> View {
+    let selected = prefs.style == style.id;
+    view()
+        .flex_1()
+        .min_w(px(130.0))
+        .p(px(10.0))
+        .rounded(px(ui::round(9.0)))
+        .bg(if selected {
+            ui::primary().opacity(0.08)
+        } else {
+            ui::card()
+        })
+        .border(px(if selected { 2.0 } else { 1.0 }))
+        .border_color(if selected { ui::primary() } else { ui::line() })
+        .hover(|s| s.border_color(ui::primary().opacity(0.6)))
+        .active(|s| s.opacity(0.75))
+        .on_press(move || {
+            let mut prefs = ctx.theme_prefs.get();
+            prefs.style = style.id.to_string();
+            ctx.set_theme(prefs);
+        })
+        .child(
+            view()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(style.name)
+                        .text_size(px(ui::font(12.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    text(style.detail)
+                        .text_size(px(ui::font(10.0)))
+                        .text_color(ui::muted()),
+                ),
+        )
+}
+
+fn general_settings(ctx: Ctx, prefs: &ThemePrefs) -> AnyElement {
     let workspace = workspace_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "尚未选择工作区".to_string());
@@ -14080,85 +14607,118 @@ fn settings_dialog(ctx: Ctx) -> AnyElement {
         .with(|s| s.ws.active_environment().map(|e| e.name.clone()))
         .unwrap_or_else(|| "未选择".to_string());
     let api_count = ctx.state.with(|s| s.ws.apis.len());
-    let card = overlay_card(600.0);
-    card.child(
-        view()
-            .flex_col()
-            .gap(px(12.0))
-            .child(dialog_title("设置", "工作区、请求与外观", ctx))
-            .child(settings_section(
-                "外观",
-                vec![
-                    settings_line("主题", "跟随系统浅色 / 深色", None),
-                    settings_line("界面", "原生组件与主题令牌", Some("NSH")),
-                ],
-            ))
-            .child(settings_section(
-                "请求",
-                vec![
-                    settings_line("自动保存", "修改后 5 秒写入本地", Some("已开启")),
-                    settings_line("当前环境", env_name, None),
-                    settings_line("接口数量", format!("{api_count} 个接口"), None),
-                ],
-            ))
-            .child(settings_section(
-                "数据",
-                vec![
-                    settings_line("工作区文件", workspace, None),
-                    settings_line("备份", "导出 OpenAPI 到剪贴板", None),
-                ],
-            ))
-            .child(
-                view()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        text("关于")
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::ink()),
-                    )
-                    .child(ui::hint(
-                        "RustAPI Studio 1.0 · 用 Native Shell 与 Rust 构建，本地优先，数据只保存在这台电脑上。",
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(ui::outline_button("查看关于", move || {
-                                ctx.dialog.set(Dialog::About);
-                                ctx.bump();
-                            }))
-                            .child(view().flex_1())
-                            .child(ui::outline_button("立即保存", move || {
-                                ctx.save();
-                                ctx.toast("工作区已保存", ToastKind::Success);
-                                ctx.bump();
-                            }))
-                            .child(ui::outline_button("复制 OpenAPI", move || {
-                                let value =
-                                    ctx.state.with(|s| crate::exporter::to_openapi(&s.ws));
-                                if let Ok(text) = serde_json::to_string_pretty(&value) {
-                                    let _ = set_clipboard(text);
-                                    ctx.toast("OpenAPI 文档已复制", ToastKind::Success);
-                                }
-                            }))
-                            .child(ui::primary_button("完成", move || {
-                                ctx.dialog.set(Dialog::None);
-                                ctx.bump();
-                            })),
-                    ),
-            ),
-    )
-    .into_element()
+    let accent = theme::accent(&prefs.accent);
+    overlay_card(640.0)
+        .child(
+            view()
+                .flex_col()
+                .gap(px(12.0))
+                .child(dialog_title_with(
+                    "通用",
+                    "当前外观、请求与本地数据",
+                    settings_popup_close(ctx, "关闭通用"),
+                ))
+                .child(settings_section(
+                    "外观",
+                    vec![
+                        settings_line("背景", prefs.mode_label(), None),
+                        settings_line("主色", format!("{}（{}）", accent.name, accent.id), None),
+                        settings_line("界面风格", theme::style(&prefs.style).name, None),
+                        settings_line(
+                            "字体大小",
+                            format!("{}%", (prefs.font_scale * 100.0).round() as i32),
+                            None,
+                        ),
+                    ],
+                ))
+                .child(settings_section(
+                    "请求",
+                    vec![
+                        settings_line("自动保存", "修改后 5 秒写入本地", Some("已开启")),
+                        settings_line("当前环境", env_name, None),
+                        settings_line("接口数量", format!("{api_count} 个接口"), None),
+                    ],
+                ))
+                .child(settings_section(
+                    "数据",
+                    vec![
+                        settings_line("工作区文件", workspace, None),
+                        settings_line("备份", "导出 OpenAPI 到剪贴板", None),
+                    ],
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(view().flex_1())
+                        .child(ui::outline_button("导出 OpenAPI", move || {
+                            let value = ctx.state.with(|s| crate::exporter::to_openapi(&s.ws));
+                            if let Ok(text) = serde_json::to_string_pretty(&value) {
+                                let _ = set_clipboard(text);
+                                ctx.toast("OpenAPI 文档已复制", ToastKind::Success);
+                            }
+                        }))
+                        .child(ui::primary_button("完成", move || {
+                            ctx.settings_popup.set(None);
+                            ctx.dialog.set(Dialog::None);
+                            ctx.bump();
+                        })),
+                ),
+        )
+        .into_element()
+}
+
+fn about_settings(ctx: Ctx) -> AnyElement {
+    overlay_card(640.0)
+        .child(
+            view()
+                .flex_col()
+                .gap(px(12.0))
+                .child(dialog_title_with(
+                    "关于",
+                    "RustAPI Studio",
+                    settings_popup_close(ctx, "关闭关于"),
+                ))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            text("RustAPI Studio 1.0")
+                                .text_size(px(ui::font(20.0)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(ui::hint(
+                            "用 Native Shell 与 Rust 构建的本地优先 API 工作台：接口文档、编辑、调试、自动化测试、Mock、WebSocket 与导入导出都保存在这台电脑上。",
+                        ))
+                        .child(ui::divider())
+                        .child(settings_line("界面框架", "Native Shell (NSH) + Rust", None))
+                        .child(settings_line("主题", "浅色 / 深色 / 跟随系统", None))
+                        .child(settings_line("数据", "只保存在本机，不上传云端", None)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(view().flex_1())
+                        .child(ui::primary_button("完成", move || {
+                            ctx.settings_popup.set(None);
+                            ctx.dialog.set(Dialog::None);
+                            ctx.bump();
+                        })),
+                ),
+        )
+        .into_element()
 }
 
 fn settings_section(title: &'static str, lines: Vec<View>) -> View {
     let mut section = view().flex_col().gap(px(6.0)).child(
         text(title)
-            .text_size(px(12.0))
+            .text_size(px(ui::font(12.0)))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ui::ink()),
     );
@@ -14180,19 +14740,29 @@ fn settings_line(
         .child(
             text(label)
                 .w(px(110.0))
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .text_color(ui::muted()),
         )
         .child(
             text(value.into())
                 .flex_1()
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .text_color(ui::ink()),
         )
         .child(match badge {
             Some(badge) => ui::badge(badge, ui::tok("success")).into_element(),
             None => view().into_element(),
         })
+}
+
+/// The close button for a popup opened from 设置. It dismisses only that
+/// popup and leaves the settings window open underneath.
+fn settings_popup_close(ctx: Ctx, label: &'static str) -> AnyElement {
+    ui::icon_button(icons::Close, label, move || {
+        ctx.settings_popup.set(None);
+        ctx.bump();
+    })
+    .into_element()
 }
 
 fn dialog_title(title: &'static str, subtitle: &'static str, ctx: Ctx) -> View {
@@ -14216,7 +14786,7 @@ fn dialog_title_with(title: &'static str, subtitle: &'static str, close: AnyElem
         .gap(px(3.0))
         .child(
             text(title)
-                .text_size(px(16.0))
+                .text_size(px(ui::font(16.0)))
                 .font_weight(FontWeight::BOLD)
                 .text_color(ui::ink()),
         )
@@ -14471,7 +15041,7 @@ fn import_checkbox(checked: bool, partial: bool) -> View {
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(3.5))
+        .rounded(px(ui::round(3.5)))
         .border(px(1.0))
         .border_color(if active {
             ui::primary()
@@ -14483,7 +15053,7 @@ fn import_checkbox(checked: bool, partial: bool) -> View {
             view()
                 .w(px(7.0))
                 .h(px(1.8))
-                .rounded(px(1.0))
+                .rounded(px(ui::round(1.0)))
                 .bg(ui::tok("primary-foreground"))
                 .into_element()
         } else if checked {
@@ -14550,7 +15120,7 @@ fn import_start_dialog(ctx: Ctx, status: Option<(String, bool)>) -> AnyElement {
                     ))
                     .child(
                         text("粘贴 cURL 命令或接口文档")
-                            .text_size(px(12.5))
+                            .text_size(px(ui::font(12.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::ink()),
                     ),
@@ -14561,11 +15131,11 @@ fn import_start_dialog(ctx: Ctx, status: Option<(String, bool)>) -> AnyElement {
                     .h(px(230.0))
                     .px(px(10.0))
                     .py(px(8.0))
-                    .rounded(px(7.0))
+                    .rounded(px(ui::round(7.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::ink())
                     .placeholder(
                         "curl 'https://api.example.com/users' -H 'Accept: application/json'…",
@@ -14613,14 +15183,14 @@ fn import_start_dialog(ctx: Ctx, status: Option<(String, bool)>) -> AnyElement {
                     .justify_center()
                     .gap(px(10.0))
                     .p(px(28.0))
-                    .rounded(px(10.0))
+                    .rounded(px(ui::round(10.0)))
                     .border(px(1.0))
                     .border_color(ui::line())
                     .bg(ui::tok("muted"))
                     .child(ui::icon(icons::Import, 30.0, ui::primary()))
                     .child(
                         text("选择要导入的接口文件")
-                            .text_size(px(14.0))
+                            .text_size(px(ui::font(14.0)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::ink()),
                     )
@@ -14661,11 +15231,11 @@ fn import_start_dialog(ctx: Ctx, status: Option<(String, bool)>) -> AnyElement {
                                     .flex_1()
                                     .h(px(30.0))
                                     .px(px(8.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(ui::round(6.0)))
                                     .bg(ui::card())
                                     .border(px(1.0))
                                     .border_color(ui::line())
-                                    .text_size(px(12.0))
+                                    .text_size(px(ui::font(12.0)))
                                     .text_color(ui::ink())
                                     .placeholder("/Users/我/Downloads/openapi.json")
                                     .placeholder_color(ui::muted().light)
@@ -14718,17 +15288,21 @@ fn import_status_banner(message: String, ok: bool) -> AnyElement {
     view()
         .px(px(9.0))
         .py(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .bg(if ok {
             ui::tok("success").opacity(0.10)
         } else {
             ui::tok("destructive").opacity(0.10)
         })
-        .child(text(message).text_size(px(11.5)).text_color(if ok {
-            ui::tok("success")
-        } else {
-            ui::tok("destructive")
-        }))
+        .child(
+            text(message)
+                .text_size(px(ui::font(11.5)))
+                .text_color(if ok {
+                    ui::tok("success")
+                } else {
+                    ui::tok("destructive")
+                }),
+        )
         .into_element()
 }
 
@@ -14797,7 +15371,7 @@ fn import_preview_dialog(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .rounded(px(5.0))
+                    .rounded(px(ui::round(5.0)))
                     .hover(|s| s.bg(ui::tok("muted")))
                     .on_press(move || toggle_import_folder(ctx, folder_for_toggle))
                     .child(import_checkbox(chosen == all, chosen > 0 && chosen < all))
@@ -14806,13 +15380,13 @@ fn import_preview_dialog(
                     .child(
                         text(name)
                             .flex_1()
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::ink()),
                     )
                     .child(
                         text(format!("{chosen}/{all}"))
-                            .text_size(px(9.5))
+                            .text_size(px(ui::font(9.5)))
                             .text_color(ui::muted()),
                     )
                     .into_element(),
@@ -14827,7 +15401,7 @@ fn import_preview_dialog(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .on_press(move || toggle_import_candidate(ctx, index))
                         .child(import_checkbox(checked, false))
@@ -14835,14 +15409,14 @@ fn import_preview_dialog(
                         .child(
                             text(candidate.api.name.clone())
                                 .flex_1()
-                                .text_size(px(11.5))
+                                .text_size(px(ui::font(11.5)))
                                 .number_of_lines(1)
                                 .text_color(ui::ink()),
                         )
                         .child(
                             text(candidate.api.url.clone())
                                 .max_w(px(180.0))
-                                .text_size(px(9.5))
+                                .text_size(px(ui::font(9.5)))
                                 .number_of_lines(1)
                                 .text_color(ui::muted()),
                         )
@@ -14874,7 +15448,7 @@ fn import_preview_dialog(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if active {
                     ui::primary().opacity(0.10)
                 } else {
@@ -14895,12 +15469,12 @@ fn import_preview_dialog(
                 .child(
                     text(module.name.clone())
                         .flex_1()
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(if active { ui::primary() } else { ui::ink() }),
                 )
                 .child(
                     text(ctx.state.with(|s| s.ws.module_api_count(id)).to_string())
-                        .text_size(px(9.5))
+                        .text_size(px(ui::font(9.5)))
                         .text_color(ui::muted()),
                 )
                 .into_element(),
@@ -14915,34 +15489,33 @@ fn import_preview_dialog(
             .with(|s| s.ws.module(target).map(|m| m.root_folder))
             .unwrap_or(0);
         let root_selected = preview.target_folder.is_none();
-        folder_rows = folder_rows.child(
-            view()
-                .px(px(7.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if root_selected {
-                    ui::primary().opacity(0.12)
-                } else {
-                    ui::tok("muted")
-                })
-                .on_press(move || {
-                    ctx.state.with(|s| {
-                        if let Some(p) = s.import_preview.as_mut() {
-                            p.target_folder = None;
-                        }
-                    });
-                    ctx.bump();
-                })
-                .child(
-                    text("根目录")
-                        .text_size(px(10.5))
-                        .text_color(if root_selected {
+        folder_rows =
+            folder_rows.child(
+                view()
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(ui::round(5.0)))
+                    .bg(if root_selected {
+                        ui::primary().opacity(0.12)
+                    } else {
+                        ui::tok("muted")
+                    })
+                    .on_press(move || {
+                        ctx.state.with(|s| {
+                            if let Some(p) = s.import_preview.as_mut() {
+                                p.target_folder = None;
+                            }
+                        });
+                        ctx.bump();
+                    })
+                    .child(text("根目录").text_size(px(ui::font(10.5))).text_color(
+                        if root_selected {
                             ui::primary()
                         } else {
                             ui::muted()
-                        }),
-                ),
-        );
+                        },
+                    )),
+            );
         for (id, module, path) in &folder_paths {
             if *module != target || *id == root {
                 continue;
@@ -14958,7 +15531,7 @@ fn import_preview_dialog(
                 view()
                     .px(px(7.0))
                     .py(px(3.0))
-                    .rounded(px(5.0))
+                    .rounded(px(ui::round(5.0)))
                     .bg(if selected {
                         ui::primary().opacity(0.12)
                     } else {
@@ -14972,11 +15545,11 @@ fn import_preview_dialog(
                         });
                         ctx.bump();
                     })
-                    .child(text(label).text_size(px(10.5)).text_color(if selected {
-                        ui::primary()
-                    } else {
-                        ui::muted()
-                    })),
+                    .child(
+                        text(label)
+                            .text_size(px(ui::font(10.5)))
+                            .text_color(if selected { ui::primary() } else { ui::muted() }),
+                    ),
             );
         }
     }
@@ -14987,11 +15560,11 @@ fn import_preview_dialog(
         .flex_col()
         .gap(px(8.0))
         .p(px(11.0))
-        .rounded(px(9.0))
+        .rounded(px(ui::round(9.0)))
         .bg(ui::tok("muted"))
         .child(
             text("导入到：")
-                .text_size(px(11.5))
+                .text_size(px(ui::font(11.5)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui::ink()),
         )
@@ -15014,7 +15587,11 @@ fn import_preview_dialog(
                             ctx.bump();
                         })
                         .child(import_checkbox(preview.create_new_module, false))
-                        .child(text("创建新模块").text_size(px(11.5)).text_color(ui::ink())),
+                        .child(
+                            text("创建新模块")
+                                .text_size(px(ui::font(11.5)))
+                                .text_color(ui::ink()),
+                        ),
                 )
                 .child(
                     view()
@@ -15031,7 +15608,11 @@ fn import_preview_dialog(
                             ctx.bump();
                         })
                         .child(import_checkbox(!preview.create_new_module, false))
-                        .child(text("已有模块").text_size(px(11.5)).text_color(ui::ink())),
+                        .child(
+                            text("已有模块")
+                                .text_size(px(ui::font(11.5)))
+                                .text_color(ui::ink()),
+                        ),
                 ),
         );
     if preview.create_new_module {
@@ -15041,11 +15622,11 @@ fn import_preview_dialog(
                 input()
                     .h(px(30.0))
                     .px(px(8.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::ink())
                     .value({
                         let name = preview.new_module_name.clone();
@@ -15076,7 +15657,7 @@ fn import_preview_dialog(
             .gap(px(4.0))
             .child(
                 text("导入说明")
-                    .text_size(px(10.5))
+                    .text_size(px(ui::font(10.5)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::ink()),
             )
@@ -15107,7 +15688,7 @@ fn import_preview_dialog(
                             .gap(px(2.0))
                             .child(
                                 text("导入预览 & 配置")
-                                    .text_size(px(16.0))
+                                    .text_size(px(ui::font(16.0)))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(ui::ink()),
                             )
@@ -15117,7 +15698,7 @@ fn import_preview_dialog(
                                     preview.source_name,
                                     preview.candidates.len()
                                 ))
-                                .text_size(px(11.0))
+                                .text_size(px(ui::font(11.0)))
                                 .text_color(ui::muted()),
                             ),
                     )
@@ -15144,13 +15725,13 @@ fn import_preview_dialog(
                                     .items_center()
                                     .gap(px(6.0))
                                     .px(px(8.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(ui::round(6.0)))
                                     .bg(ui::tok("muted"))
                                     .child(ui::icon(icons::Search, 12.0, ui::muted()))
                                     .child(
                                         input()
                                             .flex_1()
-                                            .text_size(px(11.5))
+                                            .text_size(px(ui::font(11.5)))
                                             .text_color(ui::ink())
                                             .placeholder("搜索接口名或路径…")
                                             .placeholder_color(ui::muted().light)
@@ -15164,7 +15745,7 @@ fn import_preview_dialog(
                             .child(
                                 scroll()
                                     .h(px(348.0))
-                                    .rounded(px(7.0))
+                                    .rounded(px(ui::round(7.0)))
                                     .border(px(1.0))
                                     .border_color(ui::line())
                                     .p(px(4.0))
@@ -15641,7 +16222,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(5.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
@@ -15649,7 +16230,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
                 .child(
                     text("Vault Secrets")
                         .flex_1()
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::muted()),
                 )
                 .child(ui::badge("占位", ui::muted())),
@@ -15668,7 +16249,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
                         .h(px(20.0))
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.0))
+                        .rounded(px(ui::round(4.0)))
                         .hover(|s| s.bg(ui::tok("muted")))
                         .on_press(move || {
                             let new_id = ctx.state.with(|s| {
@@ -15754,7 +16335,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
                             .flex_col()
                             .gap(px(1.0))
                             .p(px(8.0))
-                            .rounded(px(9.0))
+                            .rounded(px(ui::round(9.0)))
                             .bg(ui::tok("muted"))
                             .child(scroll().flex_1().child(nav)),
                     )
@@ -15762,7 +16343,7 @@ fn env_dialog(ctx: Ctx) -> AnyElement {
                         view()
                             .flex_1()
                             .min_w(px(0.0))
-                            .rounded(px(9.0))
+                            .rounded(px(ui::round(9.0)))
                             .border(px(1.0))
                             .border_color(ui::line())
                             .child(scroll().flex_1().child(view().p(px(14.0)).child(pane))),
@@ -15806,7 +16387,7 @@ fn env_nav_item(
     let mut item = view()
         .px(px(8.0))
         .py(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(ui::round(6.0)))
         .flex_row()
         .items_center()
         .gap(px(7.0))
@@ -15826,7 +16407,7 @@ fn env_nav_item(
             text(label.to_string())
                 .flex_1()
                 .number_of_lines(1)
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -15860,7 +16441,7 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
                 .gap(px(6.0))
                 .child(
                     text("全局变量")
-                        .text_size(px(15.0))
+                        .text_size(px(ui::font(15.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
@@ -15879,7 +16460,7 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
                 .items_center()
                 .gap(px(6.0))
                 .bg(ui::tok("muted"))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .child(view().w(px(190.0)).child(ui::caption("变量名")))
                 .child(view().flex_1().child(ui::caption("值")))
                 .child(view().w(px(190.0)).child(ui::caption("说明")))
@@ -15901,11 +16482,11 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
                         .w(px(190.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("变量名")
@@ -15925,11 +16506,11 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
                         .flex_1()
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("值，可写 {{另一个变量}}")
@@ -15949,11 +16530,11 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
                         .w(px(190.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .text_color(ui::muted())
                         .placeholder("说明")
                         .placeholder_color(ui::muted().light)
@@ -15989,7 +16570,7 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -16001,7 +16582,7 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加变量")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -16030,7 +16611,7 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
             view()
                 .px(px(8.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
@@ -16045,12 +16626,12 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                 })
                 .child(
                     text(location.clone())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .text_color(if selected { ui::primary() } else { ui::muted() }),
                 )
                 .child(
                     text(counts[index].to_string())
-                        .text_size(px(10.0))
+                        .text_size(px(ui::font(10.0)))
                         .text_color(ui::muted()),
                 ),
         );
@@ -16065,7 +16646,7 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                 .gap(px(6.0))
                 .child(
                     text("全局参数")
-                        .text_size(px(15.0))
+                        .text_size(px(ui::font(15.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
@@ -16082,7 +16663,7 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                 .items_center()
                 .gap(px(6.0))
                 .bg(ui::tok("muted"))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .child(view().w(px(170.0)).child(ui::caption("参数名")))
                 .child(view().w(px(70.0)).child(ui::caption("类型")))
                 .child(view().flex_1().child(ui::caption("默认值")))
@@ -16127,11 +16708,11 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                         .w(px(170.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("参数名")
@@ -16149,7 +16730,7 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                 .child(
                     view().w(px(70.0)).child(
                         text(param.kind.clone())
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .text_color(ui::muted()),
                     ),
                 )
@@ -16158,11 +16739,11 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                         .flex_1()
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("默认值，可写 {{变量}}")
@@ -16195,11 +16776,11 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                         .w(px(170.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .text_color(ui::muted())
                         .placeholder("说明")
                         .placeholder_color(ui::muted().light)
@@ -16236,7 +16817,7 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -16248,7 +16829,7 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加参数")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -16282,7 +16863,7 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
             .items_center()
             .gap(px(6.0))
             .bg(ui::tok("muted"))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .child(view().w(px(190.0)).child(ui::caption("变量名")))
             .child(view().flex_1().child(ui::caption("值")))
             .child(view().w(px(170.0)).child(ui::caption("说明")))
@@ -16307,11 +16888,11 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
                         .w(px(190.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .value(key)
@@ -16333,11 +16914,11 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
                         .flex_1()
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.5))
+                        .text_size(px(ui::font(11.5)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .value(value)
@@ -16359,11 +16940,11 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
                         .w(px(170.0))
                         .h(px(28.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(11.0))
+                        .text_size(px(ui::font(11.0)))
                         .text_color(ui::muted())
                         .value(desc)
                         .on_change(move |text: &str| {
@@ -16403,7 +16984,7 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .rounded(px(5.0))
+            .rounded(px(ui::round(5.0)))
             .hover(|s| s.bg(ui::tok("muted")))
             .on_press(move || {
                 ctx.state.with(|s| {
@@ -16417,7 +16998,7 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
                 text("添加变量")
-                    .text_size(px(12.0))
+                    .text_size(px(ui::font(12.0)))
                     .text_color(ui::primary()),
             ),
     );
@@ -16435,11 +17016,11 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
                         .w(px(240.0))
                         .h(px(32.0))
                         .px(px(8.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(15.0))
+                        .text_size(px(ui::font(15.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink())
                         .value(env.name.clone())
@@ -16474,7 +17055,7 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
         .child(
             view()
                 .p(px(10.0))
-                .rounded(px(8.0))
+                .rounded(px(ui::round(8.0)))
                 .bg(ui::tok("muted"))
                 .flex_col()
                 .gap(px(6.0))
@@ -16486,7 +17067,7 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
                         .child(ui::icon(icons::Globe, 13.0, ui::primary()))
                         .child(
                             text("前置 URL")
-                                .text_size(px(12.0))
+                                .text_size(px(ui::font(12.0)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui::ink()),
                         )
@@ -16497,11 +17078,11 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
                         .h(px(32.0))
                         .w_full()
                         .px(px(9.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::tok("input"))
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_family(ui::mono())
                         .text_color(ui::ink())
                         .placeholder("https://api.example.com")
@@ -16557,7 +17138,7 @@ fn new_api_dialog(ctx: Ctx, folder: Id) -> AnyElement {
             view()
                 .px(px(8.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(move || {
                     if input_folder.get() == id {
                         ui::primary().opacity(0.12)
@@ -16566,13 +17147,17 @@ fn new_api_dialog(ctx: Ctx, folder: Id) -> AnyElement {
                     }
                 })
                 .on_press(move || input_folder.set(id))
-                .child(text(label).text_size(px(11.0)).text_color(move || {
-                    if input_folder.get() == id {
-                        ui::primary()
-                    } else {
-                        ui::muted()
-                    }
-                })),
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(move || {
+                            if input_folder.get() == id {
+                                ui::primary()
+                            } else {
+                                ui::muted()
+                            }
+                        }),
+                ),
         );
     }
     card.child(
@@ -16589,11 +17174,11 @@ fn new_api_dialog(ctx: Ctx, folder: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || input_name.get())
                     .on_change(move |text: &str| input_name.set(text.to_string())),
@@ -16663,7 +17248,7 @@ fn method_chip(signal: Signal<String>, method: &'static str) -> View {
     view()
         .px(px(9.0))
         .py(px(4.0))
-        .rounded(px(5.0))
+        .rounded(px(ui::round(5.0)))
         .bg(move || {
             if signal.get() == method {
                 ui::primary().opacity(0.12)
@@ -16674,7 +17259,7 @@ fn method_chip(signal: Signal<String>, method: &'static str) -> View {
         .on_press(move || signal.set(method.to_string()))
         .child(
             text(method)
-                .text_size(px(11.0))
+                .text_size(px(ui::font(11.0)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if signal.get() == method {
@@ -16716,11 +17301,11 @@ fn new_folder_dialog(ctx: Ctx, module: Id, parent: Option<Id>) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -16798,11 +17383,11 @@ fn new_model_dialog(ctx: Ctx, module: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -16878,7 +17463,7 @@ fn new_component_dialog(ctx: Ctx, module: Id) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(4.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(if active {
                     ui::primary().opacity(0.12)
                 } else {
@@ -16888,11 +17473,11 @@ fn new_component_dialog(ctx: Ctx, module: Id) -> AnyElement {
                     ctx.state.with(|s| s.dialog_group = group.to_string());
                     ctx.bump();
                 })
-                .child(text(group).text_size(px(11.0)).text_color(if active {
-                    ui::primary()
-                } else {
-                    ui::muted()
-                })),
+                .child(
+                    text(group)
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(if active { ui::primary() } else { ui::muted() }),
+                ),
         );
     }
     let card = overlay_card(460.0);
@@ -16912,11 +17497,11 @@ fn new_component_dialog(ctx: Ctx, module: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17000,11 +17585,11 @@ fn new_module_dialog(ctx: Ctx) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17064,11 +17649,11 @@ fn rename_env_dialog(ctx: Ctx, id: Id, back: bool) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17197,11 +17782,11 @@ fn rename_module_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17253,11 +17838,11 @@ fn rename_folder_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17309,11 +17894,11 @@ fn rename_api_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17371,7 +17956,7 @@ fn move_api_dialog(ctx: Ctx, id: Id) -> AnyElement {
             view()
                 .px(px(9.0))
                 .py(px(5.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .bg(move || {
                     if selected.get() == fid {
                         ui::primary().opacity(0.12)
@@ -17380,13 +17965,17 @@ fn move_api_dialog(ctx: Ctx, id: Id) -> AnyElement {
                     }
                 })
                 .on_press(move || selected.set(fid))
-                .child(text(label).text_size(px(11.5)).text_color(move || {
-                    if selected.get() == fid {
-                        ui::primary()
-                    } else {
-                        ui::muted()
-                    }
-                })),
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(move || {
+                            if selected.get() == fid {
+                                ui::primary()
+                            } else {
+                                ui::muted()
+                            }
+                        }),
+                ),
         );
     }
     let picker: AnyElement = if folders.is_empty() {
@@ -17461,11 +18050,11 @@ fn new_team_dialog(ctx: Ctx) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17475,11 +18064,11 @@ fn new_team_dialog(ctx: Ctx) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .placeholder("例如：负责支付与会员业务")
                     .placeholder_color(ui::muted().light)
@@ -17546,12 +18135,12 @@ fn new_project_dialog(ctx: Ctx, team: Id) -> AnyElement {
                     .gap(px(6.0))
                     .px(px(9.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::primary().opacity(0.08))
                     .child(ui::icon(icons::Users, 12.0, ui::primary()))
                     .child(
                         text(format!("将创建在「{team_name}」下"))
-                            .text_size(px(11.0))
+                            .text_size(px(ui::font(11.0)))
                             .text_color(ui::primary()),
                     ),
             )
@@ -17560,11 +18149,11 @@ fn new_project_dialog(ctx: Ctx, team: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17574,11 +18163,11 @@ fn new_project_dialog(ctx: Ctx, team: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .placeholder("例如：面向 App 的账号与订单接口")
                     .placeholder_color(ui::muted().light)
@@ -17634,11 +18223,11 @@ fn edit_project_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17648,11 +18237,11 @@ fn edit_project_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || description.get())
                     .on_change(move |text: &str| description.set(text.to_string())),
@@ -17723,11 +18312,11 @@ fn edit_team_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17737,11 +18326,11 @@ fn edit_team_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || description.get())
                     .on_change(move |text: &str| description.set(text.to_string())),
@@ -17801,11 +18390,11 @@ fn new_suite_dialog(ctx: Ctx) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::line())
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .value(move || name.get())
                     .on_change(move |text: &str| name.set(text.to_string())),
@@ -17972,7 +18561,7 @@ fn drawer_choice(label: &'static str, selected: bool, on_press: impl Fn() + 'sta
     view()
         .px(px(8.0))
         .py(px(3.0))
-        .rounded(px(5.0))
+        .rounded(px(ui::round(5.0)))
         .border(px(1.0))
         .border_color(if selected {
             ui::primary().opacity(0.45)
@@ -17987,7 +18576,7 @@ fn drawer_choice(label: &'static str, selected: bool, on_press: impl Fn() + 'sta
         .on_press(on_press)
         .child(
             text(label)
-                .text_size(px(10.5))
+                .text_size(px(ui::font(10.5)))
                 .font_weight(if selected {
                     FontWeight::SEMIBOLD
                 } else {
@@ -18035,7 +18624,7 @@ fn expectation_condition_row(ctx: Ctx, index: usize, condition: &MockCondition) 
     }
     view()
         .p(px(10.0))
-        .rounded(px(8.0))
+        .rounded(px(ui::round(8.0)))
         .bg(ui::tok("muted"))
         .flex_col()
         .gap(px(7.0))
@@ -18080,11 +18669,11 @@ fn expectation_condition_row(ctx: Ctx, index: usize, condition: &MockCondition) 
                         .flex_1()
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
                         .placeholder("例如 limit")
                         .placeholder_color(ui::muted().light)
@@ -18125,11 +18714,11 @@ fn expectation_condition_row(ctx: Ctx, index: usize, condition: &MockCondition) 
                         .flex_1()
                         .h(px(30.0))
                         .px(px(8.0))
-                        .rounded(px(5.0))
+                        .rounded(px(ui::round(5.0)))
                         .bg(ui::card())
                         .border(px(1.0))
                         .border_color(ui::line())
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
                         .placeholder("期望匹配的值")
                         .placeholder_color(ui::muted().light)
@@ -18176,10 +18765,14 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                     .flex_row()
                     .items_center()
                     .gap(px(3.0))
-                    .child(text("期望名称").text_size(px(11.5)).text_color(ui::ink()))
+                    .child(
+                        text("期望名称")
+                            .text_size(px(ui::font(11.5)))
+                            .text_color(ui::ink()),
+                    )
                     .child(
                         text("*")
-                            .text_size(px(11.5))
+                            .text_size(px(ui::font(11.5)))
                             .text_color(ui::tok("destructive")),
                     ),
             )
@@ -18187,11 +18780,11 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                 input()
                     .h(px(32.0))
                     .px(px(9.0))
-                    .rounded(px(6.0))
+                    .rounded(px(ui::round(6.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(ui::tok("input"))
-                    .text_size(px(12.5))
+                    .text_size(px(ui::font(12.5)))
                     .text_color(ui::ink())
                     .placeholder("给这个期望起个名字")
                     .placeholder_color(ui::muted().light)
@@ -18291,7 +18884,7 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
-                                .rounded(px(6.0))
+                                .rounded(px(ui::round(6.0)))
                                 .border(px(1.0))
                                 .border_color(ui::line())
                                 .bg(ui::card())
@@ -18301,7 +18894,11 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                                     bump_expectation_shape(ctx);
                                     ctx.bump();
                                 })
-                                .child(text("示例数据").text_size(px(11.0)).text_color(ui::ink()))
+                                .child(
+                                    text("示例数据")
+                                        .text_size(px(ui::font(11.0)))
+                                        .text_color(ui::ink()),
+                                )
                                 .child(ui::icon(icons::ChevronDown, 10.0, ui::muted())),
                         )
                     }),
@@ -18311,7 +18908,7 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                     view()
                         .w_full()
                         .h(px(220.0))
-                        .rounded(px(6.0))
+                        .rounded(px(ui::round(6.0)))
                         .border(px(1.0))
                         .border_color(ui::line())
                         .bg(ui::card())
@@ -18350,11 +18947,11 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                                     .w(px(150.0))
                                     .h(px(30.0))
                                     .px(px(8.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(ui::round(5.0)))
                                     .bg(ui::card())
                                     .border(px(1.0))
                                     .border_color(ui::line())
-                                    .text_size(px(11.5))
+                                    .text_size(px(ui::font(11.5)))
                                     .text_color(ui::ink())
                                     .placeholder("Header")
                                     .placeholder_color(ui::muted().light)
@@ -18382,11 +18979,11 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                                     .flex_1()
                                     .h(px(30.0))
                                     .px(px(8.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(ui::round(5.0)))
                                     .bg(ui::card())
                                     .border(px(1.0))
                                     .border_color(ui::line())
-                                    .text_size(px(11.5))
+                                    .text_size(px(ui::font(11.5)))
                                     .text_color(ui::ink())
                                     .placeholder("值")
                                     .placeholder_color(ui::muted().light)
@@ -18455,11 +19052,11 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                                         .w(px(100.0))
                                         .h(px(30.0))
                                         .px(px(8.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(ui::round(5.0)))
                                         .bg(ui::card())
                                         .border(px(1.0))
                                         .border_color(ui::line())
-                                        .text_size(px(12.0))
+                                        .text_size(px(ui::font(12.0)))
                                         .text_color(ui::ink())
                                         .value(move || {
                                             ctx.rev.get();
@@ -18524,7 +19121,7 @@ fn expectation_drawer(ctx: Ctx, draft: ExpectDraft) -> AnyElement {
                         "新建期望"
                     })
                     .flex_1()
-                    .text_size(px(15.0))
+                    .text_size(px(ui::font(15.0)))
                     .font_weight(FontWeight::BOLD)
                     .text_color(ui::ink()),
                 )
@@ -18719,7 +19316,7 @@ fn expectation_sample_menu(ctx: Ctx, api_id: Id, anchor: &ElementRef) -> AnyElem
             view()
                 .px(px(8.0))
                 .py(px(6.0))
-                .rounded(px(5.0))
+                .rounded(px(ui::round(5.0)))
                 .flex_col()
                 .gap(px(2.0))
                 .hover(|s| s.bg(ui::tok("muted")))
@@ -18735,11 +19332,15 @@ fn expectation_sample_menu(ctx: Ctx, api_id: Id, anchor: &ElementRef) -> AnyElem
                     ctx.toast("已填入示例数据", ToastKind::Success);
                     ctx.bump();
                 })
-                .child(text(label).text_size(px(11.5)).text_color(ui::ink()))
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(ui::ink()),
+                )
                 .child(
                     text(preview)
                         .number_of_lines(1)
-                        .text_size(px(10.0))
+                        .text_size(px(ui::font(10.0)))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 ),
@@ -18817,7 +19418,7 @@ fn case_drawer_panel(ctx: Ctx, api_id: Id, case: &ApiCase) -> AnyElement {
                         .gap(px(2.0))
                         .child(
                             text("测试用例")
-                                .text_size(px(15.0))
+                                .text_size(px(ui::font(15.0)))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(ui::ink()),
                         )
@@ -18893,7 +19494,7 @@ fn toast_host(ctx: Ctx) -> impl IntoElement {
                     .bottom(px(18.0))
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
+                    .rounded(px(ui::round(8.0)))
                     .bg(ui::card())
                     .border(px(1.0))
                     .border_color(bg.opacity(0.35))
@@ -18902,7 +19503,11 @@ fn toast_host(ctx: Ctx) -> impl IntoElement {
                     .items_center()
                     .gap(px(7.0))
                     .child(ui::icon(icon, 14.0, fg))
-                    .child(text(toast.text).text_size(px(12.0)).text_color(ui::ink())),
+                    .child(
+                        text(toast.text)
+                            .text_size(px(ui::font(12.0)))
+                            .text_color(ui::ink()),
+                    ),
             )
             .into_element()]
     })
@@ -19421,7 +20026,7 @@ fn json_line(line: &str) -> View {
     if line.trim().is_empty() {
         return row.child(
             text(" ")
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .font_family(ui::mono())
                 .text_color(ui::muted()),
         );
@@ -19432,7 +20037,7 @@ fn json_line(line: &str) -> View {
         }
         row = row.child(
             text(text_part)
-                .text_size(px(12.0))
+                .text_size(px(ui::font(12.0)))
                 .font_family(ui::mono())
                 .text_color(color),
         );
@@ -19553,7 +20158,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
             view()
                 .h(px(30.0))
                 .px(px(9.0))
-                .rounded(px(6.0))
+                .rounded(px(ui::round(6.0)))
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
@@ -19570,7 +20175,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 })
                 .child(
                     text(entry.name)
-                        .text_size(px(12.0))
+                        .text_size(px(ui::font(12.0)))
                         .font_weight(if selected {
                             FontWeight::SEMIBOLD
                         } else {
@@ -19580,7 +20185,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 )
                 .child(
                     text(format!("({})", entry.variants.len()))
-                        .text_size(px(10.0))
+                        .text_size(px(ui::font(10.0)))
                         .text_color(ui::muted()),
                 )
                 .child(view().flex_1()),
@@ -19613,7 +20218,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                 .border_b_color(ui::line())
                 .child(
                     text(language.name)
-                        .text_size(px(15.0))
+                        .text_size(px(ui::font(15.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
@@ -19647,7 +20252,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                             .min_w(px(600.0))
                             .min_h(px(code_height - 28.0))
                             .p(px(12.0))
-                            .rounded(px(8.0))
+                            .rounded(px(ui::round(8.0)))
                             .bg(ui::tok("muted"))
                             .flex_col()
                             .children({
@@ -19659,7 +20264,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                                     {
                                         row = row.child(
                                             text(" ")
-                                                .text_size(px(11.5))
+                                                .text_size(px(ui::font(11.5)))
                                                 .font_family(ui::mono())
                                                 .text_color(ui::muted()),
                                         );
@@ -19667,7 +20272,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                                         row =
                                             row.children(spans.into_iter().map(|(part, token)| {
                                                 text(part)
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(ui::font(11.5)))
                                                     .font_family(ui::mono())
                                                     .text_color(syntax_color(token))
                                             }));
@@ -19696,7 +20301,7 @@ fn code_dialog(ctx: Ctx, id: Id) -> AnyElement {
                     .border_b_color(ui::line())
                     .child(
                         text("生成代码")
-                            .text_size(px(16.0))
+                            .text_size(px(ui::font(16.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ui::ink()),
                     )
@@ -19744,6 +20349,18 @@ mod tests {
             }
         }
     }"#;
+
+    #[test]
+    fn tree_method_labels_are_short_and_keep_delete_readable() {
+        assert_eq!(short_method("GET"), "GET");
+        assert_eq!(short_method("POST"), "POST");
+        assert_eq!(short_method("PUT"), "PUT");
+        assert_eq!(short_method("DELETE"), "DEL");
+        assert_eq!(short_method("PATCH"), "PAT");
+        assert_eq!(short_method("OPTIONS"), "OPT");
+        assert_eq!(short_method("WebSocket"), "WS");
+        assert_eq!(short_method("PROPFIND"), "PROP");
+    }
 
     #[test]
     fn markdown_inline_runs_carry_their_styles() {

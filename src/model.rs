@@ -1345,6 +1345,34 @@ pub struct Workspace {
     /// Width of the directory tree pane, remembered across launches.
     #[serde(default = "default_sidebar_width")]
     pub ui_sidebar_width: f32,
+    /// Appearance: "system", "light" or "dark".
+    #[serde(default = "default_theme_mode")]
+    pub ui_theme_mode: String,
+    /// Accent colour id (see `theme::ACCENTS`).
+    #[serde(default = "default_theme_accent")]
+    pub ui_theme_accent: String,
+    /// Overall style id (see `theme::STYLES`).
+    #[serde(default = "default_theme_style")]
+    pub ui_theme_style: String,
+    /// Text size relative to the default.
+    #[serde(default = "default_ui_font_scale")]
+    pub ui_font_scale: f32,
+}
+
+fn default_theme_mode() -> String {
+    "system".to_string()
+}
+
+fn default_theme_accent() -> String {
+    "blue".to_string()
+}
+
+fn default_theme_style() -> String {
+    "default".to_string()
+}
+
+fn default_ui_font_scale() -> f32 {
+    1.0
 }
 
 fn default_version() -> u32 {
@@ -2350,6 +2378,10 @@ mod tests {
             history: Vec::new(),
             next_id: 30,
             ui_sidebar_width: 276.0,
+            ui_theme_mode: "system".to_string(),
+            ui_theme_accent: "blue".to_string(),
+            ui_theme_style: "default".to_string(),
+            ui_font_scale: 1.0,
         };
         ws.migrate();
         assert_eq!(ws.modules.len(), 2);
@@ -2453,6 +2485,10 @@ mod tests {
             history: Vec::new(),
             next_id: 100,
             ui_sidebar_width: 276.0,
+            ui_theme_mode: "system".to_string(),
+            ui_theme_accent: "blue".to_string(),
+            ui_theme_style: "default".to_string(),
+            ui_font_scale: 1.0,
         };
         ws.adopt_common_prefix();
         assert_eq!(ws.env(9).unwrap().base_url(), "http://localhost:8648");

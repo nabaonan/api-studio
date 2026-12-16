@@ -73,6 +73,10 @@ pub fn demo_workspace() -> Workspace {
         history: Vec::new(),
         next_id: 1,
         ui_sidebar_width: 276.0,
+        ui_theme_mode: "system".to_string(),
+        ui_theme_accent: "blue".to_string(),
+        ui_theme_style: "default".to_string(),
+        ui_font_scale: 1.0,
     };
 
     let (user_module, _) = ws.add_module("用户服务");

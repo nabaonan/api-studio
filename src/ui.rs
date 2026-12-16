@@ -31,6 +31,16 @@ pub fn primary() -> AdaptiveColor {
     theme().primary
 }
 
+/// A text size at the person's chosen text scale.
+pub fn font(size: f32) -> f32 {
+    crate::theme::font(size)
+}
+
+/// A corner radius in the person's chosen interface style.
+pub fn round(base: f32) -> f32 {
+    crate::theme::round(base)
+}
+
 /// The app's monospaced family (code, URLs, JSON).
 pub fn mono() -> SharedString {
     theme()
@@ -51,7 +61,7 @@ pub fn icon_sized(name: Icon, size: f32) -> Svg {
 /// A plain pressable row with hover and press feedback.
 pub fn pressable() -> View {
     view()
-        .rounded(px(6.0))
+        .rounded(px(round(6.0)))
         .hover(|s| s.bg(tok("accent")))
         .active(|s| s.opacity(0.65))
 }
@@ -64,7 +74,7 @@ pub fn primary_button(
     nsh_base::button()
         .px(px(15.0))
         .py(px(7.0))
-        .rounded(px(7.0))
+        .rounded(px(round(7.0)))
         .bg(tok("primary"))
         .hover(|s| s.bg(tok("primary").opacity(0.9)))
         .active(|s| s.opacity(0.75))
@@ -72,7 +82,7 @@ pub fn primary_button(
         .on_press(on_press)
         .child(
             text(label.into())
-                .text_size(px(13.0))
+                .text_size(px(font(13.0)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tok("primary-foreground")),
         )
@@ -86,7 +96,7 @@ pub fn outline_button(
     nsh_base::button()
         .px(px(13.0))
         .py(px(6.0))
-        .rounded(px(7.0))
+        .rounded(px(round(7.0)))
         .border(px(1.0))
         .border_color(tok("border"))
         .bg(tok("card"))
@@ -95,7 +105,7 @@ pub fn outline_button(
         .on_press(on_press)
         .child(
             text(label.into())
-                .text_size(px(13.0))
+                .text_size(px(font(13.0)))
                 .text_color(tok("foreground")),
         )
 }
@@ -111,7 +121,7 @@ pub fn icon_button(
         .h(px(28.0))
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(round(6.0)))
         .hover(|s| s.bg(tok("muted")))
         .active(|s| s.opacity(0.6))
         .accessibility_label(label)
@@ -134,11 +144,11 @@ pub fn method_tag(method: &str) -> View {
     view()
         .px(px(7.0))
         .py(px(2.0))
-        .rounded(px(5.0))
+        .rounded(px(round(5.0)))
         .bg(color.opacity(0.12))
         .child(
             text(label)
-                .text_size(px(10.5))
+                .text_size(px(font(10.5)))
                 .font_weight(FontWeight::BOLD)
                 .text_color(color),
         )
@@ -149,11 +159,11 @@ pub fn badge(label: impl Into<SharedString>, color: AdaptiveColor) -> View {
     view()
         .px(px(6.0))
         .py(px(1.0))
-        .rounded(px(4.0))
+        .rounded(px(round(4.0)))
         .bg(color.opacity(0.12))
         .child(
             text(label.into())
-                .text_size(px(10.0))
+                .text_size(px(font(10.0)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color),
         )
@@ -164,11 +174,11 @@ pub fn text_input(placeholder: &'static str) -> Input {
     input()
         .h(px(30.0))
         .px(px(9.0))
-        .rounded(px(6.0))
+        .rounded(px(round(6.0)))
         .bg(tok("card"))
         .border(px(1.0))
         .border_color(tok("input"))
-        .text_size(px(13.0))
+        .text_size(px(font(13.0)))
         .text_color(tok("foreground"))
         .placeholder(placeholder)
         .placeholder_color(tok("muted-foreground").light)
@@ -180,11 +190,11 @@ pub fn code_input(placeholder: &'static str) -> Input {
         .multiline(true)
         .px(px(10.0))
         .py(px(8.0))
-        .rounded(px(7.0))
+        .rounded(px(round(7.0)))
         .bg(tok("card"))
         .border(px(1.0))
         .border_color(tok("input"))
-        .text_size(px(12.5))
+        .text_size(px(font(12.5)))
         .text_color(tok("foreground"))
         .placeholder(placeholder)
         .placeholder_color(tok("muted-foreground").light)
@@ -198,7 +208,7 @@ pub fn divider() -> View {
 /// A section caption in small caps.
 pub fn caption(label: impl Into<SharedString>) -> Text {
     text(label.into())
-        .text_size(px(11.0))
+        .text_size(px(font(11.0)))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tok("muted-foreground"))
 }
@@ -206,20 +216,24 @@ pub fn caption(label: impl Into<SharedString>) -> Text {
 /// Body text.
 pub fn body(label: impl Into<SharedString>) -> Text {
     text(label.into())
-        .text_size(px(13.0))
+        .text_size(px(font(13.0)))
         .text_color(tok("foreground"))
 }
 
 /// Secondary text.
 pub fn hint(label: impl Into<SharedString>) -> Text {
     text(label.into())
-        .text_size(px(11.5))
+        .text_size(px(font(11.5)))
         .text_color(tok("muted-foreground"))
 }
 
 /// A round coloured dot.
 pub fn dot(color: AdaptiveColor) -> View {
-    view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(color)
+    view()
+        .w(px(6.0))
+        .h(px(6.0))
+        .rounded(px(round(3.0)))
+        .bg(color)
 }
 
 #[allow(non_upper_case_globals)]
@@ -396,5 +410,55 @@ pub mod icons {
         Bold,
         "bold",
         "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4h7a4 4 0 0 1 0 8H6z'/%3E%3Cpath d='M6 12h8a4 4 0 0 1 0 8H6z'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Monitor,
+        "monitor",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='3' width='20' height='14' rx='2'/%3E%3Cpath d='M8 21h8M12 17v4'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Sun,
+        "sun",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='4'/%3E%3Cpath d='M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Moon,
+        "moon",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Palette,
+        "palette",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3a9 9 0 1 0 0 18h1.6a2.4 2.4 0 0 0 0-4.8H13a2 2 0 0 1 0-4h3.8A4.2 4.2 0 0 0 21 8.5 9 9 0 0 0 12 3z'/%3E%3Ccircle cx='7.5' cy='11' r='1' fill='currentColor'/%3E%3Ccircle cx='9.5' cy='7' r='1' fill='currentColor'/%3E%3Ccircle cx='14' cy='6.5' r='1' fill='currentColor'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Type,
+        "type",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7V5h16v2M12 5v14M8 19h8'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Sparkles,
+        "sparkles",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z'/%3E%3Cpath d='M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Bell,
+        "bell",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 8a6 6 0 1 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9'/%3E%3Cpath d='M10 21h4'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Keyboard,
+        "keyboard",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='6' width='20' height='12' rx='2'/%3E%3Cpath d='M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6'/%3E%3C/svg%3E"
+    );
+    icon!(
+        User,
+        "user",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='4'/%3E%3Cpath d='M4 21a8 8 0 0 1 16 0'/%3E%3C/svg%3E"
+    );
+    icon!(
+        Info,
+        "info",
+        "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 16v-4M12 8h.01'/%3E%3C/svg%3E"
     );
 }

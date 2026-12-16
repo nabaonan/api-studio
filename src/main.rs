@@ -25,10 +25,11 @@ fn main() -> impl std::process::Termination {
     if shot.is_none() {
         place_on_main_screen();
     }
-    let tokens = nsh_base::tokens_of(Some(include_str!("../theme.json"))).unwrap_or_else(|error| {
-        eprintln!("theme: {error}");
-        nsh_core::element::Tokens::default()
-    });
+    // Read the saved appearance before the first frame: the tokens, the
+    // corner style and the text size are all in place before anything draws.
+    let prefs = apifox_studio::theme::ThemePrefs::startup();
+    apifox_studio::theme::publish(&prefs);
+    let tokens = apifox_studio::theme::tokens_for(&prefs);
     let root = platform::Root::of::<apifox_studio::App>()
         .app_id("com.example.rustapi-studio")
         .tokens(tokens);
@@ -40,9 +41,8 @@ fn main() -> impl std::process::Termination {
             app_id: "com.example.rustapi-studio".to_owned(),
             size: window_size(),
             background: shot.is_some(),
-            // The reference screens are light; keep the same light palette
-            // even when the person's system is in dark mode.
-            appearance: nsh_core::platform::Appearance::Light,
+            // The saved appearance (light, dark or the system's).
+            appearance: prefs.appearance(),
             ..Default::default()
         },
     )
