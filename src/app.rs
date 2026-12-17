@@ -56,6 +56,7 @@ pub enum EditorTab {
     Params,
     Body,
     Headers,
+    Cookies,
     Auth,
     Tests,
     Response,
@@ -78,6 +79,7 @@ pub enum CaseTab {
 pub enum RowArea {
     Params,
     Body,
+    Cookies,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +201,7 @@ pub enum EnvTab {
 pub enum VarField {
     Param(usize),
     Header(usize),
+    Cookie(usize),
     Body,
     /// Fields of a saved 测试用例, so a case can reference variables too.
     CaseUrl(Id),
@@ -654,6 +657,14 @@ impl State {
                     self.api_mode = ApiMode::Edit;
                 }
             }
+            "params" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Edit;
+                    self.editor_tab = EditorTab::Params;
+                }
+            }
             "code" => {
                 if let Some(id) = self.ws.apis.first().map(|a| a.id) {
                     self.active = TabId::Api(id);
@@ -676,6 +687,22 @@ impl State {
                     self.active = TabId::Api(id);
                     self.tabs = vec![TabId::Api(id)];
                     self.editor_tab = EditorTab::Body;
+                    self.api_mode = ApiMode::Edit;
+                }
+            }
+            "cookies" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    if let Some(api) = self.ws.api_mut(id) {
+                        if api.cookies.iter().all(|row| row.key.trim().is_empty()) {
+                            api.cookies = vec![
+                                KvRow::new("session", "abc123", "登录会话"),
+                                KvRow::new("theme", "dark", "界面偏好"),
+                            ];
+                        }
+                    }
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.editor_tab = EditorTab::Cookies;
                     self.api_mode = ApiMode::Edit;
                 }
             }
@@ -1382,7 +1409,7 @@ fn WorkspaceShell() -> impl IntoElement {
         ApiMode::Mock
     } else if preview == "prefixmenu" {
         ApiMode::Run
-    } else if preview == "varpick" {
+    } else if preview == "varpick" || preview == "params" {
         ApiMode::Edit
     } else {
         state.with(|s| s.api_mode)
@@ -4824,6 +4851,7 @@ fn apply_kind(ctx: Ctx, menu: &KindMenu, kind: &str) {
                     let rows = match area {
                         RowArea::Params => &mut a.params,
                         RowArea::Body => &mut a.body_rows,
+                        RowArea::Cookies => &mut a.cookies,
                     };
                     if let Some(row) = row_at_mut(rows, path) {
                         let previous = row.kind.clone();
@@ -4887,6 +4915,7 @@ fn kind_popup(ctx: Ctx, menu: KindMenu) -> AnyElement {
                     .map(|a| match area {
                         RowArea::Params => row_at(&a.params, path),
                         RowArea::Body => row_at(&a.body_rows, path),
+                        RowArea::Cookies => row_at(&a.cookies, path),
                     })
                     .flatten()
                     .map(|r| r.kind.clone())
@@ -6501,6 +6530,7 @@ fn render_editor_mode(ctx: Ctx, id: Id, debug: bool) -> AnyElement {
             EditorTab::Params => request_params(ctx, id),
             EditorTab::Body => request_body(ctx, id),
             EditorTab::Headers => request_headers(ctx, id),
+            EditorTab::Cookies => request_cookies(ctx, id),
             EditorTab::Auth => request_auth(ctx, id),
             EditorTab::Tests => request_tests(ctx, id),
             EditorTab::Response => response_definition_editor(ctx, id),
@@ -7307,7 +7337,7 @@ fn dropdown_scrim(open: Signal<bool>) -> AnyElement {
 
 fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
     let current = ctx.editor_tab.get();
-    let items: [(&'static str, EditorTab, usize); 6] = [
+    let items: [(&'static str, EditorTab, usize); 7] = [
         (
             "参数",
             EditorTab::Params,
@@ -7326,6 +7356,11 @@ fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
             "请求头",
             EditorTab::Headers,
             api.headers.iter().filter(|r| !r.key.is_empty()).count(),
+        ),
+        (
+            "Cookies",
+            EditorTab::Cookies,
+            api.cookies.iter().filter(|r| !r.key.is_empty()).count(),
         ),
         (
             "认证",
@@ -7404,24 +7439,69 @@ fn request_params(ctx: Ctx, id: Id) -> AnyElement {
 }
 
 fn request_headers(ctx: Ctx, id: Id) -> AnyElement {
-    headers_editor(ctx, id)
+    request_kv_editor(ctx, id, RequestKv::Headers)
 }
 
-fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
-    let rows = ctx
-        .state
-        .with(|s| s.ws.api(id).map(|a| a.headers.clone()).unwrap_or_default());
+fn request_cookies(ctx: Ctx, id: Id) -> AnyElement {
+    request_kv_editor(ctx, id, RequestKv::Cookies)
+}
+
+/// The two request tables that hold plain key/value rows: 请求头 and Cookie.
+/// Both look and behave the same, only the target list and field differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKv {
+    Headers,
+    Cookies,
+}
+
+fn request_kv_rows(api: &ApiDef, target: RequestKv) -> &[KvRow] {
+    match target {
+        RequestKv::Headers => &api.headers,
+        RequestKv::Cookies => &api.cookies,
+    }
+}
+
+fn request_kv_rows_mut(api: &mut ApiDef, target: RequestKv) -> &mut Vec<KvRow> {
+    match target {
+        RequestKv::Headers => &mut api.headers,
+        RequestKv::Cookies => &mut api.cookies,
+    }
+}
+
+fn request_kv_editor(ctx: Ctx, id: Id, target: RequestKv) -> AnyElement {
+    let rows = ctx.state.with(|s| {
+        s.ws.api(id)
+            .map(|a| request_kv_rows(a, target).to_vec())
+            .unwrap_or_default()
+    });
+    let key_placeholder = match target {
+        RequestKv::Headers => "参数名",
+        RequestKv::Cookies => "Cookie 名",
+    };
+    let value_placeholder = match target {
+        RequestKv::Headers => "值，可写 {{变量}}",
+        RequestKv::Cookies => "Cookie 值，可写 {{变量}}",
+    };
     let mut list = view().flex_col().gap(px(5.0));
+    if target == RequestKv::Cookies {
+        list = list.child(ui::hint(
+            "这些 Cookie 会合并成一个 Cookie 请求头随请求发送，值里可以写 {{变量}}。",
+        ));
+    }
+    let mut header = view()
+        .h(px(26.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(4.0))
+        .child(view().w(px(24.0)))
+        .child(view().w(px(190.0)).child(ui::caption("参数名")))
+        .child(view().flex_1().child(ui::caption("参数值")));
+    if target == RequestKv::Cookies {
+        header = header.child(view().w(px(110.0)).child(ui::caption("类型")));
+    }
     list = list.child(
-        view()
-            .h(px(26.0))
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(4.0))
-            .child(view().w(px(24.0)))
-            .child(view().w(px(190.0)).child(ui::caption("参数名")))
-            .child(view().flex_1().child(ui::caption("值")))
+        header
             .child(view().w(px(150.0)).child(ui::caption("说明")))
             .child(view().w(px(24.0))),
     );
@@ -7430,6 +7510,10 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
         let key = row.key.clone();
         let value = row.value.clone();
         let desc = row.desc.clone();
+        let field = match target {
+            RequestKv::Headers => VarField::Header(index),
+            RequestKv::Cookies => VarField::Cookie(index),
+        };
         list = list.child(
             view()
                 .h(px(32.0))
@@ -7458,7 +7542,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                             .on_press(move || {
                                 ctx.state.with(|s| {
                                     if let Some(a) = s.ws.api_mut(id) {
-                                        let list = &mut a.headers;
+                                        let list = request_kv_rows_mut(a, target);
                                         if let Some(r) = list.get_mut(index) {
                                             r.enabled = !r.enabled;
                                             s.touch();
@@ -7486,11 +7570,12 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .border_color(ui::line())
                         .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
+                        .placeholder(key_placeholder)
                         .value(key)
                         .on_change(move |text: &str| {
                             ctx.state.with(|s| {
                                 if let Some(a) = s.ws.api_mut(id) {
-                                    let list = &mut a.headers;
+                                    let list = request_kv_rows_mut(a, target);
                                     if let Some(r) = list.get_mut(index) {
                                         r.key = text.to_string();
                                         s.touch();
@@ -7502,7 +7587,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                 .child(var_field(
                     ctx,
                     id,
-                    VarField::Header(index),
+                    field,
                     4.0,
                     true,
                     input()
@@ -7516,13 +7601,13 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .border_color(ui::line())
                         .text_size(px(ui::font(12.0)))
                         .text_color(ui::ink())
-                        .placeholder("值，可写 {{变量}}")
+                        .placeholder(value_placeholder)
                         .placeholder_color(ui::muted().light)
                         .value(value)
                         .on_change(move |text: &str| {
                             ctx.state.with(|s| {
                                 if let Some(a) = s.ws.api_mut(id) {
-                                    let list = &mut a.headers;
+                                    let list = request_kv_rows_mut(a, target);
                                     if let Some(r) = list.get_mut(index) {
                                         r.value = text.to_string();
                                         s.touch();
@@ -7531,6 +7616,24 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                             });
                         }),
                 ))
+                .when(target == RequestKv::Cookies, |v| {
+                    let kind = rows
+                        .get(index)
+                        .map(|r| r.kind.clone())
+                        .unwrap_or_else(|| "string".to_string());
+                    v.child(kind_box(
+                        ctx,
+                        &kind,
+                        KindMenu::Row {
+                            api: id,
+                            area: RowArea::Cookies,
+                            path: vec![index],
+                            x: 0.0,
+                            y: 0.0,
+                        },
+                        110.0,
+                    ))
+                })
                 .child(
                     input()
                         .w(px(150.0))
@@ -7546,7 +7649,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .on_change(move |text: &str| {
                             ctx.state.with(|s| {
                                 if let Some(a) = s.ws.api_mut(id) {
-                                    let list = &mut a.headers;
+                                    let list = request_kv_rows_mut(a, target);
                                     if let Some(r) = list.get_mut(index) {
                                         r.desc = text.to_string();
                                         s.touch();
@@ -7561,7 +7664,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
                     move || {
                         ctx.state.with(|s| {
                             if let Some(a) = s.ws.api_mut(id) {
-                                let list = &mut a.headers;
+                                let list = request_kv_rows_mut(a, target);
                                 if index < list.len() {
                                     list.remove(index);
                                     s.touch();
@@ -7585,7 +7688,7 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
             .on_press(move || {
                 ctx.state.with(|s| {
                     if let Some(a) = s.ws.api_mut(id) {
-                        let list = &mut a.headers;
+                        let list = request_kv_rows_mut(a, target);
                         list.push(KvRow::empty());
                         s.touch();
                     }
@@ -7594,9 +7697,13 @@ fn headers_editor(ctx: Ctx, id: Id) -> AnyElement {
             })
             .child(ui::icon(icons::Plus, 12.0, ui::primary()))
             .child(
-                text("添加一行")
-                    .text_size(px(ui::font(12.0)))
-                    .text_color(ui::primary()),
+                text(if target == RequestKv::Cookies {
+                    "添加参数"
+                } else {
+                    "添加一行"
+                })
+                .text_size(px(ui::font(12.0)))
+                .text_color(ui::primary()),
             ),
     );
     if window().width.0 < 820.0 {
@@ -7859,7 +7966,11 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
             .on_press(move || {
                 ctx.state.with(|s| {
                     if let Some(a) = s.ws.api_mut(id) {
-                        a.params.push(KvRow::empty());
+                        // If an empty input row is already waiting, clicking
+                        // again must not stack a second one beside it.
+                        if !a.params.iter().any(|row| row.is_blank()) {
+                            a.params.push(KvRow::empty());
+                        }
                         s.touch();
                     }
                 });
@@ -7977,6 +8088,7 @@ fn file_value_cell(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>, value: Str
                                 let rows = match area {
                                     RowArea::Params => &mut a.params,
                                     RowArea::Body => &mut a.body_rows,
+                                    RowArea::Cookies => &mut a.cookies,
                                 };
                                 if let Some(r) = row_at_mut(rows, &clear_path) {
                                     r.value.clear();
@@ -8005,6 +8117,7 @@ fn pick_value_file(ctx: Ctx, id: Id, area: RowArea, path: Vec<usize>) {
                             let rows = match area {
                                 RowArea::Params => &mut a.params,
                                 RowArea::Body => &mut a.body_rows,
+                                RowArea::Cookies => &mut a.cookies,
                             };
                             if let Some(r) = row_at_mut(rows, &path) {
                                 r.value = text;
@@ -10192,6 +10305,36 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
         headers,
         "没有额外的请求头",
     ));
+
+    let cookies: Vec<Vec<String>> = api
+        .cookies
+        .iter()
+        .filter(|r| !r.key.trim().is_empty())
+        .map(|r| {
+            vec![
+                r.key.clone(),
+                r.value.clone(),
+                if r.desc.is_empty() {
+                    "—".to_string()
+                } else {
+                    r.desc.clone()
+                },
+            ]
+        })
+        .collect();
+    if !cookies.is_empty() {
+        col = col.child(doc_table(
+            "Cookie",
+            "cookies",
+            vec![
+                ("名称", Some(190.0)),
+                ("示例值", Some(260.0)),
+                ("说明", None),
+            ],
+            cookies,
+            "没有 Cookie",
+        ));
+    }
 
     let doc_body: AnyElement = if api.body_mode == BodyMode::None {
         ui::hint("该接口没有请求体").into_element()
@@ -13734,6 +13877,7 @@ fn append_variable(api: &mut ApiDef, field: VarField, key: &str) -> bool {
     let target = match field {
         VarField::Param(index) => api.params.get_mut(index).map(|r| &mut r.value),
         VarField::Header(index) => api.headers.get_mut(index).map(|r| &mut r.value),
+        VarField::Cookie(index) => api.cookies.get_mut(index).map(|r| &mut r.value),
         VarField::Body => Some(&mut api.body),
         VarField::CaseUrl(case_id) => api
             .cases
@@ -19776,6 +19920,9 @@ fn case_api(api: &ApiDef, case: &ApiCase) -> ApiDef {
     request_api.body_mode = case.body_mode;
     request_api.body_rows = case.body_rows.clone();
     request_api.auth = case.auth.clone();
+    // The case owns its Cookie tab; the interface's rows were replaced by the
+    // case's in the block below, so don't pack the inherited list twice.
+    request_api.cookies = Vec::new();
     if !case.body.trim().is_empty() && request_api.body_mode == BodyMode::None {
         request_api.body_mode = BodyMode::Json;
     }
@@ -20173,6 +20320,9 @@ fn method_color(method: &str) -> AdaptiveColor {
 // ---------------------------------------------------------------------------
 
 fn json_view(body: &str) -> View {
+    // The stored example may be compact or hand-written without indentation;
+    // format it here so every JSON block reads with the same two-space layout.
+    let body = pretty_body(body);
     let mut list = view().flex_col().flex_shrink_0();
     for line in body.lines().take(600) {
         list = list.child(json_line(line));
@@ -20181,7 +20331,13 @@ fn json_view(body: &str) -> View {
 }
 
 fn json_line(line: &str) -> View {
+    let indent = line.chars().take_while(|c| *c == ' ').count();
+    let line = line.trim_start_matches(' ');
     let mut row = view().flex_row().flex_shrink_0();
+    if indent > 0 {
+        // Text nodes drop leading whitespace, so draw the nesting as padding.
+        row = row.pl(px(indent as f32 * ui::font(12.0) * 0.6));
+    }
     if line.trim().is_empty() {
         return row.child(
             text(" ")
@@ -20508,6 +20664,17 @@ mod tests {
             }
         }
     }"#;
+
+    #[test]
+    fn docs_json_blocks_are_pretty_printed() {
+        // Examples saved by imports or older versions can be compact; the
+        // docs view must still show them with two-space indentation.
+        assert_eq!(
+            pretty_body(r#"{"profile":{"status":"configured"},"total":2}"#),
+            "{\n  \"profile\": {\n    \"status\": \"configured\"\n  },\n  \"total\": 2\n}"
+        );
+        assert_eq!(pretty_body("plain text"), "plain text");
+    }
 
     #[test]
     fn tree_method_labels_are_short_and_keep_delete_readable() {

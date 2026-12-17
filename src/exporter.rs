@@ -64,6 +64,20 @@ pub fn to_openapi(ws: &Workspace) -> Value {
                 "example": row.value
             }));
         }
+        for row in api
+            .cookies
+            .iter()
+            .filter(|r| r.enabled && !r.key.is_empty())
+        {
+            parameters.push(json!({
+                "name": row.key,
+                "in": "cookie",
+                "required": false,
+                "schema": {"type": "string"},
+                "example": row.value,
+                "description": row.desc
+            }));
+        }
 
         let mut op = json!({
             "summary": api.name,

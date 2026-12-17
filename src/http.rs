@@ -278,6 +278,21 @@ pub fn prepare_with(
         headers.push((k, v));
     }
 
+    // The interface's Cookie tab travels as one Cookie header, the same way
+    // the original packs it. A Cookie header typed by hand is kept and the
+    // rows are appended, so neither silently wins.
+    let mut cookie_pairs: Vec<String> = Vec::new();
+    for row in api.cookies.iter().filter(|r| r.enabled) {
+        let key = row.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        cookie_pairs.push(format!("{key}={}", resolve_vars(row.value.trim(), env)));
+    }
+    if !cookie_pairs.is_empty() {
+        append_cookie_header(&mut headers, &cookie_pairs.join("; "));
+    }
+
     apply_global_params(&mut url, &mut headers, global_params, env);
 
     let has_content_type = headers
@@ -373,6 +388,22 @@ pub fn prepare_with(
     })
 }
 
+/// Append a Cookie payload to the request headers, keeping any Cookie header
+/// that is already there instead of replacing it.
+pub(crate) fn append_cookie_header(headers: &mut Vec<(String, String)>, payload: &str) {
+    if let Some(existing) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+    {
+        if !existing.1.is_empty() {
+            existing.1.push_str("; ");
+        }
+        existing.1.push_str(payload);
+    } else {
+        headers.push(("Cookie".to_string(), payload.to_string()));
+    }
+}
+
 pub(crate) fn apply_global_params(
     url: &mut String,
     headers: &mut Vec<(String, String)>,
@@ -406,21 +437,8 @@ pub(crate) fn apply_global_params(
             _ => {}
         }
     }
-    if cookies.is_empty() {
-        return;
-    }
-    if let Some(existing) = headers
-        .iter_mut()
-        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-    {
-        for cookie in cookies {
-            if !existing.1.is_empty() {
-                existing.1.push_str("; ");
-            }
-            existing.1.push_str(&cookie);
-        }
-    } else {
-        headers.push(("Cookie".to_string(), cookies.join("; ")));
+    if !cookies.is_empty() {
+        append_cookie_header(headers, &cookies.join("; "));
     }
 }
 
@@ -466,9 +484,8 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
 
     let mut header_map = HeaderMap::new();
     for (k, v) in &req.headers {
-        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
-            format!("请求头名称不合法：{k}（只能包含字母、数字和 - _ . 等符号）")
-        })?;
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| format!("请求头名称不合法：{k}（只能包含字母、数字和 - _ . 等符号）"))?;
         // Write the value as UTF-8 bytes instead of `HeaderValue::from_str`,
         // which rejects everything above ASCII. A global header such as
         // `platform-user: 张三` used to be dropped here without any message,
@@ -911,6 +928,43 @@ mod tests {
         let text = String::from_utf8_lossy(bytes);
         assert!(text.contains("\"trace\":\"global-key\""));
         assert!(text.contains("\"name\":\"Ada\""));
+    }
+
+    #[test]
+    fn interface_cookie_rows_pack_into_one_cookie_header() {
+        let env = Environment {
+            vars: vec![
+                KvRow::new("baseUrl", "https://api.test", ""),
+                KvRow::new("id", "42", ""),
+            ],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "cookies");
+        api.url = "{{baseUrl}}/users".to_string();
+        // A hand-typed Cookie header is kept; the rows are appended.
+        api.headers = vec![KvRow::new("Cookie", "typed=1", "")];
+        api.cookies = vec![
+            KvRow::new("session", "{{id}}", ""),
+            KvRow::new("theme", "dark", ""),
+            KvRow::new("skip", "me", ""),
+        ];
+        api.cookies[2].enabled = false;
+        let req = prepare(&api, Some(&env)).unwrap();
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default();
+        assert_eq!(cookie, "typed=1; session=42; theme=dark");
+        // Empty names are ignored and only one Cookie header goes out.
+        assert_eq!(
+            req.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .count(),
+            1
+        );
     }
 
     #[test]

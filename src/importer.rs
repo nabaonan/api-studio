@@ -394,6 +394,7 @@ fn import_openapi(root: &Value) -> Result<ImportOutcome, String> {
                 params.extend(list.iter().cloned());
             }
             let mut headers: Vec<KvRow> = Vec::new();
+            let mut cookies: Vec<KvRow> = Vec::new();
             for p in &params {
                 let p = resolve_ref(root, p);
                 let Some(obj) = p.as_object() else { continue };
@@ -419,6 +420,7 @@ fn import_openapi(root: &Value) -> Result<ImportOutcome, String> {
                     .unwrap_or_else(|| placeholder_for_param(root, obj, pname));
                 match location {
                     "header" => headers.push(KvRow::new(pname, &example, desc)),
+                    "cookie" => cookies.push(KvRow::new(pname, &example, desc)),
                     "query" | "path" => {
                         let mut row = KvRow::new(pname, &example, desc);
                         row.enabled = required || !example.is_empty();
@@ -428,13 +430,11 @@ fn import_openapi(root: &Value) -> Result<ImportOutcome, String> {
                     _ => {}
                 }
             }
-            if api.params.is_empty() {
-                api.params.push(KvRow::empty());
-            }
             if headers.is_empty() {
                 headers.push(KvRow::empty());
             }
             api.headers = headers;
+            api.cookies = cookies;
 
             if let Some(body) = request_body_example(root, op) {
                 api.body_mode = BodyMode::Json;
@@ -982,7 +982,7 @@ fn postman_api(item: &Value, request: &Value, folder: u64) -> Option<ApiDef> {
         .unwrap_or("GET")
         .to_ascii_uppercase();
     let url_value = request.get("url")?;
-    let (url, mut params) = postman_url(url_value);
+    let (url, params) = postman_url(url_value);
     if url.is_empty() {
         return None;
     }
@@ -1140,9 +1140,6 @@ fn postman_api(item: &Value, request: &Value, folder: u64) -> Option<ApiDef> {
             }
             _ => {}
         }
-    }
-    if params.is_empty() {
-        params.push(KvRow::empty());
     }
     api.params = params;
     api.tests = vec![
@@ -1338,6 +1335,35 @@ mod tests {
             .components
             .iter()
             .any(|c| c.name == "BearerAuth" && c.group == "鉴权组件"));
+    }
+
+    #[test]
+    fn openapi_single_parameter_has_one_input_only() {
+        let doc = r##"{
+  "openapi": "3.0.0",
+  "info": { "title": "One param" },
+  "paths": {
+    "/v1/responses/{id}": {
+      "get": {
+        "summary": "Get response",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "ok" } }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        assert_eq!(out.apis.len(), 1);
+        let params = &out.apis[0].params;
+        assert_eq!(
+            params.len(),
+            1,
+            "one parameter must not keep a placeholder row"
+        );
+        assert_eq!(params[0].key, "id");
+        assert!(!params[0].is_blank());
     }
 
     #[test]

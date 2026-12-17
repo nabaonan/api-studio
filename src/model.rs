@@ -54,6 +54,15 @@ impl KvRow {
             children: Vec::new(),
         }
     }
+    /// A row the person has not filled in yet. These are editor placeholders,
+    /// not parameters: they must never be counted or shown next to a real row
+    /// as if they were another parameter.
+    pub fn is_blank(&self) -> bool {
+        self.key.trim().is_empty()
+            && self.value.trim().is_empty()
+            && self.desc.trim().is_empty()
+            && self.children.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +350,7 @@ impl ApiCase {
                 crate::mock::format_json(&api.body)
             },
             body_rows: api.body_rows.clone(),
-            cookies: Vec::new(),
+            cookies: api.cookies.clone(),
             auth: api.auth.clone(),
             assertions: Vec::new(),
             last_response: None,
@@ -573,6 +582,10 @@ pub struct ApiDef {
     pub params: Vec<KvRow>,
     #[serde(default)]
     pub headers: Vec<KvRow>,
+    /// Cookie rows, packed into one `Cookie` header when the interface is
+    /// sent, the same way Apifox's Cookie tab works.
+    #[serde(default)]
+    pub cookies: Vec<KvRow>,
     #[serde(default = "default_body_mode")]
     pub body_mode: BodyMode,
     #[serde(default)]
@@ -639,8 +652,12 @@ impl ApiDef {
             method: "GET".to_string(),
             url: "{{baseUrl}}/".to_string(),
             description: String::new(),
-            params: vec![KvRow::empty()],
+            // Parameters start empty; the “添加参数” row creates the first
+            // input. Seeding a blank row here made imports and the add button
+            // stack a second empty input beside the only real parameter.
+            params: Vec::new(),
             headers: vec![KvRow::empty()],
+            cookies: vec![KvRow::empty()],
             body_mode: BodyMode::None,
             body: String::new(),
             body_rows: Vec::new(),
@@ -1991,6 +2008,25 @@ impl Workspace {
             self.dedupe_imported_apis();
             self.version = 8;
         }
+        // Older OpenAPI imports kept the editor's empty placeholder row
+        // beside the real ones, so an interface with one parameter showed a
+        // second empty input. Placeholders carry no data; drop them from the
+        // active project and every saved project snapshot.
+        self.clear_blank_param_rows();
+    }
+
+    /// Remove unfilled parameter placeholder rows. A blank row only exists
+    /// while the person is typing; saving it next to a real parameter made
+    /// the table look like it had an extra parameter.
+    pub fn clear_blank_param_rows(&mut self) {
+        for api in &mut self.apis {
+            api.params.retain(|row| !row.is_blank());
+        }
+        for project in &mut self.projects {
+            for api in &mut project.data.apis {
+                api.params.retain(|row| !row.is_blank());
+            }
+        }
     }
 
     /// Drop exact duplicate interfaces left by earlier imports. Two rows are
@@ -2626,6 +2662,19 @@ mod tests {
         assert!(restored.global_params[0].enabled);
         assert!(!restored.global_params[1].enabled);
         assert_eq!(restored.global_params[1].value, "张三");
+    }
+
+    #[test]
+    fn blank_parameter_placeholders_are_dropped() {
+        let mut ws = crate::seed::demo_workspace();
+        let id = ws.apis.first().map(|a| a.id).unwrap();
+        ws.api_mut(id).unwrap().params = vec![KvRow::empty(), KvRow::new("id", "1", "路径参数")];
+        assert!(ws.api(id).unwrap().params.iter().any(|row| row.is_blank()));
+        ws.clear_blank_param_rows();
+        let params = &ws.api(id).unwrap().params;
+        assert!(!params.iter().any(|row| row.is_blank()));
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].key, "id");
     }
 
     #[test]

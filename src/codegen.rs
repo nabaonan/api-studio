@@ -135,6 +135,17 @@ fn request(api: &ApiDef) -> Request {
         Some(api.body.clone())
     };
 
+    let cookie = api
+        .cookies
+        .iter()
+        .filter(|row| row.enabled && !row.key.trim().is_empty())
+        .map(|row| format!("{}={}", row.key.trim(), row.value.trim()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !cookie.is_empty() {
+        crate::http::append_cookie_header(&mut headers, &cookie);
+    }
+
     if body.is_some()
         && !headers
             .iter()
@@ -867,6 +878,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn generated_code_carries_the_cookie_tab() {
+        let mut api = demo();
+        api.headers
+            .push(crate::model::KvRow::new("Cookie", "typed=1", ""));
+        api.cookies = vec![
+            crate::model::KvRow::new("session", "abc", ""),
+            crate::model::KvRow::new("skip", "me", ""),
+        ];
+        api.cookies[1].enabled = false;
+        let request = request(&api);
+        let cookie = request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        assert_eq!(cookie, "typed=1; session=abc");
+        let shell = LANGUAGES
+            .iter()
+            .position(|language| language.name == "Shell")
+            .unwrap();
+        let code = snippet(&api, shell, 0);
+        assert!(code.contains("Cookie: typed=1; session=abc"));
     }
 
     #[test]
