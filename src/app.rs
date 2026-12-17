@@ -137,6 +137,9 @@ impl ApiMode {
 pub enum ResponseTab {
     Body,
     Headers,
+    /// The request that was actually sent: method, address and every header,
+    /// so 全局参数 are visible instead of only promised.
+    Request,
     Tests,
 }
 
@@ -5622,7 +5625,7 @@ fn connect_ws(ctx: Ctx, id: Id) {
     let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
         return;
     };
-    let url = resolved_ws_url(ctx, &api);
+    let mut url = resolved_ws_url(ctx, &api);
     if !(url.starts_with("ws://") || url.starts_with("wss://")) {
         ctx.toast(
             "WebSocket 地址需要以 ws:// 或 wss:// 开头",
@@ -5630,12 +5633,23 @@ fn connect_ws(ctx: Ctx, id: Id) {
         );
         return;
     }
-    let headers: Vec<(String, String)> = api
+    // The handshake is a request too: resolve variables and attach the
+    // project's 全局参数 so a shared token header also reaches sockets.
+    let (env, global_params) = ctx
+        .state
+        .with(|s| (s.ws.request_environment(), s.ws.global_params.clone()));
+    let mut headers: Vec<(String, String)> = api
         .headers
         .iter()
         .filter(|h| h.enabled && !h.key.trim().is_empty())
-        .map(|h| (h.key.trim().to_string(), h.value.clone()))
+        .map(|h| {
+            (
+                h.key.trim().to_string(),
+                crate::http::resolve_vars(h.value.trim(), env.as_ref()),
+            )
+        })
         .collect();
+    crate::http::apply_global_params(&mut url, &mut headers, &global_params, env.as_ref());
     ctx.state.with(|s| {
         s.ws_sessions.retain(|session| session.api_id != id);
         s.ws_sessions.push(WsSession::connect(id, &url, headers));
@@ -12385,6 +12399,17 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
     let response = api.last_response.clone();
     let send_error = api.last_error.clone();
     let in_flight = ctx.state.with(|s| s.is_sending(id));
+    // How many enabled 全局参数 rode along with the last send. The chip is
+    // the quick answer to "did my global headers go out?".
+    let sent_globals = ctx.state.with(|s| {
+        let sent = s.ws.api(id).and_then(|a| a.last_sent.as_ref()).is_some();
+        let enabled = s.ws.global_params.iter().filter(|p| p.enabled).count();
+        if sent {
+            enabled
+        } else {
+            0
+        }
+    });
     let error = ctx.state.with(|s| {
         s.ws.api(id).and_then(|a| {
             a.tests.iter().find_map(|t| {
@@ -12441,6 +12466,25 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                     .text_color(ui::muted()),
                 )
                 .child(view().flex_1())
+                .when(sent_globals > 0, move |v| {
+                    v.child(
+                        view()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(ui::round(5.0)))
+                            .bg(ui::primary().opacity(0.12))
+                            .hover(|s| s.bg(ui::primary().opacity(0.2)))
+                            .on_press(move || {
+                                ctx.response_tab.set(ResponseTab::Request);
+                                ctx.bump();
+                            })
+                            .child(
+                                text(format!("全局参数 {sent_globals} 项已带上"))
+                                    .text_size(px(ui::font(10.0)))
+                                    .text_color(ui::primary()),
+                            ),
+                    )
+                })
                 .child(match &response {
                     Some(resp) if resp.is_json() => ui::badge("JSON", ui::tok("info")),
                     Some(resp) => ui::badge(
@@ -12487,6 +12531,7 @@ fn response_body(
     for (tab, label) in [
         (ResponseTab::Body, "响应体"),
         (ResponseTab::Headers, "响应头"),
+        (ResponseTab::Request, "请求"),
         (ResponseTab::Tests, "断言"),
     ] {
         let selected = current == tab;
@@ -12558,6 +12603,69 @@ fn response_body(
                 }
             } else {
                 list = list.child(ui::hint("暂无响应头"));
+            }
+            scroll().flex_1().child(list).into_element()
+        }
+        ResponseTab::Request => {
+            let sent = ctx
+                .state
+                .with(|s| s.ws.api(id).and_then(|a| a.last_sent.clone()));
+            let mut list = view().flex_col().gap(px(5.0)).p(px(12.0));
+            match sent {
+                Some(sent) => {
+                    list = list
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(ui::badge(sent.method.clone(), ui::primary()))
+                                .child(
+                                    text(sent.url.clone())
+                                        .text_size(px(ui::font(11.5)))
+                                        .font_family(ui::mono())
+                                        .text_color(ui::ink()),
+                                ),
+                        )
+                        .child(ui::caption(format!(
+                            "请求头 · {} 项（全局参数已合并）",
+                            sent.headers.len()
+                        )));
+                    for (key, value) in &sent.headers {
+                        list = list.child(
+                            view()
+                                .flex_row()
+                                .gap(px(8.0))
+                                .child(
+                                    text(key.clone())
+                                        .w(px(190.0))
+                                        .text_size(px(ui::font(11.5)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ui::muted()),
+                                )
+                                .child(
+                                    text(value.clone())
+                                        .flex_1()
+                                        .text_size(px(ui::font(11.5)))
+                                        .font_family(ui::mono())
+                                        .text_color(ui::ink()),
+                                ),
+                        );
+                    }
+                    if !sent.body.trim().is_empty() {
+                        list = list.child(ui::caption("请求体")).child(
+                            text(pretty_body(&sent.body))
+                                .text_size(px(ui::font(11.5)))
+                                .font_family(ui::mono())
+                                .text_color(ui::ink()),
+                        );
+                    }
+                }
+                None => {
+                    list = list.child(ui::hint(
+                        "还没有发送过请求。发送一次后，这里会显示实际发出的地址、请求头（含全局参数）和请求体。",
+                    ))
+                }
             }
             scroll().flex_1().child(list).into_element()
         }
@@ -16637,6 +16745,14 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
         );
     }
 
+    let enabled_total = params.iter().filter(|p| p.enabled).count();
+    let in_tab: Vec<&GlobalParam> = params
+        .iter()
+        .filter(|p| p.location.eq_ignore_ascii_case(&kind))
+        .collect();
+    let tab_all_enabled = !in_tab.is_empty() && in_tab.iter().all(|p| p.enabled);
+    let tab_has_params = !in_tab.is_empty();
+    let toggle_kind = kind.clone();
     let mut list = view().flex_col().gap(px(4.0));
     list = list
         .child(
@@ -16650,8 +16766,41 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
-                .child(ui::badge("随每个请求发送", ui::primary()))
+                .child(ui::badge(
+                    format!("已启用 {enabled_total} 项"),
+                    ui::primary(),
+                ))
+                .child(ui::hint("随每个请求发送"))
                 .child(view().flex_1())
+                .when(tab_has_params, move |v| {
+                    v.child(
+                        view()
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(ui::round(5.0)))
+                            .hover(|s| s.bg(ui::tok("muted")))
+                            .on_press(move || {
+                                ctx.state.with(|s| {
+                                    for p in s.ws.global_params.iter_mut() {
+                                        if p.location.eq_ignore_ascii_case(&toggle_kind) {
+                                            p.enabled = !tab_all_enabled;
+                                        }
+                                    }
+                                    s.touch();
+                                });
+                                ctx.bump();
+                            })
+                            .child(
+                                text(if tab_all_enabled {
+                                    "全部停用"
+                                } else {
+                                    "全部启用"
+                                })
+                                .text_size(px(ui::font(11.0)))
+                                .text_color(ui::primary()),
+                            ),
+                    )
+                })
                 .child(ui::hint("接口自己的同名参数优先")),
         )
         .child(tabs)
@@ -19530,6 +19679,16 @@ fn send_request(ctx: Ctx, id: Id) {
     let token = ctx.state.with(|s| s.begin_request(id, timeout_ms));
     ctx.bump();
     let request = crate::http::prepare_with(&api, env.as_ref(), &global_params);
+    // Remember what is about to go out so the 请求 tab can show the final
+    // address and headers, 全局参数 included.
+    if let Ok(prepared) = &request {
+        let sent = crate::model::SentRequest::from_prepared(prepared);
+        ctx.state.with(|s| {
+            if let Some(api) = s.ws.api_mut(id) {
+                api.last_sent = Some(sent);
+            }
+        });
+    }
     // The task is detached from the button that started it: a view that goes
     // away must not cancel the request and leave the interface stuck.
     Owner::detached().run(move || {

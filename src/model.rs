@@ -542,11 +542,27 @@ fn fields_from_value(value: &serde_json::Value, depth: usize) -> Vec<ResponseFie
         .collect()
 }
 
+/// A snapshot of one outgoing request, ready to display in the 请求 tab.
+/// Kept in memory only, and rebuilt for every send.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SentRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// The body as text, or a short description for form / file bodies.
+    pub body: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiDef {
     pub id: Id,
     pub name: String,
     pub folder: Id,
+    /// The request that was last sent, kept so the 请求 tab can show exactly
+    /// which method, address and headers (including 全局参数) went out. It is
+    /// not saved: it describes one send, not the interface definition.
+    #[serde(skip)]
+    pub last_sent: Option<SentRequest>,
     #[serde(default)]
     pub kind: ApiKind,
     pub method: String,
@@ -640,6 +656,7 @@ impl ApiDef {
             mock_delay_ms: 0,
             mock_expectations: Vec::new(),
             last_response: None,
+            last_sent: None,
             last_error: None,
             ws_messages: Vec::new(),
         }
@@ -2593,6 +2610,22 @@ mod tests {
         assert!(ws.remove_environment(first));
         assert_eq!(ws.active_env, ws.environments.first().map(|e| e.id));
         assert!(!ws.remove_environment(999_999));
+    }
+
+    #[test]
+    fn global_parameters_keep_their_enabled_flag_across_saves() {
+        let mut ws = crate::seed::demo_workspace();
+        ws.global_params = vec![
+            GlobalParam::new("Header", "x-project-id", "21229642152", "项目号"),
+            GlobalParam::new("Header", "platform-user", "张三", ""),
+        ];
+        ws.global_params[1].enabled = false;
+        let text = serde_json::to_string(&ws).unwrap();
+        let restored: Workspace = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.global_params.len(), 2);
+        assert!(restored.global_params[0].enabled);
+        assert!(!restored.global_params[1].enabled);
+        assert_eq!(restored.global_params[1].value, "张三");
     }
 
     #[test]

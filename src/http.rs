@@ -11,6 +11,7 @@ use reqwest::Method;
 
 use crate::model::{
     ApiDef, AuthAddTo, AuthKind, BodyMode, Environment, GlobalParam, KvRow, ResponseData,
+    SentRequest,
 };
 
 #[derive(Clone, Debug)]
@@ -152,6 +153,35 @@ fn row_wire_value(row: &KvRow) -> String {
         serde_json::to_string(&row_json(row)).unwrap_or_else(|_| row.value.clone())
     } else {
         row.value.clone()
+    }
+}
+
+impl SentRequest {
+    /// Describe a prepared request for the 请求 tab: the final address after
+    /// variables and global query parameters, every header that will be sent,
+    /// and the body as readable text.
+    pub fn from_prepared(req: &PreparedRequest) -> Self {
+        let body = match &req.body {
+            RequestBody::None => String::new(),
+            RequestBody::Raw(bytes) => String::from_utf8_lossy(bytes).to_string(),
+            RequestBody::Multipart(rows) => rows
+                .iter()
+                .map(|row| {
+                    if row.kind == "file" {
+                        format!("{} = 文件 {}", row.key, row.value)
+                    } else {
+                        format!("{} = {}", row.key, row_wire_value(row))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        Self {
+            method: req.method.clone(),
+            url: req.url.clone(),
+            headers: req.headers.clone(),
+            body,
+        }
     }
 }
 
@@ -343,7 +373,7 @@ pub fn prepare_with(
     })
 }
 
-fn apply_global_params(
+pub(crate) fn apply_global_params(
     url: &mut String,
     headers: &mut Vec<(String, String)>,
     params: &[GlobalParam],
@@ -436,12 +466,16 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
 
     let mut header_map = HeaderMap::new();
     for (k, v) in &req.headers {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            header_map.append(name, value);
-        }
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+            format!("请求头名称不合法：{k}（只能包含字母、数字和 - _ . 等符号）")
+        })?;
+        // Write the value as UTF-8 bytes instead of `HeaderValue::from_str`,
+        // which rejects everything above ASCII. A global header such as
+        // `platform-user: 张三` used to be dropped here without any message,
+        // so the request looked like it never carried the global parameters.
+        let value = HeaderValue::from_bytes(v.as_bytes())
+            .map_err(|_| format!("请求头 {k} 的值包含不能发送的字符：{v}"))?;
+        header_map.append(name, value);
     }
     builder = builder.headers(header_map);
 
@@ -877,6 +911,77 @@ mod tests {
         let text = String::from_utf8_lossy(bytes);
         assert!(text.contains("\"trace\":\"global-key\""));
         assert!(text.contains("\"name\":\"Ada\""));
+    }
+
+    #[test]
+    fn disabled_global_parameters_are_not_attached() {
+        let env = Environment {
+            id: 0,
+            name: "test".to_string(),
+            vars: Vec::new(),
+        };
+        let mut api = ApiDef::empty(1, 1, "toggle");
+        api.url = "https://api.test/ping".to_string();
+        let mut off = GlobalParam::new("Header", "x-muted", "nope", "");
+        off.enabled = false;
+        let params = vec![
+            off,
+            GlobalParam::new("Header", "x-live", "yes", ""),
+            GlobalParam::new("Query", "debug", "0", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &params).unwrap();
+        assert!(
+            !req.headers.iter().any(|(k, _)| k == "x-muted"),
+            "a disabled global header must stay off the wire"
+        );
+        assert!(req.headers.iter().any(|(k, v)| k == "x-live" && v == "yes"));
+        assert!(req.url.contains("debug=0"));
+    }
+
+    #[test]
+    fn sent_request_shows_final_url_and_global_headers() {
+        let env = Environment {
+            vars: vec![
+                KvRow::new("baseUrl", "https://api.test", ""),
+                KvRow::new("apikey", "global-key", ""),
+            ],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "global params");
+        api.url = "{{baseUrl}}/users".to_string();
+        let params = vec![
+            GlobalParam::new("Header", "x-project-id", "21229642152", ""),
+            // A non-ASCII value must reach the wire, not vanish.
+            GlobalParam::new("Header", "platform-user", "张三", ""),
+            GlobalParam::new("Header", "platform-token", "{{apikey}}", ""),
+            GlobalParam::new("Query", "source", "rustapi", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &params).unwrap();
+        let sent = SentRequest::from_prepared(&req);
+        assert_eq!(sent.method, "GET");
+        assert!(sent.url.contains("/users?source=rustapi"), "{}", sent.url);
+        let header = |name: &str| {
+            sent.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(header("x-project-id"), Some("21229642152".to_string()));
+        assert_eq!(header("platform-user"), Some("张三".to_string()));
+        assert_eq!(header("platform-token"), Some("global-key".to_string()));
+    }
+
+    #[test]
+    fn invalid_header_name_is_reported_instead_of_dropped() {
+        let req = PreparedRequest {
+            method: "GET".to_string(),
+            url: "http://127.0.0.1:1/ping".to_string(),
+            headers: vec![("坏名字".to_string(), "value".to_string())],
+            body: RequestBody::None,
+            timeout_ms: 1_000,
+        };
+        let error = send_prepared(&req).expect_err("a header name with Chinese is invalid");
+        assert!(error.contains("请求头名称不合法"), "{error}");
     }
 
     #[test]

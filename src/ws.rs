@@ -198,9 +198,9 @@ fn run(
         }
     };
     for (key, value) in headers {
-        if let (Ok(name), Ok(value)) = (
+        if let (Ok(name), Some(value)) = (
             key.parse::<tungstenite::http::HeaderName>(),
-            value.parse::<tungstenite::http::HeaderValue>(),
+            tungstenite::http::HeaderValue::from_bytes(value.as_bytes()).ok(),
         ) {
             request.headers_mut().insert(name, value);
         }
