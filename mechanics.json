@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "status colour classes",
+      "group": "docs",
+      "value": "2xx green, 3xx blue, 4xx gold, >=500 red (no upper bound, so 6xx is red too), other blue",
+      "source": "dist/renderer/98772.7cf8225d.async.js module 17951 function f (xj) at byte 115752 (last arm is >= 500)"
+    },
+    {
+      "name": "2xx status colour",
+      "group": "docs",
+      "value": "#17B26A",
+      "source": "dist/renderer/index.efe6d7b0.css [data-theme=light] --ui-green-6; bg #E3F6ED, border #D1F0E1"
+    },
+    {
+      "name": "3xx status colour",
+      "group": "docs",
+      "value": "#2E90FA",
+      "source": "dist/renderer/index.efe6d7b0.css --ui-blue-6; bg #E6F2FE, border #D5E9FE"
+    },
+    {
+      "name": "4xx status colour",
+      "group": "docs",
+      "value": "#F79009",
+      "source": "dist/renderer/index.efe6d7b0.css --ui-gold-6; bg #FEF2E1, border #FDE9CE"
+    },
+    {
+      "name": "5xx status colour",
+      "group": "docs",
+      "value": "#F04438",
+      "source": "dist/renderer/index.efe6d7b0.css --ui-red-6; bg #FDE9E7, border #FCDAD7"
+    },
+    {
+      "name": "status short names",
+      "group": "docs",
+      "value": "200 OK, 201 Created, 204 No Content, 301 Moved Permanently, 302 Found, 304 Not Modified, 400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found, 405 Method Not Allowed, 409 Conflict, 422 Unprocessable Entity, 429 Too Many Requests, 500 Server Error, 502 Bad Gateway, 503 Service Unavailable",
+      "source": "dist/renderer/98772.7cf8225d.async.js module 195331 export UE table at byte 110612"
+    },
+    {
+      "name": "status tab order",
+      "group": "docs",
+      "value": "numeric ascending, default excluded",
+      "source": "Object.keys(responses).filter(k => k !== 'default') in module 673976 function eu at byte 45103"
+    },
+    {
+      "name": "status code font weight",
+      "group": "docs",
+      "value": 600,
+      "source": "async_panel_specs.4b8ee90a.css .responseCode-EGqh4y"
+    },
+    {
+      "name": "status tab label gap",
+      "group": "docs",
+      "value": 4,
+      "unit": "px",
+      "source": "async_panel_specs.4b8ee90a.css .responseTabLabel-RnPDch"
+    },
+    {
+      "name": "status tab name maximum width",
+      "group": "docs",
+      "value": 200,
+      "unit": "px",
+      "source": "async_panel_specs.4b8ee90a.css .responseTabName-N3PhBP"
+    },
+    {
+      "name": "editor response tab name maximum width",
+      "group": "editor",
+      "value": 250,
+      "unit": "px",
+      "source": "dist/renderer/75562.06930afc.css .response__tab-name-CxJpvS"
+    },
+    {
+      "name": "response example indentation",
+      "group": "docs",
+      "value": 2,
+      "unit": "spaces",
+      "source": "JSON.stringify(example, null, 2) in module 17951 function y (OK)"
+    },
+    {
+      "name": "per-status Mock query parameter",
+      "group": "mock",
+      "value": "apifoxResponseId",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 450620 `${l.A3}ResponseId` at byte 5971; A3='apifox'"
+    },
+    {
+      "name": "per-status Mock rows",
+      "group": "mock",
+      "value": "one row per documented response; first row has no query, later rows add ?apifoxResponseId=<id>",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 450620 source label at byte 7075, default row at byte 7015"
+    },
+    {
+      "name": "Mock base path",
+      "group": "mock",
+      "value": "http://127.0.0.1:{port}/m1/{projectId}-{version}-{service}{path}",
+      "source": "dist/renderer/index.0bd97205c9f6a349.js module 169508 S/TZ"
+    },
+    {
+      "name": "original local Mock default port",
+      "group": "mock",
+      "value": 4523,
+      "source": "dist/renderer/index.0bd97205c9f6a349.js module 169508 M=Number('4523') at byte 143534; now mock::DEFAULT_PORT in src/mock.rs"
+    },
+    {
+      "name": "imported response keys",
+      "group": "import",
+      "value": "numeric statuses only; default and 2XX are skipped",
+      "source": "app/src/importer.rs parse_responses; matches module 673976 filter"
+    },
+    {
+      "name": "response example display name",
+      "group": "import",
+      "value": "example.summary, else the examples map key; cut to 100 characters",
+      "source": "dist/renderer/92801.9aa60961.async.js module 364035 getExampleValueAndSummary at byte 47001; processSingleResponse at byte 56910; \"\".concat(d||n).substring(0,100) at bytes 57557-57573"
+    },
+    {
+      "name": "path-conflict query parameter",
+      "group": "mock",
+      "value": "apifoxApiId=<api.id> before apifoxResponseId",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 502594 function d at byte 44035; hasPathConflict && identityPattern.type === 'methodAndPath'"
+    },
+    {
+      "name": "native launcher fuse gate",
+      "group": "native",
+      "value": "IsRunAsNodeEnabled and ELECTRON_RUN_AS_NODE choose ElectronMain vs ElectronInitializeICUandStartNode",
+      "source": "Mach-O entry 0x1000005A8; ELECTRON_RUN_AS_NODE string 0x1000007C4"
+    },
+    {
+      "name": "native closed-stdio fallback",
+      "group": "native",
+      "value": "fstat(0/1/2); on EBADF (errno 9) freopen /dev/null with r for stdin, w for stdout/stderr",
+      "source": "Mach-O sub_100000608 0x100000608; mode bytes 0x1000007E3 (r) and 0x1000007E5 (w)"
+    },
+    {
+      "name": "Mock URL path templates",
+      "group": "mock",
+      "value": "every remaining {name} in the path becomes 1",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 502594 (byte 44035), function d (byte 44290); p.replace(/\\{[^{}]+\\}/g,\"1\") at byte 45192"
+    },
+    {
+      "name": "Mock URL query preservation",
+      "group": "mock",
+      "value": "the interface URL query is kept; apifoxApiId is first and apifoxResponseId last",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 502594 function d (byte 44290); qs.stringify(u) then `&${s}=${n}` at byte 45652"
+    },
+    {
+      "name": "Mock URL id mode",
+      "group": "mock",
+      "value": "a path not starting with / uses /idMode/<api.id>",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 502594 function d (byte 44290); e.path.startsWith(\"/\") branch at byte 44518"
+    },
+    {
+      "name": "example name truncation unit",
+      "group": "import",
+      "value": "UTF-16 code units, not Unicode scalars (JavaScript substring(0,100))",
+      "source": "dist/renderer/92801.9aa60961.async.js module 364035 processSingleResponse method at byte 56910; \"\".concat(d||n) at byte 57557, substring(0,100) at byte 57573"
+    },
+    {
+      "name": "status tab style",
+      "group": "docs",
+      "value": "card tabs (Ant Design type=card): 2px gutter, 8px top radius, inactive fill #F2F3F5, active white merged into the card",
+      "source": "dist/renderer/index.efe6d7b0.css --ui-tabs-card-* (height 42px, gutter 2px, head background var(--ui-fill-3), active var(--ui-component-background), radius var(--ui-border-radius-base)=8px); doc tabs use <Tabs type='card'> in 98772.7cf8225d.async.js function eu at byte 45,096"
+    },
+    {
+      "name": "status tab label",
+      "group": "docs",
+      "value": "the bare status code; no short name or description",
+      "source": "user request 2026-12-17; original label function eh in 98772.7cf8225d.async.js at byte 45,581 combined code + (UE[e] || description), which the rebuild deliberately drops"
+    },
+    {
+      "name": "status tab height",
+      "group": "docs",
+      "value": 42,
+      "unit": "px",
+      "source": "dist/renderer/index.efe6d7b0.css --ui-tabs-card-height:42px at byte 84738; applied by CARD_TAB_HEIGHT in src/app.rs status_card_tabs"
+    },
+    {
+      "name": "response editor tab order",
+      "group": "docs",
+      "value": "status code cards, then code/name/content-type row, description, body structure, examples, folded Headers",
+      "source": "original edit response pane: modules 38929.0023261b.async.js 779437 em/ec + 298033 Ay tab label; example strip 75562.4355bffa.async.js 443734 D"
+    },
+    {
+      "name": "example tab style",
+      "group": "docs",
+      "value": "card tabs named after each example, '+ 添加' at the right, same 2px gutter and top-radius shape",
+      "source": "dist/renderer/75562.4355bffa.async.js module 443734 component D at byte 62064; tabBarGutter:2 at byte 62908; CSS responseExamples-NkMHc5 .actions-wrap padding 16px"
+    },
+    {
+      "name": "example edit reveal",
+      "group": "docs",
+      "value": "hovering the example content fades in the pencil and bin at its top-right; clicking the pencil opens the edit dialog",
+      "source": "original .actions-wrap + .action-dutwGI in 75562.06930afc.css (actions absolute top-right, 24x24 icon); user request 2026-12-17 asks for hover edit"
+    },
+    {
+      "name": "example dialog title",
+      "group": "docs",
+      "value": "添加示例 when new, 修改示例 when editing an existing example",
+      "source": "locale zh-CN api.createResponseExampleModal.title / api.editResponseExampleModal.title; module 443734 R at byte 60,684"
+    },
+    {
+      "name": "example dialog fields",
+      "group": "docs",
+      "value": "示例名称, 示例值 (JSON editor with line numbers and 自动生成), optional + 描述, OAS key, optional OAS 扩展 (JSON object)",
+      "source": "2527.4ac45ab4.async.js module 751720 component X at byte 17377: name/value, description at byte 16060, oasKey at byte 16229, oasExtensions at byte 16420; attachment picture-83 OCR"
+    },
+    {
+      "name": "example dialog width",
+      "group": "docs",
+      "value": 720,
+      "unit": "px",
+      "source": "dist/renderer/75562.4355bffa.async.js module 443734 component R at byte 60648, size:\"720\" at byte 60809; 2527.4ac45ab4.async.js module 751720 component X at byte 17377, size:\"720\" at byte 17743"
+    },
+    {
+      "name": "example JSON indentation",
+      "group": "docs",
+      "value": "four spaces on save and auto-generate; the docs response body stays two spaces",
+      "source": "75562.4355bffa.async.js module 443734 component R: onFinish JSON.stringify(JSON.parse(data), null, 4) at byte 60991; autoGen JSON.stringify(o, null, 4) at byte 60370; app mock::format_json_indented(..., 4)"
+    },
+    {
+      "name": "headers default folded",
+      "group": "docs",
+      "value": true,
+      "source": "app/src/app.rs response_card; attachment picture-82/84 show '+ Headers' / '+ OAS 扩展' collapsed at the bottom"
+    },
+    {
+      "name": "status code in docs tab",
+      "group": "docs",
+      "value": "200 / 202 / 400 / 409 / 423, numeric ascending",
+      "source": "attachment picture-82 and picture-84 OCR; original eu filters 'default' and keeps object key order"
+    },
+    {
+      "name": "example OAS key uniqueness",
+      "group": "docs",
+      "value": "an OAS key may not repeat inside one response; the dialog refuses it with 'Duplicate OAS key'",
+      "source": "dist/renderer/2527.4ac45ab4.async.js module 751720: name:\"oasKey\" at byte 16229, validator message at byte 16308; enforced by ResponseDefinition::oas_key_taken"
+    },
+    {
+      "name": "example OAS key round trip",
+      "group": "docs",
+      "value": "the Examples map key is kept as oasKey when a document is imported and written back as the examples map key when it is exported",
+      "source": "dist/renderer/92801.9aa60961.async.js processSingleResponse at byte 57618 pushes {name, data, oasKey: key}; local-server-impl.js buildResponseComponent at byte 54979 and convertResponses at byte 55987; locale responseExample.oasKey.tips"
+    },
+    {
+      "name": "OAS key tooltip",
+      "group": "docs",
+      "value": "该值将在导入和导出 OpenAPI 文件时用作对应的字段名。",
+      "source": "dist/renderer/locale.zh-CN.afbdd220bc0b489d.js locale responseExample.oasKey.tips; info icon and image at 2527.4ac45ab4.async.js byte 11974"
+    },
+    {
+      "name": "delete example confirmation",
+      "group": "docs",
+      "value": true,
+      "source": "dist/renderer/75562.4355bffa.async.js module 443734 component D at byte 63900: the trash icon is wrapped in Popconfirm with api.deleteResponse.confirm and only splices after onConfirm"
+    },
+    {
+      "name": "last example can be deleted",
+      "group": "docs",
+      "value": true,
+      "source": "dist/renderer/75562.4355bffa.async.js component D delete at byte 63900 uses $splice([w,1]) with no length guard; app/src/app.rs shows the trash for any non-empty example list"
+    },
+    {
+      "name": "OAS key export fallback",
+      "group": "docs",
+      "value": "oasKey, then the example name, then example-N; a lone keyless example is written as example",
+      "source": "app.asar.unpacked/dist/main/local-server-impl.js: buildResponseComponent at byte 54979, oasKey||t.name at 55339, example-${r+1} at 55355"
+    },
+    {
+      "name": "OAS extensions export order",
+      "group": "docs",
+      "value": "the extension object is spread first; summary/description/value are written after it and win",
+      "source": "app.asar.unpacked/dist/main/local-server-impl.js convertResponses at byte 55987; oasExtensions||\"{}\" at 56676; {...u,summary,description,value} at 56618"
+    },
+    {
+      "name": "OAS extensions import",
+      "group": "import",
+      "value": "every top-level x- key in an example is kept as the example oasExtensions JSON object; an explicit oasExtensions text is accepted",
+      "source": "app.asar.unpacked/dist/main/local-server-impl.js ResponseExample class at byte 2054200 (oasKey, oasExtensions fields); convertResponses export at 55987"
+    },
+    {
+      "name": "main-process default Mock port",
+      "group": "native",
+      "value": 4523,
+      "source": "app.asar.unpacked/dist/main/context-extend-factory.js function s(){return Number(4523)} at byte 265075, literal at byte 265095"
+    },
+    {
+      "name": "top environment chip",
+      "group": "environment",
+      "value": "shows the active environment name, immediately updates after switching, falls back to 未选择环境 / 未命名环境",
+      "source": "reference/picture-2.jpg top-right chip; app/src/app.rs env_switcher + environment_display_name (NSH Stored::with is untracked)"
+    },
+    {
+      "name": "non-numeric response status",
+      "group": "docs",
+      "value": "default and range keys (2XX) import as status 200 instead of being dropped; rows are stably sorted by code",
+      "source": "dist/renderer/92801.9aa60961.async.js module 364035 handleResponses at byte 60087, processSingleResponse at byte 56898, isNaN(Number(t))?200:Number(t) at byte 57329"
+    },
+    {
+      "name": "Mock id-mode base",
+      "group": "mock",
+      "value": "http://127.0.0.1:{port}/m2/{projectId}-{version}-{service}/{api.id}",
+      "source": "dist/renderer/index.0bd97205c9f6a349.js module 169508: S at byte 602982, idMode literal at 603051; T at 603111, literal at 603160; module 502594 function d at byte 44290 appends /<api.id> for paths not starting with /"
+    }
+  ]
+}

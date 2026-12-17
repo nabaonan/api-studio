@@ -1,0 +1,2868 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Hermes Gateway v1 Chat API",
+    "description": "重构后 WebUI 聊天对话面：浏览器 → BFF 鉴权（含传入变量校验）→ Gateway `/v1/*`。\n\n路径与 `packages/server/src/routes/hermes/gateway-proxy.ts` 对齐；\n另含 `GET /api/auth/me`（`chatTransport`）。\n\n**传入变量**：`POST /v1/responses` 的 `variables`；schema 配置见\n`openapi-gateway-v1-input-variables.json`（含 `select` / `options`）。\n\n**不含**：Jobs、旧 Socket `/chat-run`、BFF `/api/hermes/responses` 复合 Fork。\nFork 仅 `POST /v1/sessions/{session_id}/fork`。\n\n文档形态对齐 `docs/openapi.json`（schema + example + 公共 Header）；\n完整多场景实测 Examples 见 `docs/openapi-gateway-v1.json`。\n\n重建：`python docs/build-openapi-gateway-v1-chat.py`",
+    "version": "1.0.2-chat"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8647",
+      "description": "Local WebUI (auth + proxy /v1 → Gateway)"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Auth",
+      "description": "Login state / chatTransport"
+    },
+    {
+      "name": "Responses",
+      "description": "Gateway /v1/responses*"
+    },
+    {
+      "name": "Sessions",
+      "description": "Gateway /v1/sessions*"
+    }
+  ],
+  "paths": {
+    "/api/auth/me": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Get me",
+        "description": "GET /api/auth/me。返回当前用户；另含 runtimeMode、chatTransport（socket | gateway_http）。",
+        "operationId": "currentUserChat",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "user": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "example": {
+                        "id": "u-demo",
+                        "name": "demo"
+                      }
+                    },
+                    "menus": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      },
+                      "example": []
+                    },
+                    "runtimeMode": {
+                      "type": "string",
+                      "example": "normal"
+                    },
+                    "chatTransport": {
+                      "type": "string",
+                      "enum": [
+                        "socket",
+                        "gateway_http"
+                      ],
+                      "description": "对话执行面；gateway_http 时走本文件 /v1/*。",
+                      "example": "gateway_http"
+                    }
+                  }
+                },
+                "example": {
+                  "user": {
+                    "id": "u-demo",
+                    "name": "demo"
+                  },
+                  "menus": [],
+                  "runtimeMode": "normal",
+                  "chatTransport": "gateway_http"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Create / continue response(创建或续聊)",
+        "description": "Create / continue response(创建或续聊)\nPOST /v1/responses\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。\n\n支持：新开 / 带 session_id 续聊；stream=true 同请求 SSE；Prefer: respond-async 或 background=true → 202 后再 GET .../events。\n\n**传入变量**：可选 body.`variables`；BFF 按 profile `input-variables.yaml` 校验后再代理（含 `select` 枚举）。配置窗契约：`openapi-gateway-v1-input-variables.json`。\n\n**不含** BFF 复合字段 `fork_from_message_id`；分叉请用 `POST /v1/sessions/{session_id}/fork`。",
+        "operationId": "gatewayCreateResponse",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "Prefer",
+            "in": "header",
+            "required": false,
+            "description": "异步创建传 respond-async（或 body.background=true）→ HTTP 202。",
+            "schema": {
+              "type": "string",
+              "example": "respond-async"
+            },
+            "example": "respond-async"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "description": "用户输入。string，或 OpenAI 风格 message 对象数组。",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": true
+                        }
+                      }
+                    ],
+                    "example": "只回复OK两个字，不要调用任何工具"
+                  },
+                  "session_id": {
+                    "type": "string",
+                    "description": "会话 ID；不传则新开，续聊必传。",
+                    "example": "sess_demo001abc"
+                  },
+                  "model": {
+                    "type": "string",
+                    "description": "模型名（与 model-pool 行的 `model` 一致）；勿传空字符串。Higress 出站的 `model_uuid` **不要**放在此字段——由 profile `config.yaml` / 设默认后的 `model.model_uuid` 决定。模型池 CRUD：`openapi-gateway-v1-model.json`。",
+                    "example": "demo-llm"
+                  },
+                  "instructions": {
+                    "type": "string",
+                    "description": "本轮附加指令。",
+                    "example": "保持简短回答"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "新会话标题提示。",
+                    "example": "demo-chat"
+                  },
+                  "stream": {
+                    "type": "boolean",
+                    "description": "true 时本响应为 text/event-stream。",
+                    "example": false
+                  },
+                  "background": {
+                    "type": "boolean",
+                    "description": "true 时倾向异步 202（与 Prefer: respond-async 同类）。",
+                    "example": false
+                  },
+                  "delivery": {
+                    "type": "string",
+                    "description": "如 async；与 background / Prefer 配合（前端 gateway_http 路径会传）。",
+                    "example": "async"
+                  },
+                  "reasoning_effort": {
+                    "type": "string",
+                    "description": "推理力度：none / minimal / low / medium / high / xhigh。可覆盖本轮；池内默认在设默认时已写入 `agent.reasoning_effort`。",
+                    "example": "none"
+                  },
+                  "profile": {
+                    "type": "string",
+                    "description": "可选；选档仍以 Header x-hermes-profile 为准。",
+                    "example": "demo"
+                  },
+                  "variables": {
+                    "description": "本轮传入变量（业务键值 object）。BFF 在进 Gateway 前按当前 profile 的 `input-variables.yaml` 校验：required 缺失/空串、类型不符、`select` 取值不在 `options.value` → HTTP 400，`error.type=input_variables_validation_failed`（含 missing/invalid）。无 YAML / 空 schema ≡ 不强制。`select` 传的是 option.**value**（不是 label）。schema CRUD / 类型定义见 `openapi-gateway-v1-input-variables.json`。亦可传 path 指针 `{ path }`（同机临时文件，见方案 R1）。",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "业务键值，如 { user_name, industry }",
+                        "example": {
+                          "user_name": "Ada",
+                          "industry": "tech"
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "path"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string",
+                            "description": "含业务 object 的 JSON 文件绝对路径"
+                          },
+                          "session_id": {
+                            "type": "string"
+                          }
+                        },
+                        "description": "path 指针形态（BFF 会先 materialize 再校验）"
+                      }
+                    ],
+                    "example": {
+                      "user_name": "Ada",
+                      "industry": "tech"
+                    }
+                  }
+                },
+                "required": [
+                  "input"
+                ],
+                "example": {
+                  "input": "只回复OK两个字，不要调用任何工具",
+                  "session_id": "sess_demo001abc",
+                  "model": "demo-llm",
+                  "stream": false,
+                  "reasoning_effort": "none",
+                  "title": "demo-chat",
+                  "variables": {
+                    "user_name": "Ada",
+                    "industry": "tech"
+                  }
+                }
+              },
+              "example": {
+                "input": "只回复OK两个字，不要调用任何工具",
+                "session_id": "sess_demo001abc",
+                "model": "demo-llm",
+                "stream": false,
+                "reasoning_effort": "none",
+                "title": "demo-chat",
+                "variables": {
+                  "user_name": "Ada",
+                  "industry": "tech"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "400": {
+            "description": "Bad Request。含传入变量校验失败：`error.type=input_variables_validation_failed`（missing/invalid）；或 Gateway/其它参数错误。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "example": "input_variables_validation_failed"
+                        },
+                        "message": {
+                          "type": "string",
+                          "example": "input variables validation failed"
+                        },
+                        "missing": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "name": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "invalid": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "name": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "example": "value must be one of options.value"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "example": {
+                    "error": {
+                      "type": "input_variables_validation_failed",
+                      "message": "input variables validation failed",
+                      "invalid": [
+                        {
+                          "name": "industry",
+                          "reason": "value must be one of options.value"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted (async in_progress)"
+          },
+          "409": {
+            "description": "Conflict (e.g. INPUT_DUPLICATE)"
+          },
+          "423": {
+            "description": "Locked (SESSION_BUSY)"
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}": {
+      "get": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Get response(查询 Run)",
+        "description": "Get response(查询 Run)\nGET /v1/responses/{id}\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayGetResponse",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Delete response(删除 Response 记录)",
+        "description": "Delete response(删除 Response 记录)\nDELETE /v1/responses/{id}\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayDeleteResponse",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}/events": {
+      "get": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Get events(SSE 事件流)",
+        "description": "Get events(SSE 事件流)\nGET /v1/responses/{id}/events\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayResponseEvents",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}/stop": {
+      "post": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Stop response(停止)",
+        "description": "Stop response(停止)\nPOST /v1/responses/{id}/stop\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayResponseStop",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (e.g. INPUT_DUPLICATE)"
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}/steer": {
+      "post": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Steer response(跑中注入)",
+        "description": "Steer response(跑中注入)\nPOST /v1/responses/{id}/steer\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayResponseSteer",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "description": "跑中注入的引导文本。",
+                    "example": "停，只回 steered-ok"
+                  }
+                },
+                "required": [
+                  "text"
+                ],
+                "example": {
+                  "text": "停，只回 steered-ok"
+                }
+              },
+              "example": {
+                "text": "停，只回 steered-ok"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}/approval": {
+      "post": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Submit approval(工具审批)",
+        "description": "Submit approval(工具审批)\nPOST /v1/responses/{id}/approval\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayResponseApproval",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "choice": {
+                    "type": "string",
+                    "description": "审批选项，如 once / always / deny / reject。",
+                    "example": "once"
+                  }
+                },
+                "required": [
+                  "choice"
+                ],
+                "example": {
+                  "choice": "once"
+                }
+              },
+              "example": {
+                "choice": "once"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (e.g. INPUT_DUPLICATE)"
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}/clarify": {
+      "post": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Submit clarify(澄清回答)",
+        "description": "Submit clarify(澄清回答)\nPOST /v1/responses/{id}/clarify\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayResponseClarify",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "clarify_id": {
+                    "type": "string",
+                    "example": "clarify-demo-001"
+                  },
+                  "response": {
+                    "type": "string",
+                    "description": "用户澄清回答。",
+                    "example": "A"
+                  }
+                },
+                "required": [
+                  "clarify_id",
+                  "response"
+                ],
+                "example": {
+                  "clarify_id": "clarify-demo-001",
+                  "response": "A"
+                }
+              },
+              "example": {
+                "clarify_id": "clarify-demo-001",
+                "response": "A"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/responses/{id}/messages": {
+      "get": {
+        "tags": [
+          "Responses"
+        ],
+        "summary": "Get response messages(本轮消息)",
+        "description": "Get response messages(本轮消息)\nGET /v1/responses/{id}/messages\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayResponseMessages",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Response ID",
+            "schema": {
+              "type": "string",
+              "example": "resp_demo001abc"
+            },
+            "example": "resp_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/sessions": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "List sessions(会话列表)",
+        "description": "List sessions(会话列表)\nGET /v1/sessions\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayListSessions",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "example": 50
+            },
+            "example": 50,
+            "description": "列表条数（前端 fetchGatewayV1Sessions 会传，透传 Gateway）。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sessions/search": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Search sessions(搜索会话)",
+        "description": "Search sessions(搜索会话)\nGET /v1/sessions/search\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewaySearchSessions",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "demo"
+            },
+            "example": "demo",
+            "description": "搜索关键词（标题/预览等元数据，非全文消息检索）。"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "example": 10
+            },
+            "example": 10,
+            "description": "返回条数上限。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sessions/usage": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Batch session usage(批量用量)",
+        "description": "Batch session usage(批量用量)\nGET /v1/sessions/usage\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewaySessionsUsageBatch",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "ids",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc,other-session-id"
+            },
+            "example": "sess_demo001abc,other-session-id",
+            "description": "逗号分隔 session_id，最多 100。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Get session(会话详情)",
+        "description": "Get session(会话详情)\nGET /v1/sessions/{session_id}\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayGetSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Delete session(删除会话)",
+        "description": "Delete session(删除会话)\nDELETE /v1/sessions/{session_id}\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayDeleteSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/pin": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Pin session(置顶)",
+        "description": "Pin session(置顶)\nPOST /v1/sessions/{session_id}/pin\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayPinSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/unpin": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Unpin session(取消置顶)",
+        "description": "Unpin session(取消置顶)\nPOST /v1/sessions/{session_id}/unpin\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayUnpinSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/rename": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Rename session(重命名)",
+        "description": "Rename session(重命名)\nPOST /v1/sessions/{session_id}/rename\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayRenameSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "example": "demo-renamed"
+                  }
+                },
+                "required": [
+                  "title"
+                ],
+                "example": {
+                  "title": "demo-renamed"
+                }
+              },
+              "example": {
+                "title": "demo-renamed"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/archive": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Archive session(归档)",
+        "description": "Archive session(归档)\nPOST /v1/sessions/{session_id}/archive\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayArchiveSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/unarchive": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Unarchive session(取消归档)",
+        "description": "Unarchive session(取消归档)\nPOST /v1/sessions/{session_id}/unarchive\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayUnarchiveSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/usage": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Get session usage(单会话用量)",
+        "description": "Get session usage(单会话用量)\nGET /v1/sessions/{session_id}/usage\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewaySessionUsage",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/export": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Export session(导出)",
+        "description": "Export session(导出)\nGET /v1/sessions/{session_id}/export\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayExportSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/fork": {
+      "post": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Fork session(分叉新会话)",
+        "description": "Fork session(分叉新会话)\nPOST /v1/sessions/{session_id}/fork\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。\n\n返回新 session；若要继续聊，对新 session_id 再 POST /v1/responses。",
+        "operationId": "gatewayForkSession",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "up_to_message_id": {
+                    "type": "number",
+                    "description": "复制到该消息 ID（含）。消息不存在 → 404。",
+                    "example": 12
+                  }
+                },
+                "required": [
+                  "up_to_message_id"
+                ],
+                "example": {
+                  "up_to_message_id": 12
+                }
+              },
+              "example": {
+                "up_to_message_id": 12
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "201": {
+            "description": "Created"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/messages": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "List session messages(历史消息)",
+        "description": "List session messages(历史消息)\nGET /v1/sessions/{session_id}/messages\n经 WebUI 鉴权后纯代理到 Gateway 同名路径；不改写业务 body。",
+        "operationId": "gatewayListSessionMessages",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "auth_source",
+            "in": "header",
+            "required": true,
+            "description": "认证来源：cas（平台账号/CAS 登录）或 sso（终端用户/SSO）。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cas",
+                "sso"
+              ],
+              "example": "cas"
+            },
+            "example": "cas"
+          },
+          {
+            "name": "x-hermes-profile",
+            "in": "header",
+            "description": "Hermes profile 名称，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "demo"
+            },
+            "example": "demo",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-hermes-role",
+            "in": "header",
+            "description": "终端用户角色名，默认 default（不传即 default）。",
+            "schema": {
+              "type": "string",
+              "default": "default",
+              "example": "default"
+            },
+            "example": "default",
+            "examples": {
+              "default": {
+                "value": "default",
+                "x-disabled": false
+              }
+            }
+          },
+          {
+            "name": "x-auth-user",
+            "in": "header",
+            "required": false,
+            "description": "平台用户载荷（Base64 JSON，含 tenantId）。当前 profile `llm_outbound=higress`（或环境总闸 higress）时，创建/续聊等会打 Higress 出站的路由**必须**带此头；BFF 解码后只转发 `X-Hermes-Tenant-Id` 给 Gateway。缺租户返回 400。模型池 CRUD 见 `openapi-gateway-v1-model.json`。",
+            "schema": {
+              "type": "string",
+              "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+            },
+            "example": "eyJ0ZW5hbnRJZCI6ImRlbW8tdGVuYW50In0="
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "Session ID",
+            "schema": {
+              "type": "string",
+              "example": "sess_demo001abc"
+            },
+            "example": "sess_demo001abc"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "example": 0
+            },
+            "example": 0,
+            "description": "消息分页偏移（ASC）。"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "example": 50
+            },
+            "example": 50,
+            "description": "消息分页条数（上限约 200）。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "API Token"
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Unauthorized - Invalid or missing authentication token",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string",
+                  "example": "Unauthorized"
+                }
+              }
+            }
+          }
+        }
+      },
+      "BadRequest": {
+        "description": "Bad Request - Invalid parameters",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string",
+                  "example": "Invalid request"
+                }
+              }
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Resource not found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string",
+                  "example": "Not found"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

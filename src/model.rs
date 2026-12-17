@@ -424,6 +424,18 @@ pub struct ResponseExample {
     pub name: String,
     #[serde(default)]
     pub body: String,
+    /// The optional note under the example, shown in the docs page.
+    #[serde(default)]
+    pub description: String,
+    /// The key OpenAPI uses for this example when the interface is exported.
+    #[serde(default)]
+    pub oas_key: String,
+    /// The example's OpenAPI extension object as JSON text. The original
+    /// spreads it into the example object (`...oasExtensions`), so its keys
+    /// sit beside `summary`/`value` on export
+    /// (local-server-impl.js convertResponses @ 55,987).
+    #[serde(default)]
+    pub oas_extensions: String,
 }
 
 impl ResponseExample {
@@ -431,20 +443,60 @@ impl ResponseExample {
         Self {
             name: name.to_string(),
             body: body.to_string(),
+            description: String::new(),
+            oas_key: String::new(),
+            oas_extensions: String::new(),
         }
     }
 }
 
-/// A response definition: status code, content type, the body's field
-/// structure and any number of saved example bodies.
+/// One declared response header of a status, e.g. `Retry-After: 1`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResponseHeader {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_field_type")]
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub example: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl ResponseHeader {
+    pub fn new(name: &str, example: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            kind: "string".to_string(),
+            required: false,
+            example: example.to_string(),
+            description: String::new(),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::new("", "")
+    }
+}
+
+/// A response definition: status code, content type, declared headers, the
+/// body's field structure and any number of saved example bodies.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResponseDefinition {
     #[serde(default = "default_mock_status")]
     pub status: u16,
     #[serde(default)]
     pub name: String,
+    /// The status's explanation from the imported document, e.g.
+    /// "Locked (SESSION_BUSY)". Kept apart from the short tab label.
+    #[serde(default)]
+    pub description: String,
     #[serde(default = "default_content_type")]
     pub content_type: String,
+    #[serde(default)]
+    pub headers: Vec<ResponseHeader>,
     #[serde(default)]
     pub fields: Vec<ResponseField>,
     #[serde(default)]
@@ -462,7 +514,9 @@ impl ResponseDefinition {
         Self {
             status,
             name: name.to_string(),
+            description: String::new(),
             content_type: default_content_type(),
+            headers: Vec::new(),
             fields: Vec::new(),
             examples: Vec::new(),
             selected_example: 0,
@@ -489,6 +543,20 @@ impl ResponseDefinition {
             .map(|e| e.body.as_str())
             .or_else(|| self.examples.first().map(|e| e.body.as_str()))
             .unwrap_or("")
+    }
+
+    /// The original example dialog rejects a key another example of the same
+    /// response already uses: the oasKey validator at
+    /// `2527.4ac45ab4.async.js` byte 16,308 fails with `Duplicate OAS key`.
+    /// `skip` is the example being edited, so its own key is not a clash.
+    pub fn oas_key_taken(&self, skip: Option<usize>, key: &str) -> bool {
+        let key = key.trim();
+        !key.is_empty()
+            && self
+                .examples
+                .iter()
+                .enumerate()
+                .any(|(index, example)| Some(index) != skip && example.oas_key.trim() == key)
     }
 }
 
@@ -609,6 +677,10 @@ pub struct ApiDef {
     /// `response_example`.
     #[serde(default)]
     pub responses: Vec<ResponseDefinition>,
+    /// Which status the docs preview has open. Persisted with the interface
+    /// so reopening the page shows the status the person was reading.
+    #[serde(default)]
+    pub selected_response: usize,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
     #[serde(default)]
@@ -666,6 +738,7 @@ impl ApiDef {
             cases: Vec::new(),
             response_example: String::new(),
             responses: Vec::new(),
+            selected_response: 0,
             timeout_ms: 30_000,
             mock_enabled: true,
             mock_status: 200,
@@ -1379,6 +1452,9 @@ pub struct Workspace {
     /// Width of the directory tree pane, remembered across launches.
     #[serde(default = "default_sidebar_width")]
     pub ui_sidebar_width: f32,
+    /// Height of the 调试 response panel, changed by dragging its top edge.
+    #[serde(default = "default_response_height")]
+    pub ui_response_height: f32,
     /// Appearance: "system", "light" or "dark".
     #[serde(default = "default_theme_mode")]
     pub ui_theme_mode: String,
@@ -1417,6 +1493,10 @@ fn default_sidebar_width() -> f32 {
     276.0
 }
 
+fn default_response_height() -> f32 {
+    300.0
+}
+
 impl Workspace {
     /// Give the workspace a stable project identifier once, so Mock links
     /// carry `/m1/<project-id>/…` like the original.
@@ -1435,9 +1515,11 @@ impl Workspace {
             1_000_000 + nanos % 9_000_000,
         );
     }
-    /// Make sure the workspace has at least one team and one project. An
-    /// older workspace becomes a single project inside a new team without
-    /// moving any of its modules, directories or interfaces.
+    /// Make sure the workspace has a team. An older workspace that already
+    /// holds modules or interfaces becomes a single project inside that team
+    /// without moving anything. A genuinely empty workspace gets no default
+    /// project or demo interface: the person creates the first project from
+    /// the home page, and an empty project stays enterable.
     pub fn ensure_organization(&mut self) {
         if self.teams.is_empty() {
             let id = self.alloc_id();
@@ -1448,7 +1530,12 @@ impl Workspace {
                 created_at: now_label(),
             });
         }
-        if self.projects.is_empty() {
+        let has_data = !self.modules.is_empty()
+            || !self.folders.is_empty()
+            || !self.apis.is_empty()
+            || !self.data_models.is_empty()
+            || !self.components.is_empty();
+        if self.projects.is_empty() && has_data {
             let team = if self.teams.iter().any(|t| t.id == self.active_team) {
                 self.active_team
             } else {
@@ -1456,7 +1543,7 @@ impl Workspace {
             };
             let id = self.alloc_id();
             let name = if self.name.trim().is_empty() {
-                "示例项目".to_string()
+                "我的项目".to_string()
             } else {
                 self.name.clone()
             };
@@ -1473,6 +1560,11 @@ impl Workspace {
             self.active_project = id;
             self.active_team = team;
             self.name = name;
+        } else if self.projects.is_empty() {
+            self.active_project = 0;
+            if !self.teams.iter().any(|t| t.id == self.active_team) {
+                self.active_team = self.teams.first().map(|t| t.id).unwrap_or(0);
+            }
         } else {
             if !self.projects.iter().any(|p| p.id == self.active_project) {
                 self.active_project = self.projects[0].id;
@@ -1792,6 +1884,18 @@ impl Workspace {
             .collect()
     }
     /// Create a module with its hidden root directory and return both ids.
+    /// The folder a new interface goes into when no directory is selected:
+    /// the first module's root, or a new default module when the project has
+    /// none. Never adds a second module to a project that already has one.
+    pub fn root_for_new_api(&mut self) -> Id {
+        if let Some(root) = self.modules.first().map(|m| m.root_folder) {
+            if self.folders.iter().any(|f| f.id == root) {
+                return root;
+            }
+        }
+        self.add_module("默认模块").1
+    }
+
     pub fn add_module(&mut self, name: &str) -> (Id, Id) {
         let id = self.alloc_id();
         let root = self.alloc_id();
@@ -1886,10 +1990,15 @@ impl Workspace {
         self.ensure_project_id();
         self.ensure_module_mock_ids();
         if self.modules.is_empty() {
-            // An older workspace has only top-level directories. Promote each
-            // one to a module, keeping its name and its interfaces exactly
-            // where the person last saw them.
-            if !self.folders.is_empty() && self.folders.iter().all(|f| f.parent.is_none()) {
+            // A genuinely empty workspace stays empty: no default module is
+            // invented before the person creates the first one.
+            let has_data = !self.folders.is_empty()
+                || !self.apis.is_empty()
+                || !self.data_models.is_empty()
+                || !self.components.is_empty();
+            if !has_data {
+                // Nothing to migrate.
+            } else if !self.folders.is_empty() && self.folders.iter().all(|f| f.parent.is_none()) {
                 let ids: Vec<Id> = self.folders.iter().map(|f| f.id).collect();
                 for id in ids {
                     let name = self
@@ -2341,6 +2450,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_interface_in_an_empty_project_gets_one_default_module() {
+        let mut ws = crate::seed::blank_workspace();
+        ws.migrate();
+        assert!(ws.modules.is_empty());
+        let root = ws.root_for_new_api();
+        assert_eq!(ws.modules.len(), 1);
+        assert!(ws.module(ws.modules[0].id).map(|m| m.root_folder) == Some(root));
+        assert_eq!(ws.root_for_new_api(), root, "the existing module is reused");
+        assert_eq!(ws.modules.len(), 1);
+    }
+
+    #[test]
     fn project_id_is_generated_once_and_stays_stable() {
         let mut ws = crate::seed::demo_workspace();
         ws.project_id = String::new();
@@ -2431,6 +2552,7 @@ mod tests {
             history: Vec::new(),
             next_id: 30,
             ui_sidebar_width: 276.0,
+            ui_response_height: 300.0,
             ui_theme_mode: "system".to_string(),
             ui_theme_accent: "blue".to_string(),
             ui_theme_style: "default".to_string(),
@@ -2538,6 +2660,7 @@ mod tests {
             history: Vec::new(),
             next_id: 100,
             ui_sidebar_width: 276.0,
+            ui_response_height: 300.0,
             ui_theme_mode: "system".to_string(),
             ui_theme_accent: "blue".to_string(),
             ui_theme_style: "default".to_string(),
@@ -2675,6 +2798,40 @@ mod tests {
         assert!(!params.iter().any(|row| row.is_blank()));
         assert_eq!(params.len(), 1);
         assert_eq!(params[0].key, "id");
+    }
+
+    #[test]
+    fn response_examples_from_older_saves_still_load() {
+        // Workspaces written before the example dialog existed have neither
+        // description nor OAS key; both must default to empty.
+        let example: ResponseExample =
+            serde_json::from_str(r#"{"name":"成功示例","body":"{}"}"#).unwrap();
+        assert_eq!(example.description, "");
+        assert_eq!(example.oas_key, "");
+        let saved = serde_json::to_string(&example).unwrap();
+        let restored: ResponseExample = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.name, "成功示例");
+        assert_eq!(restored.body, "{}");
+    }
+
+    #[test]
+    fn a_duplicate_oas_key_is_rejected_but_the_edited_example_keeps_its_own() {
+        let mut response = ResponseDefinition::new(200, "成功");
+        let mut first = ResponseExample::new("第一组", "{}");
+        first.oas_key = "ok".to_string();
+        response.examples.push(first);
+        let mut second = ResponseExample::new("第二组", "{}");
+        second.oas_key = "busy".to_string();
+        response.examples.push(second);
+
+        assert!(response.oas_key_taken(None, "ok"));
+        assert!(response.oas_key_taken(None, "ok "));
+        assert!(!response.oas_key_taken(Some(0), "ok"));
+        assert!(response.oas_key_taken(Some(1), "ok"));
+        assert!(response.oas_key_taken(None, "busy"));
+        assert!(!response.oas_key_taken(Some(1), "busy"));
+        assert!(!response.oas_key_taken(None, ""));
+        assert!(!response.oas_key_taken(None, "  "));
     }
 
     #[test]

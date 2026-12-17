@@ -5,8 +5,9 @@
 use serde_json::{json, Map, Value};
 
 use crate::model::{
-    is_base_url_key, ApiDef, AssertKind, Assertion, Auth, AuthAddTo, AuthKind, BodyMode,
-    ComponentDef, DataModel, KvRow, ModelField, ResponseDefinition,
+    fields_from_json, is_base_url_key, ApiDef, AssertKind, Assertion, Auth, AuthAddTo, AuthKind,
+    BodyMode, ComponentDef, DataModel, KvRow, ModelField, ResponseDefinition, ResponseExample,
+    ResponseField, ResponseHeader,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -441,22 +442,34 @@ fn import_openapi(root: &Value) -> Result<ImportOutcome, String> {
                 api.body = body;
             }
 
-            // Use a response example for the mock body, and default tests.
-            if let Some((status, sample)) = response_example(root, op) {
-                api.mock_status = status;
-                api.mock_body = sample.clone();
-                api.response_example = sample.clone();
-                api.responses = vec![ResponseDefinition::seeded(status, "成功响应", &sample)];
+            // Every status in the document becomes its own response
+            // definition, each with the document's description, headers,
+            // body structure and example. The first 2xx one also feeds the
+            // Mock body and the default tests.
+            let responses = parse_responses(root, op);
+            api.responses = responses.clone();
+            if let Some(ok) = api
+                .responses
+                .iter()
+                .find(|r| (200..300).contains(&r.status))
+                .or_else(|| api.responses.first())
+            {
+                api.mock_status = ok.status;
+                api.selected_response = api
+                    .responses
+                    .iter()
+                    .position(|r| r.status == ok.status)
+                    .unwrap_or(0);
+                if let Some(example) = ok.examples.first() {
+                    api.mock_body = example.body.clone();
+                    api.response_example = example.body.clone();
+                }
             }
-            let ok_status = op
-                .get("responses")
-                .and_then(|r| r.as_object())
-                .and_then(|m| {
-                    m.keys()
-                        .find(|k| k.starts_with('2'))
-                        .cloned()
-                        .or_else(|| Some("200".to_string()))
-                })
+            let ok_status = api
+                .responses
+                .iter()
+                .find(|r| (200..300).contains(&r.status))
+                .map(|r| r.status.to_string())
                 .unwrap_or_else(|| "200".to_string());
             api.tests = vec![
                 Assertion::new(AssertKind::StatusEquals, "", &ok_status),
@@ -790,28 +803,356 @@ fn request_body_example(root: &Value, op: &Value) -> Option<String> {
     None
 }
 
-fn response_example(root: &Value, op: &Value) -> Option<(u16, String)> {
-    let responses = op.get("responses")?.as_object()?;
-    let (code, resp) = responses
+/// Turn every entry of an operation's `responses` map into a response
+/// definition, ordered by status. Each one keeps the document's description,
+/// declared headers, content type, body structure and example bodies, so the
+/// docs page can show a tab per status with its own result.
+fn parse_responses(root: &Value, op: &Value) -> Vec<ResponseDefinition> {
+    let Some(map) = op.get("responses").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut ordered: Vec<(u16, &Value)> = map
         .iter()
-        .find(|(k, _)| k.starts_with('2'))
-        .or_else(|| responses.iter().next())?;
-    let status = code.parse::<u16>().unwrap_or(200);
-    let resp = resolve_ref(root, resp);
-    let content = resp.get("content")?.as_object()?;
-    let media = content
-        .get("application/json")
-        .or_else(|| content.values().next())?;
-    if let Some(example) = media.get("example") {
-        return Some((status, pretty_json(&example.to_string())));
-    }
-    if let Some(schema) = media.get("schema") {
-        let sample = sample_from_schema(root, schema, 0, &mut Vec::new());
-        if !sample.is_null() {
-            return Some((status, pretty_json(&sample.to_string())));
+        .map(|(code, response)| {
+            // The original imports every response key: `handleResponses`
+            // (module 364035, byte 60,087) walks `Object.keys(responses)`
+            // without filtering, and `processSingleResponse` (byte 56,898)
+            // stores `code: isNaN(Number(t)) ? 200 : Number(t)` (byte
+            // 57,329). So `default` and a range key such as `2XX` become a
+            // 200 response instead of being dropped; numeric keys keep their
+            // value, and the rows are stably sorted by code afterwards.
+            let status = code.parse::<u16>().unwrap_or(200);
+            (status, resolve_ref(root, response))
+        })
+        .collect();
+    ordered.sort_by_key(|(status, _)| *status);
+    ordered
+        .into_iter()
+        .map(|(status, response)| response_definition(root, status, response))
+        .collect()
+}
+
+fn response_definition(root: &Value, status: u16, response: &Value) -> ResponseDefinition {
+    let description = response
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut definition = ResponseDefinition::new(status, &response_label(status, &description));
+    definition.description = description;
+
+    if let Some(headers) = response.get("headers").and_then(|v| v.as_object()) {
+        for (name, header) in headers {
+            let header = resolve_ref(root, header);
+            let schema = header.get("schema").unwrap_or(&Value::Null);
+            let mut row = ResponseHeader::new(name, "");
+            row.description = header
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            row.required = header
+                .get("required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            row.kind = schema
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("string")
+                .to_string();
+            row.example = header
+                .get("example")
+                .or_else(|| schema.get("example"))
+                .or_else(|| schema.get("default"))
+                .map(value_to_string)
+                .unwrap_or_default();
+            definition.headers.push(row);
         }
     }
-    None
+
+    if let Some(content) = response.get("content").and_then(|v| v.as_object()) {
+        let picked = content
+            .get("application/json")
+            .map(|media| ("application/json".to_string(), media))
+            .or_else(|| {
+                content
+                    .iter()
+                    .find(|(kind, _)| kind.to_ascii_lowercase().contains("json"))
+                    .map(|(kind, media)| (kind.clone(), media))
+            })
+            .or_else(|| {
+                content
+                    .iter()
+                    .next()
+                    .map(|(kind, media)| (kind.clone(), media))
+            });
+        if let Some((content_type, media)) = picked {
+            definition.content_type = content_type;
+            if let Some(schema) = media.get("schema") {
+                definition.fields = response_fields_from_schema(root, schema, 0, &mut Vec::new());
+            }
+            collect_media_examples(root, media, &mut definition.examples);
+            if definition.examples.is_empty() {
+                if let Some(schema) = media.get("schema") {
+                    let sample = sample_from_schema(root, schema, 0, &mut Vec::new());
+                    if !sample.is_null() {
+                        let body = pretty_json(&sample.to_string());
+                        push_response_example(
+                            &mut definition.examples,
+                            "自动生成",
+                            &body,
+                            "",
+                            "",
+                            "",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A schema the document left empty can still be learned from its example.
+    if definition.fields.is_empty() {
+        if let Some(example) = definition.examples.first() {
+            definition.fields = fields_from_json(&example.body);
+        }
+    }
+    definition
+}
+
+/// Cut a string the way JavaScript's `substring(0, limit)` does: by UTF-16
+/// code units, not Unicode scalar values. The original names an example with
+/// `"".concat(summary || key).substring(0, 100)` (module 364035,
+/// `processSingleResponse` at byte 56,910, expression at byte 57,557,
+/// `substring` token at byte 57,573), so an
+/// emoji outside the Basic Multilingual Plane counts as two units.
+fn utf16_prefix(text: &str, limit: usize) -> String {
+    let mut units = 0usize;
+    let mut out = String::with_capacity(text.len().min(limit));
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if units + width > limit {
+            break;
+        }
+        units += width;
+        out.push(ch);
+    }
+    out
+}
+
+/// The examples a media type carries: a single `example`, named entries under
+/// `examples`, then the schema's own example. Identical bodies are kept once.
+fn collect_media_examples(root: &Value, media: &Value, out: &mut Vec<ResponseExample>) {
+    if let Some(example) = media.get("example") {
+        push_response_example(out, "示例", &pretty_json(&example.to_string()), "", "", "");
+    }
+    if let Some(examples) = media.get("examples").and_then(|v| v.as_object()) {
+        for (key, example) in examples {
+            let example = resolve_ref(root, example);
+            // The original shows an example by its `summary`, falling back to
+            // the map key and keeping at most 100 characters:
+            // `"".concat(summary || key).substring(0, 100)`. The map key is
+            // also kept as `oasKey` (processSingleResponse, 92801 at 57,618),
+            // so editing and re-exporting writes it back unchanged.
+            let value = example.get("value").unwrap_or(example);
+            let name = example
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|summary| !summary.is_empty())
+                .unwrap_or(key);
+            let name = utf16_prefix(name, 100);
+            let description = example
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let extensions = example_extensions(example);
+            push_response_example(
+                out,
+                &name,
+                &pretty_json(&value.to_string()),
+                key,
+                description,
+                &extensions,
+            );
+        }
+    }
+    if out.is_empty() {
+        if let Some(schema) = media.get("schema") {
+            if let Some(example) = schema.get("example") {
+                push_response_example(out, "示例", &pretty_json(&example.to_string()), "", "", "");
+            }
+        }
+    }
+}
+
+/// Collect the example's OpenAPI extensions. The original stores them as a
+/// JSON text and spreads them into the exported example object; on import the
+/// keys arrive beside `summary`/`value`, so every `x-` key is gathered back
+/// into one object. An explicit `oasExtensions` text is accepted too.
+fn example_extensions(example: &Value) -> String {
+    if let Some(raw) = example.get("oasExtensions") {
+        let text = raw
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| raw.to_string());
+        if matches!(serde_json::from_str::<Value>(&text), Ok(Value::Object(_))) {
+            return text;
+        }
+    }
+    let Some(object) = example.as_object() else {
+        return String::new();
+    };
+    let mut extensions = serde_json::Map::new();
+    for (key, value) in object {
+        if key.starts_with("x-") {
+            extensions.insert(key.clone(), value.clone());
+        }
+    }
+    if extensions.is_empty() {
+        String::new()
+    } else {
+        Value::Object(extensions).to_string()
+    }
+}
+
+fn push_response_example(
+    out: &mut Vec<ResponseExample>,
+    name: &str,
+    body: &str,
+    oas_key: &str,
+    description: &str,
+    oas_extensions: &str,
+) {
+    let body = body.trim();
+    if body.is_empty() || body == "null" || body == "\"\"" {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|existing| existing.body == body) {
+        // The same body can be named twice; keep the first example but do not
+        // throw away a key or note that only the later entry carried.
+        if existing.oas_key.trim().is_empty() && !oas_key.trim().is_empty() {
+            existing.oas_key = oas_key.trim().to_string();
+        }
+        if existing.description.trim().is_empty() && !description.trim().is_empty() {
+            existing.description = description.trim().to_string();
+        }
+        if existing.oas_extensions.trim().is_empty() && !oas_extensions.trim().is_empty() {
+            existing.oas_extensions = oas_extensions.trim().to_string();
+        }
+        return;
+    }
+    let mut example = ResponseExample::new(name, body);
+    example.oas_key = oas_key.trim().to_string();
+    example.description = description.trim().to_string();
+    example.oas_extensions = oas_extensions.trim().to_string();
+    out.push(example);
+}
+
+/// Build the nested response body structure from an OpenAPI schema, following
+/// `$ref`, arrays and nested objects. Descriptions, required flags and
+/// examples from the document are kept.
+fn response_fields_from_schema(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    seen: &mut Vec<String>,
+) -> Vec<ResponseField> {
+    if depth > 4 {
+        return Vec::new();
+    }
+    let resolved = if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
+        if seen.iter().any(|item| item == reference) {
+            return Vec::new();
+        }
+        seen.push(reference.to_string());
+        let resolved = resolve_ref(root, schema);
+        let fields = response_fields_from_schema(root, resolved, depth, seen);
+        seen.pop();
+        return fields;
+    } else {
+        schema
+    };
+    if resolved.get("type").and_then(|v| v.as_str()) == Some("array")
+        || resolved.get("items").is_some()
+    {
+        if let Some(items) = resolved.get("items") {
+            return response_fields_from_schema(root, items, depth, seen);
+        }
+    }
+    let Some(properties) = resolved.get("properties").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let required: Vec<String> = resolved
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut fields = Vec::new();
+    for (name, property) in properties {
+        let property = resolve_ref(root, property);
+        let mut field = ResponseField::new(name, &schema_kind(property));
+        field.required = required.iter().any(|item| item == name);
+        field.description = property
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        field.example = property
+            .get("example")
+            .or_else(|| property.get("default"))
+            .map(value_to_string)
+            .unwrap_or_default();
+        field.children = response_fields_from_schema(root, property, depth + 1, seen);
+        fields.push(field);
+    }
+    fields
+}
+
+/// A short label for the editor's response name. The document's description
+/// leads; a plain status phrase is used when it says nothing.
+fn response_label(status: u16, description: &str) -> String {
+    let first = description.lines().next().unwrap_or("").trim();
+    if !first.is_empty() {
+        let mut label: String = first.chars().take(36).collect();
+        if first.chars().count() > 36 {
+            label.push('…');
+        }
+        return label;
+    }
+    status_phrase(status).to_string()
+}
+
+fn status_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "成功",
+        201 => "已创建",
+        202 => "已接受",
+        204 => "无内容",
+        301 => "永久重定向",
+        304 => "未修改",
+        400 => "请求错误",
+        401 => "未授权",
+        403 => "禁止访问",
+        404 => "未找到",
+        405 => "方法不允许",
+        409 => "冲突",
+        412 => "条件不满足",
+        422 => "无法处理",
+        423 => "已锁定",
+        429 => "请求过多",
+        500 => "服务器错误",
+        502 => "网关错误",
+        503 => "服务不可用",
+        504 => "网关超时",
+        _ => "响应",
+    }
 }
 
 fn sample_from_schema(root: &Value, schema: &Value, depth: usize, seen: &mut Vec<String>) -> Value {
@@ -1379,9 +1720,315 @@ mod tests {
     }
 
     #[test]
+    fn openapi_default_and_range_status_keys_become_200() {
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Default responses" },
+  "paths": {
+    "/v1/items": {
+      "get": {
+        "summary": "List",
+        "responses": {
+          "200": { "description": "Ok" },
+          "2XX": { "description": "Any success" },
+          "default": { "description": "Fallback" },
+          "404": { "description": "Missing" }
+        }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let api = &out.apis[0];
+        // `default` and `2XX` are not dropped: the original imports every key
+        // and stores a non-numeric one as code 200 (module 364035
+        // `processSingleResponse` at byte 56,898 / expression at 57,329).
+        let statuses: Vec<u16> = api.responses.iter().map(|r| r.status).collect();
+        assert_eq!(statuses, vec![200, 200, 200, 404]);
+        let labels: Vec<&str> = api
+            .responses
+            .iter()
+            .map(|r| r.description.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Ok", "Any success", "Fallback", "Missing"]);
+        assert_eq!(api.selected_response, 0);
+    }
+
+    #[test]
+    fn openapi_keeps_every_response_status() {
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Statuses" },
+  "paths": {
+    "/v1/responses": {
+      "post": {
+        "summary": "Create",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "string", "example": "resp_1" },
+                    "status": { "type": "string", "example": "queued" }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request。含传入变量校验失败",
+            "content": {
+              "application/json": {
+                "example": { "error": { "type": "invalid", "message": "bad input" } }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "423": {
+            "description": "Locked (SESSION_BUSY)",
+            "headers": {
+              "Retry-After": {
+                "description": "建议重试秒数",
+                "required": true,
+                "schema": { "type": "string", "example": "1" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "type": "session_busy_error",
+                    "code": "SESSION_BUSY",
+                    "message": "The session is processing another request."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "Unauthorized": {
+        "description": "Unauthorized - Invalid or missing authentication token",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": { "error": { "type": "string", "example": "Unauthorized" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let api = &out.apis[0];
+        let statuses: Vec<u16> = api.responses.iter().map(|r| r.status).collect();
+        assert_eq!(statuses, vec![200, 400, 401, 423]);
+        assert_eq!(api.selected_response, 0);
+
+        let unauthorized = &api.responses[2];
+        assert_eq!(
+            unauthorized.description,
+            "Unauthorized - Invalid or missing authentication token"
+        );
+        assert!(unauthorized
+            .examples
+            .iter()
+            .any(|e| e.body.contains("Unauthorized")));
+
+        let locked = &api.responses[3];
+        assert_eq!(locked.headers.len(), 1);
+        assert_eq!(locked.headers[0].name, "Retry-After");
+        assert_eq!(locked.headers[0].example, "1");
+        assert!(locked.headers[0].required);
+        assert!(locked
+            .examples
+            .iter()
+            .any(|e| e.body.contains("SESSION_BUSY")));
+        assert!(locked.fields.iter().any(|f| f.name == "error"));
+    }
+
+    #[test]
+    fn example_names_are_cut_by_utf16_code_units() {
+        // One emoji is one scalar but two UTF-16 code units, so JS
+        // `substring(0, 100)` keeps 50 of them, not 100.
+        assert_eq!(utf16_prefix(&"😀".repeat(60), 100).chars().count(), 50);
+        assert_eq!(utf16_prefix("abc", 2), "ab");
+        assert_eq!(utf16_prefix("abc", 0), "");
+    }
+
+    #[test]
+    fn openapi_example_names_use_summary() {
+        let long_summary = "A".repeat(120);
+        let doc = format!(
+            r##"{{
+  "openapi": "3.0.3",
+  "info": {{ "title": "Examples" }},
+  "paths": {{
+    "/pets": {{
+      "get": {{
+        "summary": "List pets",
+        "responses": {{
+          "200": {{
+            "description": "ok",
+            "content": {{
+              "application/json": {{
+                "schema": {{ "type": "array", "items": {{ "type": "object" }} }},
+                "examples": {{
+                  "cat": {{ "summary": "Cute cat", "value": [{{ "name": "mimi" }}] }},
+                  "dog": {{ "value": [{{ "name": "wang" }}] }},
+                  "long": {{ "summary": "{long_summary}", "value": [{{ "name": "long" }}] }}
+                }}
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}
+}}"##
+        );
+        let out = import_text(&doc).unwrap();
+        let examples = &out.apis[0].responses[0].examples;
+        assert_eq!(examples.len(), 3);
+        assert_eq!(examples[0].name, "Cute cat");
+        assert_eq!(examples[1].name, "dog", "no summary falls back to the key");
+        assert_eq!(examples[2].name.len(), 100, "names are cut at 100 chars");
+        assert_eq!(examples[2].name, "A".repeat(100));
+        // The examples map key is the OAS key the dialog shows and the
+        // exporter writes back (processSingleResponse @ 57,618).
+        assert_eq!(examples[0].oas_key, "cat");
+        assert_eq!(examples[1].oas_key, "dog");
+        assert_eq!(examples[2].oas_key, "long");
+    }
+
+    #[test]
+    fn openapi_example_descriptions_and_keys_are_kept() {
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Examples" },
+  "paths": {
+    "/responses": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "examples": {
+                  "c05a": {
+                    "summary": "续聊",
+                    "description": "继续上一次的对话",
+                    "value": { "id": "resp_1", "status": "completed" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let example = &out.apis[0].responses[0].examples[0];
+        assert_eq!(example.name, "续聊");
+        assert_eq!(example.oas_key, "c05a");
+        assert_eq!(example.description, "继续上一次的对话");
+        assert!(example.body.contains("\"resp_1\""));
+    }
+
+    #[test]
     fn imports_postman() {
         let doc = r#"{"info":{"name":"Demo","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[{"name":"Health","request":{"method":"GET","url":{"raw":"https://api.test/health"}}}]}"#;
         let out = import_text(doc).unwrap();
         assert_eq!(out.apis.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+
+    /// The person's own gateway document: every operation keeps all of its
+    /// status codes, not just the first 2xx one.
+    #[test]
+    fn gateway_document_keeps_every_status() {
+        let doc = include_str!("../testdata/openapi-gateway-v1-chat.json");
+        let out = import_text(doc).unwrap();
+        assert_eq!(out.apis.len(), 24);
+
+        let create = out
+            .apis
+            .iter()
+            .find(|api| api.url.ends_with("/v1/responses") && api.method == "POST")
+            .expect("POST /v1/responses");
+        let statuses: Vec<u16> = create.responses.iter().map(|r| r.status).collect();
+        assert_eq!(statuses, vec![200, 202, 400, 401, 409, 423]);
+        assert_eq!(create.selected_response, 0);
+
+        let locked = create.responses.iter().find(|r| r.status == 423).unwrap();
+        assert_eq!(locked.description, "Locked (SESSION_BUSY)");
+
+        let bad_request = create.responses.iter().find(|r| r.status == 400).unwrap();
+        assert!(bad_request
+            .description
+            .contains("input_variables_validation_failed"));
+        assert!(bad_request.fields.iter().any(|field| field.name == "error"));
+
+        // Every operation lists 401, and its imported body is not empty.
+        for api in &out.apis {
+            let unauthorized = api
+                .responses
+                .iter()
+                .find(|r| r.status == 401)
+                .unwrap_or_else(|| panic!("{} has no 401", api.name));
+            assert!(
+                unauthorized
+                    .examples
+                    .iter()
+                    .any(|example| example.body.contains("Unauthorized")),
+                "{} 401 lost its body",
+                api.name
+            );
+        }
+    }
+
+    #[test]
+    fn default_and_range_status_keys_become_200_responses() {
+        let doc = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": {"title": "t", "version": "1"},
+            "paths": {
+                "/x": {
+                    "get": {
+                        "responses": {
+                            "200": {"description": "ok"},
+                            "default": {"description": "fallback"},
+                            "2XX": {"description": "range"}
+                        }
+                    }
+                }
+            }
+        });
+        let out = import_text(&doc.to_string()).unwrap();
+        let statuses: Vec<u16> = out.apis[0].responses.iter().map(|r| r.status).collect();
+        // The original imports every status key and stores a non-numeric one
+        // as 200 (`processSingleResponse` @ 56,898, expression @ 57,329).
+        assert_eq!(statuses, vec![200, 200, 200]);
+        let labels: Vec<&str> = out.apis[0]
+            .responses
+            .iter()
+            .map(|r| r.description.as_str())
+            .collect();
+        assert_eq!(labels, vec!["ok", "fallback", "range"]);
     }
 }

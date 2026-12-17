@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use nsh_base::{button, editor, resize_handle, theme, HandleEdge};
+use nsh_base::{button, editor, resize_handle, theme, tooltip, HandleEdge, ResizeHandleState};
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
@@ -21,6 +21,10 @@ use crate::ws::{WsSession, WsStatus};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TabId {
     Welcome,
+    /// The project workspace itself, used when a project has no interface to
+    /// select. It keeps the module tree and the "new interface" actions
+    /// reachable instead of falling back to the team home.
+    Project,
     Api(Id),
     DataModel(Id),
     Component(Id),
@@ -150,10 +154,19 @@ pub enum Dialog {
     None,
     Import,
     Environments,
-    RenameEnv { id: Id, back: bool },
-    DeleteEnv { id: Id, back: bool },
+    RenameEnv {
+        id: Id,
+        back: bool,
+    },
+    DeleteEnv {
+        id: Id,
+        back: bool,
+    },
     NewApi(Id),
-    NewFolder { module: Id, parent: Option<Id> },
+    NewFolder {
+        module: Id,
+        parent: Option<Id>,
+    },
     NewModule,
     NewTeam,
     NewProject(Id),
@@ -175,6 +188,20 @@ pub enum Dialog {
     DeleteSuite(Id),
     NewSuite,
     Code(Id),
+    /// The 添加/修改示例 dialog of a response: which interface, which
+    /// declared status, and which example (None creates a new one).
+    ResponseExample {
+        api: Id,
+        response: usize,
+        example: Option<usize>,
+    },
+    /// The confirmation shown before removing one example (the original's
+    /// trash button is a Popconfirm, `75562.4355bffa.async.js` at 63,900).
+    DeleteExample {
+        api: Id,
+        response: usize,
+        example: usize,
+    },
     Settings,
     About,
 }
@@ -186,6 +213,20 @@ pub enum SettingsTab {
     Appearance,
     General,
     About,
+}
+
+/// The form values of the 添加/修改示例 dialog. Kept on the context so a
+/// redraw (auto-generate, showing the description) never drops what the
+/// person has typed.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ExampleDraft {
+    pub name: String,
+    pub body: String,
+    pub description: String,
+    pub oas_key: String,
+    pub oas_extensions: String,
+    pub show_description: bool,
+    pub show_extensions: bool,
 }
 
 /// Which pane the 环境管理 dialog shows on the left.
@@ -389,7 +430,13 @@ fn resume_active_project(
     api_mode: &mut ApiMode,
 ) -> Option<Id> {
     let Some(first) = ws.apis.first().map(|a| a.id) else {
-        *active = TabId::Welcome;
+        // An empty project is still a project: enter its workspace so the
+        // person can create the first interface instead of being sent back
+        // to the team home.
+        if !tabs.contains(&TabId::Project) {
+            tabs.push(TabId::Project);
+        }
+        *active = TabId::Project;
         *api_mode = ApiMode::Docs;
         return None;
     };
@@ -432,11 +479,10 @@ impl State {
             path.as_ref()
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .and_then(|text| serde_json::from_str::<Workspace>(&text).ok())
-                .unwrap_or_else(seed::demo_workspace)
+                // A first launch starts empty; a saved workspace is never
+                // replaced just because it has no interfaces left.
+                .unwrap_or_else(seed::blank_workspace)
         };
-        if ws.apis.is_empty() {
-            ws = seed::demo_workspace();
-        }
         // Workspace format 2 makes every interface Mock-addressable by default,
         // matching the person's expectation that the Mock link just works.
         if ws.version < 2 {
@@ -446,8 +492,18 @@ impl State {
             ws.version = 2;
         }
         let first = ws.apis.first().map(|a| a.id);
-        let active = first.map(TabId::Api).unwrap_or(TabId::Welcome);
+        // A project that is already open (even with no interfaces left) opens
+        // its workspace; only a workspace with no active project lands on the
+        // team home.
+        let active = first.map(TabId::Api).unwrap_or(if ws.active_project != 0 {
+            TabId::Project
+        } else {
+            TabId::Welcome
+        });
         let mut tabs = Vec::new();
+        if active == TabId::Project {
+            tabs.push(TabId::Project);
+        }
         for api in ws.apis.iter().take(3) {
             tabs.push(TabId::Api(api.id));
         }
@@ -480,7 +536,8 @@ impl State {
             latest_request: HashMap::new(),
             running: None,
             mock: None,
-            mock_port: std::env::var("RUSTAPI_MOCK_PORT").unwrap_or_else(|_| "3666".to_string()),
+            mock_port: std::env::var("RUSTAPI_MOCK_PORT")
+                .unwrap_or_else(|_| mock::DEFAULT_PORT.to_string()),
             mock_manual_stop: false,
             env_selected,
             browse_team: 0,
@@ -513,7 +570,11 @@ impl State {
             return;
         }
         let routes = mock::routes_from_workspace(&self.ws);
-        let preferred = self.mock_port.trim().parse::<u16>().unwrap_or(3666);
+        let preferred = self
+            .mock_port
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(mock::DEFAULT_PORT);
         match mock::MockServer::start_with_fallback(preferred, routes) {
             Ok(server) => {
                 self.mock_port = server.port.to_string();
@@ -535,8 +596,13 @@ impl State {
 
     /// The address of an interface's mock endpoint.
     pub fn mock_url(&self, api: &ApiDef) -> String {
-        let port = self.mock_port.trim().parse::<u16>().unwrap_or(3666);
-        mock::mock_url(port, api, &self.ws.api_mock_id(api))
+        let port = self
+            .mock_port
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(mock::DEFAULT_PORT);
+        let conflict = mock::path_conflict(&self.ws.apis, api).then_some(api.id);
+        mock::mock_url_with_conflict(port, api, &self.ws.api_mock_id(api), conflict)
     }
 
     pub fn ws_session(&self, api_id: Id) -> Option<&WsSession> {
@@ -585,7 +651,7 @@ impl State {
     }
 
     /// A development-only way to open a screen for a screenshot:
-    /// `RUSTAPI_PREVIEW=import|env|code|mock|suite|history|welcome`.
+    /// `RUSTAPI_PREVIEW=import|env|code|mock|suite|history|welcome|envswitched`.
     fn apply_preview(&mut self) {
         let Ok(preview) = std::env::var("RUSTAPI_PREVIEW") else {
             return;
@@ -706,6 +772,46 @@ impl State {
                     self.api_mode = ApiMode::Edit;
                 }
             }
+            "componentsfolded" | "componentsopen" => {
+                // A screenshot state for the 组件库 tree: fold the other
+                // sections so the groups fit, and (for `componentsfolded`)
+                // leave the groups themselves folded.
+                let with_components = self
+                    .ws
+                    .modules
+                    .iter()
+                    .find(|m| self.ws.components.iter().any(|c| c.module == m.id))
+                    .map(|m| m.id);
+                if let Some(open) = with_components {
+                    for module in &mut self.ws.modules {
+                        module.expanded = module.id == open;
+                        module.show_apis = false;
+                        module.show_models = false;
+                        module.show_components = module.id == open;
+                    }
+                }
+            }
+            "jsonbody" => {
+                if let Some(api) = self
+                    .ws
+                    .apis
+                    .iter()
+                    .find(|a| a.body_mode == BodyMode::Json)
+                    .or_else(|| self.ws.apis.first())
+                {
+                    let id = api.id;
+                    if let Some(api) = self.ws.api_mut(id) {
+                        api.body_mode = BodyMode::Json;
+                        if api.body.trim().is_empty() {
+                            api.body = "{\n  \"input\": \"只回复OK两个字，不要调用任何工具\",\n  \"session_id\": \"sess.demoQ01abc\",\n  \"model\": \"demo-1lm\",\n  \"stream\": false,\n  \"reasoning_effort\": \"none\",\n  \"title\": \"demo-chat\"\n}".to_string();
+                        }
+                    }
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.editor_tab = EditorTab::Body;
+                    self.api_mode = ApiMode::Edit;
+                }
+            }
             "bodytypes" => {
                 if let Some(id) = self.ws.apis.first().map(|a| a.id) {
                     if let Some(api) = self.ws.api_mut(id) {
@@ -742,6 +848,21 @@ impl State {
                     self.api_mode = ApiMode::Docs;
                 }
             }
+            "doc401" => {
+                // Screenshot state: the first interface's 401 status open.
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Docs;
+                    if let Some(api) = self.ws.api_mut(id) {
+                        api.selected_response = api
+                            .responses
+                            .iter()
+                            .position(|response| response.status == 401)
+                            .unwrap_or(0);
+                    }
+                }
+            }
             "edit" => {
                 if let Some(id) = self.ws.apis.first().map(|a| a.id) {
                     self.active = TabId::Api(id);
@@ -755,6 +876,15 @@ impl State {
                     self.tabs = vec![TabId::Api(id)];
                     self.api_mode = ApiMode::Run;
                 }
+            }
+            "responseresize" => {
+                if let Some(id) = self.ws.apis.first().map(|a| a.id) {
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.api_mode = ApiMode::Run;
+                }
+                // Screenshot the divider mid-drag, taller than the default.
+                self.ws.ui_response_height = 420.0;
             }
             "response" => {
                 if let Some(id) = self.ws.apis.first().map(|a| a.id) {
@@ -938,7 +1068,12 @@ impl State {
                 ApiMode::Docs
             };
         } else {
-            self.active = TabId::Welcome;
+            // Keep the project open even with no interfaces: its tree and
+            // "new interface" entry stay usable.
+            if !self.tabs.contains(&TabId::Project) {
+                self.tabs.push(TabId::Project);
+            }
+            self.active = TabId::Project;
             self.api_mode = ApiMode::Docs;
         }
         self.dirty = true;
@@ -1143,6 +1278,22 @@ pub struct Ctx {
     pub sidebar_drag_from: Signal<f32>,
     /// Whether the directory pane's edge is being dragged, to show its width.
     pub sidebar_dragging: Signal<bool>,
+    /// Height of the 调试 response panel, changed by dragging its top edge.
+    pub response_h: Signal<f32>,
+    /// The height when the current response-panel resize drag started.
+    pub response_drag_from: Signal<f32>,
+    /// Whether the response panel's top edge is being dragged.
+    pub response_dragging: Signal<bool>,
+    /// Whether the pointer is over (or dragging) the response divider, so
+    /// the whole line can light up and the edge is easy to find.
+    pub response_hover: Signal<bool>,
+    /// When the last click-sized drag on the response divider ended, so a
+    /// quick second click can restore the default height. Milliseconds.
+    pub response_last_click: Signal<u64>,
+    /// Component groups folded in the directory tree, keyed `module:group`.
+    /// The group headers draw a chevron, so clicking one must fold its
+    /// components the way clicking 组件库 folds the whole section.
+    pub component_groups_closed: Signal<Vec<String>>,
     pub dialog: Signal<Dialog>,
     pub toast: Signal<Option<Toast>>,
     pub drawer: Signal<bool>,
@@ -1177,6 +1328,10 @@ pub struct Ctx {
     /// Appearance choices shared by the whole app: mode, accent, style and
     /// text size.
     pub theme_prefs: Signal<ThemePrefs>,
+    /// Whether the response editor's Headers table is unfolded.
+    pub response_headers_open: Signal<bool>,
+    /// The live 添加/修改示例 form; see [`ExampleDraft`].
+    pub example_draft: Signal<Option<ExampleDraft>>,
 }
 
 impl Ctx {
@@ -1225,15 +1380,18 @@ impl Ctx {
     /// Jump into a project from the home page or the project switcher.
     pub fn open_project(&self, id: Id) {
         self.drawer.set(false);
-        let api = self.state.with(|s| s.activate_project(id));
-        let (mode, rail, active) = self.state.with(|s| (s.api_mode, s.rail, s.active));
+        let _api = self.state.with(|s| s.activate_project(id));
+        let (mode, rail, active, entered) = self
+            .state
+            .with(|s| (s.api_mode, s.rail, s.active, s.ws.active_project == id));
         self.rail.set(rail);
         self.editor_tab.set(EditorTab::Params);
         self.response_tab.set(ResponseTab::Body);
-        self.active.set(match api {
-            Some(_) => active,
-            None => TabId::Welcome,
-        });
+        // Whether or not the project has an interface, entering it must leave
+        // the team home. With no interfaces the active page is the project
+        // workspace (`TabId::Project`), ready for a first interface.
+        self.active
+            .set(if entered { active } else { TabId::Welcome });
         self.api_mode.set(mode);
         self.bump();
     }
@@ -1386,24 +1544,46 @@ fn WorkspaceShell() -> impl IntoElement {
     let state = stored(State::load());
     let rev = signal(0_u64);
     let preview = std::env::var("RUSTAPI_PREVIEW").unwrap_or_default();
-    let active = signal(
-        if preview == "envpage" || preview == "envrowmenu" || preview == "envrename" {
-            TabId::Env
-        } else if preview == "home" || preview == "projects" {
-            TabId::Welcome
-        } else {
-            state.with(|s| s.active)
-        },
-    );
-    let rail_sig = signal(
-        if preview == "envpage" || preview == "envrowmenu" || preview == "envrename" {
-            Rail::Env
-        } else {
-            state.with(|s| s.rail)
-        },
-    );
-    let editor_tab = signal(state.with(|s| s.editor_tab));
-    let api_mode = signal(if preview == "runmode" {
+    // Screenshot-only previews of the response editor and its example dialog.
+    let response_preview =
+        preview == "responseedit" || preview == "responseexample" || preview == "responsedocs";
+    let preview_api = if response_preview {
+        state.with(|s| {
+            s.ws.apis
+                .iter()
+                .find(|a| !a.responses.is_empty())
+                .or_else(|| s.ws.apis.first())
+                .map(|a| a.id)
+        })
+    } else {
+        None
+    };
+    let active = signal(if let Some(api) = preview_api {
+        TabId::Api(api)
+    } else if preview == "envpage" || preview == "envrowmenu" || preview == "envrename" {
+        TabId::Env
+    } else if preview == "home" || preview == "projects" {
+        TabId::Welcome
+    } else {
+        state.with(|s| s.active)
+    });
+    let rail_sig = signal(if response_preview {
+        Rail::Apis
+    } else if preview == "envpage" || preview == "envrowmenu" || preview == "envrename" {
+        Rail::Env
+    } else {
+        state.with(|s| s.rail)
+    });
+    let editor_tab = signal(if response_preview {
+        EditorTab::Response
+    } else {
+        state.with(|s| s.editor_tab)
+    });
+    let api_mode = signal(if preview == "responsedocs" {
+        ApiMode::Docs
+    } else if response_preview {
+        ApiMode::Edit
+    } else if preview == "runmode" {
         ApiMode::Run
     } else if preview == "expectdrawer" || preview == "expectsaved" {
         ApiMode::Mock
@@ -1487,13 +1667,67 @@ fn WorkspaceShell() -> impl IntoElement {
     });
     let sidebar_drag_from = signal(276.0_f32);
     let sidebar_dragging = signal(preview == "resize");
-    let dialog = signal(state.with(|s| s.dialog.clone()));
+    let response_h = signal(state.with(|s| s.ws.ui_response_height.clamp(140.0, 760.0)));
+    let response_drag_from = signal(300.0_f32);
+    // `responseresize` is a development-only preview of the divider while
+    // it is held, so its grip and readout can be checked in a screenshot.
+    let response_dragging = signal(preview == "responseresize");
+    let response_hover = signal(preview == "responseresize");
+    let response_last_click = signal(0_u64);
+    let component_groups_closed = signal(if preview == "componentsfolded" {
+        state.with(|s| {
+            s.ws.modules
+                .iter()
+                .flat_map(|m| {
+                    crate::model::COMPONENT_GROUPS
+                        .iter()
+                        .map(move |g| format!("{}:{}", m.id, g))
+                })
+                .collect()
+        })
+    } else {
+        Vec::new()
+    });
+    let dialog = signal(if preview == "responseexample" {
+        preview_api
+            .map(|api| {
+                let (response, example) = state.with(|s| {
+                    s.ws.api(api)
+                        .map(|a| {
+                            let response = a
+                                .responses
+                                .iter()
+                                .position(|r| !r.examples.is_empty())
+                                .unwrap_or(0);
+                            let example = a.responses.get(response).and_then(|r| {
+                                if r.examples.is_empty() {
+                                    None
+                                } else {
+                                    Some(0)
+                                }
+                            });
+                            (response, example)
+                        })
+                        .unwrap_or((0, None))
+                });
+                Dialog::ResponseExample {
+                    api,
+                    response,
+                    example,
+                }
+            })
+            .unwrap_or(Dialog::None)
+    } else {
+        state.with(|s| s.dialog.clone())
+    });
     let settings_popup = signal(match preview.as_str() {
         "settingsgeneral" => Some(SettingsTab::General),
         "settingsabout" => Some(SettingsTab::About),
         _ => None,
     });
     let theme_prefs = signal(ThemePrefs::startup());
+    let response_headers_open = signal(false);
+    let example_draft = signal(None::<ExampleDraft>);
     let var_pick = signal(None::<VarPick>);
     if preview == "varpick" {
         let api = state.with(|s| s.ws.apis.first().map(|a| a.id).unwrap_or(0));
@@ -1612,6 +1846,12 @@ fn WorkspaceShell() -> impl IntoElement {
         sidebar_w,
         sidebar_drag_from,
         sidebar_dragging,
+        response_h,
+        response_drag_from,
+        response_dragging,
+        response_hover,
+        response_last_click,
+        component_groups_closed,
         dialog,
         toast,
         drawer: drawer_open,
@@ -1627,7 +1867,34 @@ fn WorkspaceShell() -> impl IntoElement {
         code_tab,
         settings_popup,
         theme_prefs,
+        response_headers_open,
+        example_draft,
     };
+
+    // A screenshot-only preview of a top-bar environment *switch*: start on
+    // one environment, then choose the next one a moment later. A static
+    // label used to keep the old name here; the preview makes that
+    // regression visible in a picture.
+    if preview == "envswitched" {
+        static SWITCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SWITCHED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let switch_ctx = ctx;
+            set_timeout(Duration::from_millis(900), move || {
+                switch_ctx.state.with(|s| {
+                    if let Some(next) =
+                        s.ws.environments
+                            .iter()
+                            .map(|e| e.id)
+                            .find(|id| Some(*id) != s.ws.active_env)
+                    {
+                        s.ws.active_env = Some(next);
+                        s.env_selected = Some(next);
+                    }
+                });
+                switch_ctx.bump();
+            });
+        }
+    }
 
     // Keep the local Mock service alive and its routes in step with edits.
     let mock_ctx = ctx;
@@ -2376,9 +2643,27 @@ fn tree(ctx: Ctx) -> Vec<AnyElement> {
                     if rows.is_empty() {
                         continue;
                     }
-                    out.push(tree_component_group_row(group, rows.len(), 36.0));
-                    for component in rows {
-                        out.push(tree_component_row(ctx, component, 52.0));
+                    // A search opens every group so its matches are visible;
+                    // otherwise the person's fold is kept.
+                    let key = format!("{mid}:{group}");
+                    let folded = child_search.is_empty()
+                        && ctx
+                            .component_groups_closed
+                            .get()
+                            .iter()
+                            .any(|closed| closed == &key);
+                    out.push(tree_component_group_row(
+                        ctx,
+                        mid,
+                        group,
+                        rows.len(),
+                        36.0,
+                        !folded,
+                    ));
+                    if !folded {
+                        for component in rows {
+                            out.push(tree_component_row(ctx, component, 52.0));
+                        }
                     }
                 }
             }
@@ -2521,6 +2806,7 @@ fn tree_section_row(
 ) -> AnyElement {
     view()
         .h(px(28.0))
+        .w_full()
         .pl(px(16.0))
         .pr(px(6.0))
         .flex_row()
@@ -2528,6 +2814,11 @@ fn tree_section_row(
         .gap(px(5.0))
         .rounded(px(ui::round(6.0)))
         .hover(|s| s.bg(ui::tok("muted")))
+        .label(if open {
+            "收起这一部分"
+        } else {
+            "展开这一部分"
+        })
         .on_press(move || {
             ctx.state.with(|s| {
                 if let Some(m) = s.ws.module_mut(module) {
@@ -2645,15 +2936,52 @@ fn tree_model_row(ctx: Ctx, model: &DataModel, depth: f32) -> AnyElement {
         .into_element()
 }
 
-fn tree_component_group_row(group: &str, count: usize, depth: f32) -> AnyElement {
+/// A group inside 组件库 (`响应组件`, `鉴权组件`…). Pressing the row folds
+/// the group: its chevron turns to point right and its components hide, the
+/// same way the section header above it folds the whole library.
+fn tree_component_group_row(
+    ctx: Ctx,
+    module: Id,
+    group: &'static str,
+    count: usize,
+    depth: f32,
+    open: bool,
+) -> AnyElement {
+    let key = format!("{module}:{group}");
     view()
         .h(px(25.0))
+        .w_full()
         .pl(px(depth))
         .pr(px(6.0))
         .flex_row()
         .items_center()
         .gap(px(5.0))
-        .child(ui::icon(icons::ChevronDown, 10.0, ui::muted()))
+        .rounded(px(ui::round(5.0)))
+        .hover(|s| s.bg(ui::tok("muted")))
+        .label(if open {
+            "收起组件分组"
+        } else {
+            "展开组件分组"
+        })
+        .on_press(move || {
+            ctx.component_groups_closed.update(|list| {
+                if let Some(index) = list.iter().position(|closed| closed == &key) {
+                    list.remove(index);
+                } else {
+                    list.push(key.clone());
+                }
+            });
+            ctx.bump();
+        })
+        .child(ui::icon(
+            if open {
+                icons::ChevronDown
+            } else {
+                icons::ChevronRight
+            },
+            10.0,
+            ui::muted(),
+        ))
         .child(
             text(group.to_string())
                 .text_size(px(ui::font(11.0)))
@@ -3438,6 +3766,14 @@ fn close_tree_menus(ctx: Ctx) {
 
 /// Create an interface immediately (quick request or Markdown note) and open
 /// it in the requested view.
+/// The folder new interfaces go into when the person is not inside a
+/// directory: the first module's root, creating a module if the project has
+/// none. Unlike `ensure_folder(0)`, it never adds a second default module to
+/// a project that already has one.
+fn project_root(s: &mut State) -> Id {
+    s.ws.root_for_new_api()
+}
+
 fn ensure_folder(s: &mut State, folder: Id) -> Id {
     if s.ws.folders.iter().any(|f| f.id == folder) {
         return folder;
@@ -4146,6 +4482,7 @@ fn main_area(ctx: Ctx, wide: impl Fn() -> bool + Copy + 'static) -> impl IntoEle
                 TabId::History => render_history(ctx),
                 TabId::Mock => render_mock(ctx),
                 TabId::Env => render_env(ctx),
+                TabId::Project => render_project(ctx),
                 TabId::Welcome => render_welcome(ctx),
             }
         })))
@@ -4426,6 +4763,7 @@ fn tab_item(ctx: Ctx, tab: TabId, selected: bool) -> AnyElement {
         TabId::History => Rail::History,
         TabId::Mock => Rail::Mock,
         TabId::Env => Rail::Env,
+        TabId::Project => Rail::Apis,
         TabId::Welcome => Rail::Apis,
     };
     view()
@@ -5005,6 +5343,7 @@ fn kind_box(ctx: Ctx, kind: &str, menu: KindMenu, width: f32) -> impl IntoElemen
 fn tab_label(ctx: Ctx, tab: TabId) -> String {
     match tab {
         TabId::Welcome => "项目".to_string(),
+        TabId::Project => "项目概览".to_string(),
         TabId::Api(id) => ctx
             .state
             .with(|s| s.ws.api(id).map(|a| a.name.clone()))
@@ -5030,6 +5369,7 @@ fn tab_label(ctx: Ctx, tab: TabId) -> String {
 fn tab_icon(tab: TabId) -> nsh_icon::Icon {
     match tab {
         TabId::Welcome => icons::Users,
+        TabId::Project => icons::Layers,
         TabId::Api(_) => icons::File,
         TabId::DataModel(_) => icons::Database,
         TabId::Component(_) => icons::Layers,
@@ -5038,6 +5378,224 @@ fn tab_icon(tab: TabId) -> nsh_icon::Icon {
         TabId::Mock => icons::Database,
         TabId::Env => icons::Globe,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Empty project workspace
+// ---------------------------------------------------------------------------
+
+/// The page shown after entering a project that has no interface to select.
+/// It keeps the project, its module tree and the create/import actions on
+/// screen instead of bouncing back to the team home.
+fn render_project(ctx: Ctx) -> AnyElement {
+    let compact = window().width.0 < 760.0;
+    let (id, name, description, modules, apis, models, components) = ctx.state.with(|s| {
+        let project = s.ws.project(s.ws.active_project);
+        (
+            s.ws.active_project,
+            project
+                .map(|p| p.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| s.ws.name.clone()),
+            project.map(|p| p.description.clone()).unwrap_or_default(),
+            s.ws.modules.len(),
+            s.ws.apis.len(),
+            s.ws.data_models.len(),
+            s.ws.components.len(),
+        )
+    });
+    let title = if name.trim().is_empty() {
+        "未命名项目".to_string()
+    } else {
+        name
+    };
+    let initial = team_initial(&title);
+    let empty_title = if modules == 0 {
+        "这个项目还没有模块"
+    } else {
+        "这个项目还没有接口"
+    };
+    let empty_hint = if modules == 0 {
+        "新建第一个模块来整理接口，或直接新建接口——会自动放进默认模块。"
+    } else {
+        "从左侧目录树或下面的按钮新建接口，也可以导入 OpenAPI / Postman / cURL。"
+    };
+
+    let new_api = move || {
+        let root = ctx.state.with(|s| project_root(s));
+        ctx.dialog.set(Dialog::NewApi(root));
+        ctx.bump();
+    };
+    let import = move || {
+        ctx.state.with(|s| {
+            s.import_module = project_root(s);
+            s.import_folder = None;
+        });
+        ctx.dialog.set(Dialog::Import);
+        ctx.bump();
+    };
+    let new_module = move || {
+        ctx.dialog.set(Dialog::NewModule);
+        ctx.bump();
+    };
+    let settings = move || {
+        ctx.dialog.set(Dialog::EditProject(id));
+        ctx.bump();
+    };
+
+    let heading = view()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w(px(44.0))
+                .h(px(44.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded(px(ui::round(11.0)))
+                .bg(ui::primary().opacity(0.12))
+                .child(
+                    text(initial)
+                        .text_size(px(ui::font(17.0)))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::primary()),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(title.clone())
+                        .number_of_lines(1)
+                        .text_size(px(ui::font(20.0)))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    text(format!(
+                        "{modules} 个模块 · {apis} 个接口 · {models} 个数据模型 · {components} 个组件"
+                    ))
+                    .text_size(px(ui::font(11.5)))
+                    .text_color(ui::muted()),
+                ),
+        );
+
+    let actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(ui::outline_button("项目设置", settings))
+        .child(ui::outline_button("导入接口", import))
+        .child(ui::primary_button("新建接口", new_api));
+
+    let header = if compact {
+        view()
+            .flex_col()
+            .items_start()
+            .gap(px(12.0))
+            .child(heading)
+            .child(actions)
+            .into_element()
+    } else {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .child(view().flex_1().min_w(px(0.0)).child(heading))
+            .child(actions)
+            .into_element()
+    };
+
+    let empty = view()
+        .w_full()
+        .p(px(34.0))
+        .flex_col()
+        .items_center()
+        .gap(px(10.0))
+        .rounded(px(ui::round(12.0)))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .child(
+            view()
+                .w(px(52.0))
+                .h(px(52.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(ui::round(14.0)))
+                .bg(ui::primary().opacity(0.10))
+                .child(ui::icon(icons::File, 24.0, ui::primary())),
+        )
+        .child(
+            text(empty_title)
+                .text_size(px(ui::font(15.5)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::ink()),
+        )
+        .child(
+            text(empty_hint)
+                .text_size(px(ui::font(12.0)))
+                .text_color(ui::muted()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .mt(px(6.0))
+                .child(ui::outline_button("新建模块", new_module))
+                .child(ui::primary_button("新建接口", new_api)),
+        )
+        .child(
+            text("接口地址支持 {{变量}}，发送时按当前环境解析。")
+                .text_size(px(ui::font(10.5)))
+                .text_color(ui::muted()),
+        );
+
+    let description_card = view()
+        .w_full()
+        .p(px(18.0))
+        .flex_col()
+        .gap(px(6.0))
+        .rounded(px(ui::round(10.0)))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .child(ui::caption("项目说明"))
+        .child(
+            text(if description.trim().is_empty() {
+                "还没有项目描述，可以在「项目设置」里补充。".to_string()
+            } else {
+                description
+            })
+            .text_size(px(ui::font(12.5)))
+            .text_color(ui::muted()),
+        );
+
+    scroll()
+        .child(
+            view()
+                .w_full()
+                .p(px(if compact { 18.0 } else { 28.0 }))
+                .items_start()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(1120.0))
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(header)
+                        .child(empty)
+                        .child(description_card),
+                ),
+        )
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -6520,10 +7078,19 @@ fn render_editor_mode(ctx: Ctx, id: Id, debug: bool) -> AnyElement {
         return view().into_element();
     };
     let mut body = view().p(px(18.0)).flex_col().gap(px(12.0));
-    if !debug {
+    // Screenshot-only: show the response editor on its own so a check can see
+    // the tabs and examples without scrolling past the request editor.
+    let response_only = !debug
+        && std::env::var("RUSTAPI_PREVIEW")
+            .map(|preview| preview == "responseedit" || preview == "responseexample")
+            .unwrap_or(false);
+    if !debug && !response_only {
         body = body.child(api_identity(ctx, id));
     }
-    body = body.child(editor_tabs(ctx, &api)).child(dynamic(move || {
+    if !response_only {
+        body = body.child(editor_tabs(ctx, &api));
+    }
+    body = body.child(dynamic(move || {
         ctx.rev.get();
         let tab = ctx.editor_tab.get();
         match tab {
@@ -7118,13 +7685,15 @@ fn method_menu(ctx: Ctx, id: Id, anchor: &ElementRef, current: &str) -> AnyEleme
 }
 
 /// The environment choice in the page's top-right corner.
+///
+/// The name is a reactive text: switching in the drop-down only bumps the
+/// revision, it does not rebuild the tab strip, so a label captured once
+/// would keep showing the environment that was active when the bar was
+/// first drawn. Reading `ctx.rev` here is what makes the top bar echo the
+/// environment the person just chose.
 fn env_switcher(ctx: Ctx) -> impl IntoElement {
     let anchor = element_ref();
     let open = ctx.env_open;
-    let name = ctx
-        .state
-        .with(|s| s.ws.active_environment().map(|e| e.name.clone()))
-        .unwrap_or_else(|| "未选择环境".to_string());
     view()
         .child(
             view()
@@ -7139,6 +7708,10 @@ fn env_switcher(ctx: Ctx) -> impl IntoElement {
                 .border_color(ui::line())
                 .bg(ui::card())
                 .hover(|s| s.bg(ui::tok("muted")))
+                .tooltip(tooltip().child(text(move || {
+                    ctx.rev.get();
+                    format!("当前环境：{}", active_environment_label(ctx))
+                })))
                 .on_press(move || {
                     open.update(|v| *v = !*v);
                     ctx.method_open.set(false);
@@ -7146,9 +7719,13 @@ fn env_switcher(ctx: Ctx) -> impl IntoElement {
                 })
                 .child(ui::icon(icons::Globe, 12.0, ui::primary()))
                 .child(
-                    text(name)
-                        .text_size(px(ui::font(11.5)))
-                        .text_color(ui::ink()),
+                    text(move || {
+                        ctx.rev.get();
+                        active_environment_label(ctx)
+                    })
+                    .number_of_lines(1)
+                    .text_size(px(ui::font(11.5)))
+                    .text_color(ui::ink()),
                 )
                 .child(ui::icon(icons::ChevronDown, 10.0, ui::muted())),
         )
@@ -7156,6 +7733,26 @@ fn env_switcher(ctx: Ctx) -> impl IntoElement {
             move || ctx.env_open.get(),
             move || vec![dropdown_scrim(ctx.env_open), env_menu(ctx, &anchor)],
         ))
+}
+
+/// The name shown by the top environment chip. A missing environment reads
+/// as 未选择环境 and a blank saved name as 未命名环境, so the switch always
+/// answers "which environment am I in?" instead of leaving an empty chip.
+fn active_environment_label(ctx: Ctx) -> String {
+    let name = ctx
+        .state
+        .with(|s| s.ws.active_environment().map(|e| e.name.clone()));
+    environment_display_name(name.as_deref())
+}
+
+/// A name the top chip can always show. Kept separate from the UI so the
+/// two fallbacks (no environment, blank name) are covered by a unit test.
+fn environment_display_name(name: Option<&str>) -> String {
+    match name.map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        Some(_) => "未命名环境".to_string(),
+        None => "未选择环境".to_string(),
+    }
 }
 
 fn env_menu(ctx: Ctx, anchor: &ElementRef) -> AnyElement {
@@ -8525,6 +9122,39 @@ fn body_raw_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
         _ => "请求体内容…",
     };
     let body = api.body.clone();
+    // A JSON body is edited in the code editor so keys, strings, numbers and
+    // literals are coloured while typing, like the 生成代码 and Mock editors.
+    // Other modes keep the plain multiline field.
+    let content: AnyElement = if api.body_mode == BodyMode::Json {
+        json_body_editor(ctx, id, body)
+    } else {
+        input()
+            .multiline(true)
+            .h(px(220.0))
+            .w_full()
+            .pl(px(10.0))
+            .pr(px(34.0))
+            .py(px(8.0))
+            .rounded(px(ui::round(7.0)))
+            .bg(ui::card())
+            .border(px(1.0))
+            .border_color(ui::line())
+            .text_size(px(ui::font(12.5)))
+            .font_family(ui::mono())
+            .text_color(ui::ink())
+            .placeholder(placeholder)
+            .placeholder_color(ui::muted().light)
+            .value(move || body.clone())
+            .on_change(move |text: &str| {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        a.body = text.to_string();
+                        s.touch();
+                    }
+                });
+            })
+            .into_element()
+    };
     view()
         .flex_col()
         .gap(px(4.0))
@@ -8537,38 +9167,40 @@ fn body_raw_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
                 .child(view().flex_1())
                 .child(ui::hint(api.body_mode.content_type())),
         )
-        .child(var_field(
-            ctx,
-            id,
-            VarField::Body,
-            6.0,
-            false,
-            input()
-                .multiline(true)
-                .h(px(220.0))
-                .w_full()
-                .pl(px(10.0))
-                .pr(px(34.0))
-                .py(px(8.0))
-                .rounded(px(ui::round(7.0)))
-                .bg(ui::card())
-                .border(px(1.0))
-                .border_color(ui::line())
-                .text_size(px(ui::font(12.5)))
-                .font_family(ui::mono())
-                .text_color(ui::ink())
-                .placeholder(placeholder)
-                .placeholder_color(ui::muted().light)
-                .value(move || body.clone())
-                .on_change(move |text: &str| {
+        .child(var_field(ctx, id, VarField::Body, 6.0, false, content))
+        .into_element()
+}
+
+/// The request body's JSON editor: a real code editor, so the body is
+/// highlighted with the same syntax colours as the response and Mock panes
+/// instead of one colour of plain text.
+fn json_body_editor(ctx: Ctx, id: Id, body: String) -> AnyElement {
+    view()
+        .w_full()
+        .h(px(220.0))
+        .rounded(px(ui::round(7.0)))
+        .border(px(1.0))
+        .border_color(ui::line())
+        .bg(ui::card())
+        .child(
+            editor()
+                .language(SharedString::from("json"))
+                .placeholder(SharedString::from("{\n  \"name\": \"Ada\"\n}"))
+                .value(move || SharedString::from(body.clone()))
+                .on_change(move |text: &SharedString| {
                     ctx.state.with(|s| {
                         if let Some(a) = s.ws.api_mut(id) {
                             a.body = text.to_string();
                             s.touch();
                         }
                     });
-                }),
-        ))
+                })
+                .line_numbers(false)
+                .soft_wrap(true)
+                .active_line(false)
+                .indent_guides(false)
+                .size_full(),
+        )
         .into_element()
 }
 
@@ -9259,20 +9891,18 @@ fn response_definition_editor(ctx: Ctx, id: Id) -> AnyElement {
                 });
                 ctx.state.with(|s| {
                     if let Some(a) = s.ws.api_mut(id) {
-                        a.responses = vec![ResponseDefinition::seeded(200, "成功响应", &body)];
-                        s.touch();
-                    }
-                });
-                ctx.bump();
-            }))
-            .child(ui::primary_button("添加响应", move || {
-                ctx.state.with(|s| {
-                    if let Some(a) = s.ws.api_mut(id) {
-                        let response = ResponseDefinition::new(
-                            200,
-                            &format!("响应 {}", a.responses.len() + 1),
-                        );
-                        a.responses.push(response);
+                        if a.responses.is_empty() {
+                            a.responses = vec![ResponseDefinition::seeded(200, "成功响应", &body)];
+                            a.selected_response = 0;
+                        } else {
+                            // Regenerate the status the person has open; the
+                            // other statuses keep their own definitions.
+                            let index =
+                                a.selected_response.min(a.responses.len().saturating_sub(1));
+                            let status = a.responses[index].status;
+                            let name = a.responses[index].name.clone();
+                            a.responses[index] = ResponseDefinition::seeded(status, &name, &body);
+                        }
                         s.touch();
                     }
                 });
@@ -9296,12 +9926,28 @@ fn response_definition_editor(ctx: Ctx, id: Id) -> AnyElement {
                         .text_color(ui::ink()),
                 )
                 .child(ui::hint(
-                    "点「从当前示例生成」会按接口已有的示例响应创建 200 响应、字段结构和第一组示例数据；也可以从空白响应开始添加。",
+                    "点「从当前示例生成」会按接口已有的示例响应创建 200 响应、字段结构和第一组示例数据；已经有响应时只重建当前选中的状态。也可以从「＋ 添加」开始。",
                 )),
         );
     }
-    for (index, response) in responses.iter().enumerate() {
-        col = col.child(response_card(ctx, id, index, response, &example_body));
+    let selected = ctx.state.with(|s| {
+        s.ws.api(id)
+            .map(|a| a.selected_response.min(a.responses.len().saturating_sub(1)))
+            .unwrap_or(0)
+    });
+    if !responses.is_empty() {
+        // The tab strip and the open status share one column with no gap, so
+        // the active tab merges into the panel below like a card tab.
+        let mut tabs_and_pane = view().flex_col();
+        tabs_and_pane = tabs_and_pane.child(status_card_tabs(ctx, id, &responses, selected, true));
+        for (index, response) in responses.iter().enumerate() {
+            if index != selected {
+                continue;
+            }
+            tabs_and_pane =
+                tabs_and_pane.child(response_card(ctx, id, index, response, &example_body));
+        }
+        col = col.child(tabs_and_pane);
     }
     col.into_element()
 }
@@ -9315,8 +9961,13 @@ fn response_card(
 ) -> AnyElement {
     let status = response.status.to_string();
     let name = response.name.clone();
+    let description = response.description.clone();
     let content_type = response.content_type.clone();
+    let tone = status_tone(response.status);
+    let is_json_type = content_type.contains("json");
+    let headers_open = ctx.response_headers_open;
     let fields = response.fields.clone();
+    let headers = response.headers.clone();
     let examples = response.examples.clone();
     let selected = response
         .selected_example
@@ -9328,13 +9979,15 @@ fn response_card(
         body.clone()
     };
     let mut card = view()
-        .rounded(px(ui::round(9.0)))
+        .rounded_b(px(ui::round(9.0)))
         .bg(ui::card())
         .border(px(1.0))
+        .border_t(px(0.0))
         .border_color(ui::line())
         .flex_col();
 
-    // Status, response name and content type.
+    // Status, response name and content type, laid out with the same labels
+    // the original's response editor uses.
     card = card.child(
         view()
             .p(px(10.0))
@@ -9344,6 +9997,7 @@ fn response_card(
             .gap(px(8.0))
             .border_b(px(1.0))
             .border_b_color(ui::line())
+            .child(ui::hint("HTTP 状态码："))
             .child(
                 view().w(px(62.0)).child(
                     input()
@@ -9354,7 +10008,7 @@ fn response_card(
                         .text_size(px(ui::font(12.0)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .font_family(ui::mono())
-                        .text_color(ui::tok("success"))
+                        .text_color(tone.text)
                         .value(move || status.clone())
                         .on_change(move |text: &str| {
                             if let Ok(code) = text.trim().parse::<u16>() {
@@ -9370,9 +10024,10 @@ fn response_card(
                         }),
                 ),
             )
+            .child(ui::hint("名称："))
             .child(
                 input()
-                    .w(px(190.0))
+                    .w(px(170.0))
                     .h(px(28.0))
                     .px(px(7.0))
                     .rounded(px(ui::round(5.0)))
@@ -9394,9 +10049,14 @@ fn response_card(
                         });
                     }),
             )
+            .child(ui::hint("内容格式："))
+            .child(ui::badge(
+                if is_json_type { "JSON" } else { "RAW" },
+                ui::muted(),
+            ))
             .child(
                 input()
-                    .w(px(210.0))
+                    .w(px(200.0))
                     .h(px(28.0))
                     .px(px(7.0))
                     .rounded(px(ui::round(5.0)))
@@ -9428,6 +10088,11 @@ fn response_card(
                         if let Some(a) = s.ws.api_mut(id) {
                             if response_index < a.responses.len() {
                                 a.responses.remove(response_index);
+                                if response_index < a.selected_response {
+                                    a.selected_response -= 1;
+                                }
+                                a.selected_response =
+                                    a.selected_response.min(a.responses.len().saturating_sub(1));
                                 s.touch();
                             }
                         }
@@ -9436,7 +10101,204 @@ fn response_card(
                 },
             )),
     );
+    // The status's explanation from the imported document, editable here.
+    card = card.child(
+        view()
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .border_b(px(1.0))
+            .border_b_color(ui::line())
+            .child(ui::hint("说明："))
+            .child(
+                input()
+                    .flex_1()
+                    .h(px(27.0))
+                    .px(px(7.0))
+                    .rounded(px(ui::round(5.0)))
+                    .bg(ui::card())
+                    .text_size(px(ui::font(11.5)))
+                    .text_color(ui::muted())
+                    .placeholder("这个状态什么情况下返回，例如：请求过于频繁")
+                    .value(move || description.clone())
+                    .on_change(move |text: &str| {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    r.description = text.to_string();
+                                    s.touch();
+                                }
+                            }
+                        });
+                    }),
+            ),
+    );
 
+    // Headers this status returns, e.g. `Retry-After` on a 423.
+    let mut header_rows = view().flex_col();
+    for (header_index, header) in headers.iter().enumerate() {
+        let name = header.name.clone();
+        let kind = header.kind.clone();
+        let example = header.example.clone();
+        let description = header.description.clone();
+        header_rows = header_rows.child(
+            view()
+                .py(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    input()
+                        .w(px(150.0))
+                        .h(px(27.0))
+                        .px(px(7.0))
+                        .rounded(px(ui::round(5.0)))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(ui::font(11.5)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder("Header 名称")
+                        .value(move || name.clone())
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        if let Some(h) = r.headers.get_mut(header_index) {
+                                            h.name = text.to_string();
+                                            s.touch();
+                                        }
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    input()
+                        .w(px(84.0))
+                        .h(px(27.0))
+                        .px(px(7.0))
+                        .rounded(px(ui::round(5.0)))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::primary())
+                        .placeholder("类型")
+                        .value(move || kind.clone())
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        if let Some(h) = r.headers.get_mut(header_index) {
+                                            h.kind = text.to_string();
+                                            s.touch();
+                                        }
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    input()
+                        .w(px(150.0))
+                        .h(px(27.0))
+                        .px(px(7.0))
+                        .rounded(px(ui::round(5.0)))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(ui::font(11.0)))
+                        .font_family(ui::mono())
+                        .text_color(ui::muted())
+                        .placeholder("示例值")
+                        .value(move || example.clone())
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        if let Some(h) = r.headers.get_mut(header_index) {
+                                            h.example = text.to_string();
+                                            s.touch();
+                                        }
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    view()
+                        .px(px(4.0))
+                        .on_press(move || {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        if let Some(h) = r.headers.get_mut(header_index) {
+                                            h.required = !h.required;
+                                            s.touch();
+                                        }
+                                    }
+                                }
+                            });
+                            ctx.bump();
+                        })
+                        .child(ui::badge(
+                            "必填",
+                            if header.required {
+                                ui::primary()
+                            } else {
+                                ui::muted()
+                            },
+                        )),
+                )
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(27.0))
+                        .px(px(7.0))
+                        .rounded(px(ui::round(5.0)))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::muted())
+                        .placeholder("说明")
+                        .value(move || description.clone())
+                        .on_change(move |text: &str| {
+                            ctx.state.with(|s| {
+                                if let Some(a) = s.ws.api_mut(id) {
+                                    if let Some(r) = a.responses.get_mut(response_index) {
+                                        if let Some(h) = r.headers.get_mut(header_index) {
+                                            h.description = text.to_string();
+                                            s.touch();
+                                        }
+                                    }
+                                }
+                            });
+                        }),
+                )
+                .child(ui::icon_button(
+                    icons::Trash,
+                    "删除这个响应头",
+                    move || {
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(id) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    if header_index < r.headers.len() {
+                                        r.headers.remove(header_index);
+                                        s.touch();
+                                    }
+                                }
+                            }
+                        });
+                        ctx.bump();
+                    },
+                )),
+        );
+    }
     // Body structure.
     let mut fields_col = view().flex_col().gap(px(4.0));
     fields_col = fields_col.child(
@@ -9552,215 +10414,330 @@ fn response_card(
             .child(fields_col),
     );
 
-    // Named example bodies.
-    let mut example_tabs = view().flex_row().flex_wrap().items_center().gap(px(4.0));
-    for (example_index, example) in examples.iter().enumerate() {
-        let selected_here = example_index == selected;
-        let label = if example.name.trim().is_empty() {
-            format!("示例 {}", example_index + 1)
+    card = card.child(response_examples_editor(
+        ctx,
+        id,
+        response_index,
+        &examples,
+        selected,
+        &from_body,
+    ));
+    // Headers sit under the examples and stay folded until asked for, the
+    // way the original's response editor keeps them out of the way.
+    let header_count = headers.len();
+    let mut headers_section = view()
+        .w_full()
+        .flex_col()
+        .border_t(px(1.0))
+        .border_t_color(ui::line())
+        .child(
+            view()
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    headers_open.set(!headers_open.get());
+                    ctx.bump();
+                })
+                .child(ui::icon(
+                    if headers_open.get() {
+                        icons::ChevronDown
+                    } else {
+                        icons::ChevronRight
+                    },
+                    11.0,
+                    ui::muted(),
+                ))
+                .child(
+                    text("Headers")
+                        .text_size(px(ui::font(12.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::ink()),
+                )
+                .when(header_count > 0, |v| {
+                    v.child(ui::hint(format!("{header_count} 个响应头")))
+                })
+                .child(view().flex_1())
+                .child(ui::outline_button("添加 Header", move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = a.responses.get_mut(response_index) {
+                                r.headers.push(crate::model::ResponseHeader::empty());
+                                s.touch();
+                            }
+                        }
+                    });
+                    if !headers_open.get_untracked() {
+                        headers_open.set(true);
+                    }
+                    ctx.bump();
+                })),
+        );
+    if headers_open.get() {
+        headers_section = headers_section.child(view().px(px(10.0)).pb(px(8.0)).child(
+            if headers.is_empty() {
+                ui::hint("还没有响应头。").into_element()
+            } else {
+                header_rows.into_element()
+            },
+        ));
+    }
+    card = card.child(headers_section);
+    card.into_element()
+}
+
+/// Open the 添加/修改示例 dialog for one status response. `example` is None
+/// when a new example is being created.
+fn open_response_example_dialog(ctx: Ctx, api: Id, response: usize, example: Option<usize>) {
+    let draft = ctx.state.with(|s| {
+        s.ws.api(api)
+            .and_then(|a| a.responses.get(response))
+            .map(|r| {
+                let editing = example.and_then(|index| r.examples.get(index));
+                ExampleDraft {
+                    name: editing.map(|e| e.name.clone()).unwrap_or_default(),
+                    body: editing.map(|e| e.body.clone()).unwrap_or_default(),
+                    description: editing.map(|e| e.description.clone()).unwrap_or_default(),
+                    oas_key: editing.map(|e| e.oas_key.clone()).unwrap_or_default(),
+                    oas_extensions: editing
+                        .map(|e| e.oas_extensions.clone())
+                        .unwrap_or_default(),
+                    show_description: editing
+                        .map(|e| !e.description.trim().is_empty())
+                        .unwrap_or(false),
+                    show_extensions: editing
+                        .map(|e| !e.oas_extensions.trim().is_empty())
+                        .unwrap_or(false),
+                }
+            })
+            .unwrap_or_default()
+    });
+    ctx.example_draft.set(Some(draft));
+    let dialog = Dialog::ResponseExample {
+        api,
+        response,
+        example,
+    };
+    ctx.state.with(|s| s.dialog = dialog.clone());
+    ctx.dialog.set(dialog);
+    ctx.bump();
+}
+
+/// The examples strip inside the response editor: card tabs named after the
+/// saved examples, an "+ 添加" tab, and the JSON preview of the open example.
+///
+/// Hovering the example content reveals the pencil and bin at its top-right,
+/// the way the original's `.actions-wrap` does. Clicking the pencil opens the
+/// 修改示例 dialog instead of editing the body in place.
+fn response_examples_editor(
+    ctx: Ctx,
+    id: Id,
+    response_index: usize,
+    examples: &[ResponseExample],
+    selected: usize,
+    fallback_body: &str,
+) -> AnyElement {
+    let selected = selected.min(examples.len().saturating_sub(1));
+    let selected_body = examples
+        .get(selected)
+        .map(|example| example.body.clone())
+        .filter(|body| !body.trim().is_empty())
+        .unwrap_or_else(|| fallback_body.to_string());
+    let mut strip = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_end()
+        .gap(px(2.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line())
+        .group();
+    strip = strip.child(view().pb(px(7.0)).pr(px(4.0)).child(ui::caption("示例")));
+    for (index, example) in examples.iter().enumerate() {
+        let active = index == selected;
+        let name = if example.name.trim().is_empty() {
+            format!("示例 {}", index + 1)
         } else {
             example.name.clone()
         };
-        example_tabs =
-            example_tabs.child(
-                view()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(ui::round(5.0)))
-                    .bg(if selected_here {
-                        ui::primary().opacity(0.12)
+        strip = strip.child(
+            view()
+                .h(px(CARD_TAB_HEIGHT))
+                .px(px(9.0))
+                .mb(px(-1.0))
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .rounded_t(px(ui::round(7.0)))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .border_b_color(if active { ui::card() } else { ui::line() })
+                .bg(if active { ui::card() } else { ui::tok("muted") })
+                .hover(move |s| {
+                    s.bg(if active {
+                        ui::card()
                     } else {
-                        ui::tok("muted")
+                        ui::tok("accent")
                     })
-                    .on_press(move || {
-                        ctx.state.with(|s| {
-                            if let Some(a) = s.ws.api_mut(id) {
-                                if let Some(r) = a.responses.get_mut(response_index) {
-                                    r.selected_example = example_index;
-                                    s.touch();
-                                }
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            if let Some(r) = a.responses.get_mut(response_index) {
+                                r.selected_example = index;
+                                s.touch();
                             }
-                        });
-                        ctx.bump();
-                    })
-                    .child(text(label).text_size(px(ui::font(11.0))).text_color(
-                        if selected_here {
-                            ui::primary()
-                        } else {
-                            ui::muted()
-                        },
-                    )),
-            );
-    }
-    example_tabs = example_tabs.child(
-        view()
-            .px(px(7.0))
-            .py(px(3.0))
-            .rounded(px(ui::round(5.0)))
-            .hover(|s| s.bg(ui::tok("muted")))
-            .on_press(move || {
-                ctx.state.with(|s| {
-                    if let Some(a) = s.ws.api_mut(id) {
-                        if let Some(r) = a.responses.get_mut(response_index) {
-                            let body = if r.selected_body().trim().is_empty() {
-                                "{\n  \n}".to_string()
-                            } else {
-                                crate::mock::format_json(r.selected_body())
-                            };
-                            let name = format!("示例 {}", r.examples.len() + 1);
-                            r.examples.push(ResponseExample::new(&name, &body));
-                            r.selected_example = r.examples.len() - 1;
-                            s.touch();
                         }
-                    }
-                });
-                ctx.bump();
+                    });
+                    ctx.bump();
+                })
+                .child(ui::icon(
+                    icons::File,
+                    10.0,
+                    if active { ui::primary() } else { ui::muted() },
+                ))
+                .child(
+                    view().max_w(px(170.0)).child(
+                        text(name)
+                            .number_of_lines(1)
+                            .text_size(px(ui::font(11.5)))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active { ui::ink() } else { ui::muted() }),
+                    ),
+                ),
+        );
+    }
+    strip = strip.child(view().flex_1());
+    strip = strip.child(
+        view()
+            .px(px(8.0))
+            .py(px(5.0))
+            .mb(px(5.0))
+            .rounded(px(ui::round(6.0)))
+            .hover(|s| s.bg(ui::tok("muted")))
+            .active(|s| s.opacity(0.65))
+            .on_press(move || {
+                open_response_example_dialog(ctx, id, response_index, None);
             })
             .child(
-                text("+ 新建示例")
-                    .text_size(px(ui::font(11.0)))
+                text("＋ 添加")
+                    .text_size(px(ui::font(11.5)))
                     .text_color(ui::primary()),
             ),
     );
-    let selected_name = examples
-        .get(selected)
-        .map(|e| e.name.clone())
-        .unwrap_or_default();
-    let body_for_edit = crate::mock::format_json(&body);
-    let has_example = !examples.is_empty();
-    let mut example_section = view().p(px(10.0)).flex_col().gap(px(7.0)).child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(ui::caption("示例数据"))
-            .child(ui::hint("可以保存多组示例，调试和文档会一起使用"))
-            .child(view().flex_1()),
-    );
-    example_section = example_section.child(example_tabs);
-    if has_example {
-        example_section = example_section
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        input()
-                            .w(px(200.0))
-                            .h(px(28.0))
-                            .px(px(7.0))
-                            .rounded(px(ui::round(5.0)))
-                            .bg(ui::card())
-                            .border(px(1.0))
-                            .border_color(ui::line())
-                            .text_size(px(ui::font(11.5)))
-                            .text_color(ui::ink())
-                            .placeholder("示例名称")
-                            .value(move || selected_name.clone())
-                            .on_change(move |text: &str| {
-                                ctx.state.with(|s| {
-                                    if let Some(a) = s.ws.api_mut(id) {
-                                        if let Some(r) = a.responses.get_mut(response_index) {
-                                            if let Some(e) = r.examples.get_mut(r.selected_example)
-                                            {
-                                                e.name = text.to_string();
-                                                s.touch();
-                                            }
-                                        }
-                                    }
-                                });
-                            }),
-                    )
-                    .child(ui::outline_button("使用当前响应", {
-                        let body = from_body.clone();
-                        move || {
-                            let body = crate::mock::format_json(&body);
-                            ctx.state.with(|s| {
-                                if let Some(a) = s.ws.api_mut(id) {
-                                    if let Some(r) = a.responses.get_mut(response_index) {
-                                        let name = format!("示例 {}", r.examples.len() + 1);
-                                        r.examples.push(ResponseExample::new(&name, &body));
-                                        r.selected_example = r.examples.len() - 1;
-                                        s.touch();
-                                    }
-                                }
-                            });
-                            ctx.bump();
-                        }
-                    }))
-                    .child(view().flex_1())
-                    .child(ui::icon_button(
-                        icons::Trash,
-                        "删除这组示例",
-                        move || {
-                            ctx.state.with(|s| {
-                                if let Some(a) = s.ws.api_mut(id) {
-                                    if let Some(r) = a.responses.get_mut(response_index) {
-                                        if r.examples.len() > 1
-                                            && r.selected_example < r.examples.len()
-                                        {
-                                            r.examples.remove(r.selected_example);
-                                            r.selected_example =
-                                                r.selected_example.min(r.examples.len() - 1);
-                                            s.touch();
-                                        }
-                                    }
-                                }
-                            });
-                            ctx.bump();
-                        },
-                    )),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .h(px(190.0))
-                    .rounded(px(ui::round(6.0)))
-                    .border(px(1.0))
-                    .border_color(ui::line())
-                    .bg(ui::tok("muted"))
-                    .child(
-                        editor()
-                            .language(SharedString::from("json"))
-                            .value(move || {
-                                SharedString::from(crate::mock::format_json(&body_for_edit))
-                            })
-                            .on_change(move |text: &SharedString| {
-                                ctx.state.with(|s| {
-                                    if let Some(a) = s.ws.api_mut(id) {
-                                        if let Some(r) = a.responses.get_mut(response_index) {
-                                            if let Some(e) = r.examples.get_mut(r.selected_example)
-                                            {
-                                                e.body = text.to_string();
-                                            }
-                                            if response_index == 0 {
-                                                a.response_example = text.to_string();
-                                                a.mock_body = text.to_string();
-                                            }
-                                            s.touch();
-                                        }
-                                    }
-                                });
-                            })
-                            .line_numbers(true)
-                            .soft_wrap(false)
-                            .size_full(),
-                    ),
-            );
-    } else {
-        example_section = example_section.child(
+
+    let mut section = view().p(px(10.0)).flex_col().gap(px(8.0)).child(strip);
+    if examples.is_empty() {
+        section = section.child(
             view()
-                .p(px(10.0))
+                .p(px(12.0))
                 .rounded(px(ui::round(6.0)))
                 .bg(ui::tok("muted"))
+                .flex_col()
+                .gap(px(4.0))
+                .child(ui::hint("内容为空"))
                 .child(ui::hint(
-                    "还没有示例数据。新建一组，或点“使用当前响应”把调试得到的响应存进来。",
+                    "点「＋ 添加」写一组示例，文档、调试和 Mock 都会使用它。",
                 )),
         );
+    } else {
+        let mut preview = view()
+            .w_full()
+            .min_h(px(64.0))
+            .max_h(px(280.0))
+            .relative()
+            .group()
+            .rounded(px(ui::round(7.0)))
+            .border(px(1.0))
+            .border_color(ui::line())
+            .bg(ui::tok("muted"))
+            .child(scroll().max_h(px(280.0)).p(px(12.0)).child(
+                if serde_json::from_str::<serde_json::Value>(&selected_body).is_ok() {
+                    json_view(&selected_body).into_element()
+                } else {
+                    text(selected_body.clone())
+                        .text_size(px(ui::font(12.0)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .into_element()
+                },
+            ));
+        // The original puts the example actions in the pane's top-right
+        // corner (.actions-wrap) and only shows them while the example is
+        // hovered; the same sits over the JSON here.
+        preview = preview.child(
+            view()
+                .absolute()
+                .top(px(4.0))
+                .right(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    button()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(ui::round(5.0)))
+                        .opacity(0.0)
+                        .group_hover(|s| s.opacity(1.0))
+                        .hover(|s| s.bg(ui::tok("muted")))
+                        .active(|s| s.opacity(0.6))
+                        .accessibility_label("修改示例")
+                        .on_press(move || {
+                            open_response_example_dialog(ctx, id, response_index, Some(selected));
+                        })
+                        .child(ui::icon(icons::Edit, 13.0, ui::primary())),
+                )
+                .child(
+                    button()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(ui::round(5.0)))
+                        .opacity(0.0)
+                        .group_hover(|s| s.opacity(1.0))
+                        .hover(|s| s.bg(ui::tok("muted")))
+                        .active(|s| s.opacity(0.6))
+                        .accessibility_label("删除这组示例")
+                        .on_press(move || {
+                            // The original wraps this trash in a Popconfirm
+                            // (75562.4355bffa.async.js at 63,900); the removal
+                            // runs only after the confirmation.
+                            let dialog = Dialog::DeleteExample {
+                                api: id,
+                                response: response_index,
+                                example: selected,
+                            };
+                            ctx.state.with(|s| s.dialog = dialog.clone());
+                            ctx.dialog.set(dialog);
+                            ctx.bump();
+                        })
+                        .child(ui::icon(icons::Trash, 13.0, ui::muted())),
+                ),
+        );
+        if let Some(example) = examples.get(selected) {
+            if !example.description.trim().is_empty() {
+                preview = preview.child(
+                    view()
+                        .px(px(12.0))
+                        .pb(px(8.0))
+                        .child(ui::hint(example.description.clone())),
+                );
+            }
+        }
+        section = section.child(preview);
     }
-    card = card.child(example_section);
-    card.into_element()
+    section.into_element()
 }
 
 fn response_field_row(
@@ -10000,6 +10977,211 @@ fn response_field_row(
     col.into_element()
 }
 
+/// The colour class Apifox gives a status code (module 17951, `xj`):
+/// 2xx green, 3xx blue, 4xx gold, 5xx red, anything else blue. Each class has a
+/// text, a soft background and a border token.
+struct StatusTone {
+    text: AdaptiveColor,
+    bg: AdaptiveColor,
+    border: AdaptiveColor,
+}
+
+fn status_tone(status: u16) -> StatusTone {
+    let prefix = status_tone_prefix(status);
+    StatusTone {
+        text: ui::tok(prefix),
+        bg: ui::tok(&format!("{prefix}-bg")),
+        border: ui::tok(&format!("{prefix}-border")),
+    }
+}
+
+/// The theme token prefix for a status code. Split out from [`status_tone`]
+/// so the range rule can be tested without a reactive UI runtime.
+fn status_tone_prefix(status: u16) -> &'static str {
+    match status {
+        200..=299 => "status-success",
+        300..=399 => "status-info",
+        400..=499 => "status-warning",
+        // The original tests `t >= 500` with no upper bound, so 6xx and any
+        // larger numeric code are red too (module 17951 function `f` at byte
+        // 115,752: the last arm is the `>= 500` red, then the blue fallback).
+        500..=u16::MAX => "status-danger",
+        // 1xx and 0 are blue in the original (no branch matches).
+        _ => "status-info",
+    }
+}
+
+/// The short status name Apifox uses in a response tab (module 195331). Codes
+/// not in the table fall back to the response's own description.
+fn status_short_name(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+/// The original's tab label rule (short status name, else the description).
+/// The rebuild no longer prints it on the card tabs — the person asked for the
+/// bare status code — but the rule is kept for the Mock table and the tests
+/// that describe where the short names came from.
+#[cfg(test)]
+fn status_tab_name(response: &ResponseDefinition) -> String {
+    let short = status_short_name(response.status);
+    if !short.is_empty() {
+        return short.to_string();
+    }
+    response.description.trim().to_string()
+}
+
+///
+/// Apifox renders these as Ant Design card tabs (`type: "card"`): a 2 px
+/// gutter, 42 px tall tabs with an 8 px top radius, the inactive tabs filled
+/// with the light `fill-3` grey and the open one merged into the white card
+/// below. The person asked for that shape and for the tab to carry only the
+/// status code, with no "OK"/description text after it.
+/// Ant Design card-tab height. The design tokens set it in
+/// `dist/renderer/index.efe6d7b0.css` at byte 84,738:
+/// `--ui-tabs-card-height:42px`. The docs and edit panes both use card tabs,
+/// so their status cards and the nested example tabs are 42px tall.
+const CARD_TAB_HEIGHT: f32 = 42.0;
+
+fn status_card_tabs(
+    ctx: Ctx,
+    id: Id,
+    responses: &[ResponseDefinition],
+    selected: usize,
+    add: bool,
+) -> AnyElement {
+    let mut row = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_end()
+        .gap(px(2.0))
+        .pt(px(4.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line());
+    if responses.is_empty() {
+        row = row.child(view().pb(px(8.0)).child(ui::hint("还没有返回响应。")));
+    }
+    for (index, response) in responses.iter().enumerate() {
+        let active = index == selected;
+        let status = response.status;
+        let tone = status_tone(status);
+        row = row.child(
+            view()
+                .h(px(CARD_TAB_HEIGHT))
+                .px(px(14.0))
+                .mb(px(-1.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded_t(px(ui::round(8.0)))
+                .border(px(1.0))
+                .border_color(ui::line())
+                .border_b_color(if active { ui::card() } else { ui::line() })
+                .bg(if active { ui::card() } else { ui::tok("muted") })
+                .hover(move |s| {
+                    s.bg(if active {
+                        ui::card()
+                    } else {
+                        ui::tok("accent")
+                    })
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.selected_response = index;
+                            s.touch();
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(
+                    text(status.to_string())
+                        .text_size(px(ui::font(12.5)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(ui::mono())
+                        .text_color(tone.text),
+                ),
+        );
+    }
+    row = row.child(view().flex_1());
+    if add {
+        row = row.child(
+            view()
+                .px(px(9.0))
+                .py(px(5.0))
+                .mb(px(5.0))
+                .rounded(px(ui::round(6.0)))
+                .hover(|s| s.bg(ui::tok("muted")))
+                .active(|s| s.opacity(0.65))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            let used: Vec<u16> = a.responses.iter().map(|r| r.status).collect();
+                            let status = [200u16, 400, 401, 404, 500]
+                                .into_iter()
+                                .find(|code| !used.contains(code))
+                                .unwrap_or(200);
+                            let response = ResponseDefinition::new(
+                                status,
+                                &format!("响应 {}", a.responses.len() + 1),
+                            );
+                            a.responses.push(response);
+                            a.selected_response = a.responses.len().saturating_sub(1);
+                            s.touch();
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(
+                    text("＋ 添加")
+                        .text_size(px(ui::font(12.0)))
+                        .text_color(ui::primary()),
+                ),
+        );
+    }
+    row.into_element()
+}
+
+/// The status tab row under a docs page. Same cards as the edit page; docs
+/// are read-only, so there is no "+" tab.
+fn doc_status_tabs(
+    ctx: Ctx,
+    id: Id,
+    responses: &[ResponseDefinition],
+    selected: usize,
+) -> AnyElement {
+    status_card_tabs(ctx, id, responses, selected, false)
+}
+
+/// A readable example for a status the document only described. Error
+/// statuses get the usual `{"error": {...}}` shape; a code in the description
+/// such as "Locked (SESSION_BUSY)" is kept as the error code.
+/// A readable example for a status the document only described. The rule lives
+/// in `mock::generated_response_body` so the docs page and the per-status Mock
+/// server always answer the same way.
+fn generated_status_body(status: u16, description: &str, name: &str) -> String {
+    mock::generated_response_body(status, description, name)
+}
+
 /// The response definitions a docs page should show. Older interfaces have
 /// only an example string, so a 200 response and its fields are derived from
 /// it without changing the stored data.
@@ -10095,7 +11277,7 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
         }
     });
 
-    let mut col = view().flex_col().gap(px(16.0)).max_w(px(980.0));
+    let mut col = view().flex_col().gap(px(16.0)).max_w(px(1120.0));
 
     col = col.child(
         view()
@@ -10461,8 +11643,16 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
     );
 
     let responses = effective_responses(&api);
+    let selected_response = api.selected_response.min(responses.len().saturating_sub(1));
     for (response_index, response) in responses.iter().enumerate() {
+        // The docs page shows one status at a time: the tabs opened above the
+        // card pick which one. A per-status card kept every result on the page
+        // at once, which buried the 200 body under the error ones.
+        if response_index != selected_response {
+            continue;
+        }
         let status = response.status;
+        let tone = status_tone(status);
         let content_type = response.content_type.clone();
         let response_name = if response.name.trim().is_empty() {
             "响应".to_string()
@@ -10472,9 +11662,22 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
         let selected = response
             .selected_example
             .min(response.examples.len().saturating_sub(1));
-        let body = response.selected_body().to_string();
+        // A document often defines an error status with only a description.
+        // Rather than an empty result, show a clearly labelled example built
+        // from that description, so every status tab has its own answer.
+        let generated = response.examples.is_empty();
+        let body = if generated {
+            generated_status_body(response.status, &response.description, &response.name)
+        } else {
+            response.selected_body().to_string()
+        };
+        let field_tree = if generated && response.fields.is_empty() {
+            crate::model::fields_from_json(&body)
+        } else {
+            response.fields.clone()
+        };
         let mut fields: Vec<(usize, String, String, bool, String, String)> = Vec::new();
-        flatten_response_fields(&response.fields, 0, &mut fields);
+        flatten_response_fields(&field_tree, 0, &mut fields);
         let field_count = fields.len();
         let mut field_rows = view().flex_col();
         field_rows = field_rows.child(
@@ -10627,36 +11830,173 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                 .flex_col()
                 .child(
                     view()
-                        .h(px(36.0))
                         .px(px(12.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
+                        .pt(px(10.0))
+                        .pb(px(8.0))
+                        .flex_col()
+                        .gap(px(7.0))
                         .border_b(px(1.0))
                         .border_b_color(ui::line())
                         .child(
-                            text("返回响应")
-                                .text_size(px(ui::font(12.5)))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ui::ink()),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text("返回响应")
+                                        .text_size(px(ui::font(12.5)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::ink()),
+                                )
+                                .child(ui::hint(format!(
+                                    "{} 种状态 · 点击状态查看各自的返回结果",
+                                    responses.len()
+                                )))
+                                .child(view().flex_1())
+                                .child(ui::outline_button("编辑响应", move || {
+                                    ctx.editor_tab.set(EditorTab::Response);
+                                    ctx.state.with(|s| s.editor_tab = EditorTab::Response);
+                                    ctx.api_mode.set(ApiMode::Edit);
+                                    ctx.state.with(|s| s.api_mode = ApiMode::Edit);
+                                    ctx.bump();
+                                })),
                         )
-                        .child(ui::badge(
-                            status.to_string(),
-                            if status < 400 {
-                                ui::tok("success")
-                            } else {
-                                ui::tok("destructive")
-                            },
-                        ))
+                        .child(doc_status_tabs(ctx, id, &responses, selected_response))
                         .child(
-                            text(response_name)
-                                .text_size(px(ui::font(11.5)))
-                                .text_color(ui::muted()),
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(ui::round(4.0)))
+                                        .bg(tone.bg)
+                                        .border(px(1.0))
+                                        .border_color(tone.border)
+                                        .child(
+                                            text(format!("HTTP 状态码：{status}"))
+                                                .text_size(px(ui::font(12.5)))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_family(ui::mono())
+                                                .text_color(tone.text),
+                                        ),
+                                )
+                                .child(ui::badge(content_type, ui::muted()))
+                                .child(
+                                    text(response_name)
+                                        .text_size(px(ui::font(11.5)))
+                                        .text_color(ui::muted()),
+                                )
+                                .child(view().flex_1())
+                                .child(ui::hint(format!("{field_count} 个字段"))),
                         )
-                        .child(ui::badge(content_type, ui::muted()))
-                        .child(view().flex_1())
-                        .child(ui::hint(format!("{field_count} 个字段"))),
+                        .when(
+                            !response.description.trim().is_empty()
+                                && response.description.trim()
+                                    != response.name.trim(),
+                            |v| {
+                                v.child(
+                                    text(response.description.clone())
+                                        .text_size(px(ui::font(11.5)))
+                                        .text_color(ui::muted()),
+                                )
+                            },
+                        ),
                 )
+                .when(!response.headers.is_empty(), |card| {
+                    let mut table = view().flex_col();
+                    table = table.child(
+                        view()
+                            .h(px(27.0))
+                            .px(px(10.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .bg(ui::tok("muted"))
+                            .child(view().flex_1().child(ui::caption("名称")))
+                            .child(view().w(px(78.0)).child(ui::caption("类型")))
+                            .child(view().w(px(150.0)).child(ui::caption("示例值")))
+                            .child(view().w(px(52.0)).child(ui::caption("必填")))
+                            .child(view().w(px(190.0)).child(ui::caption("说明"))),
+                    );
+                    for header in &response.headers {
+                        table = table.child(
+                            view()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .border_b(px(1.0))
+                                .border_b_color(ui::line())
+                                .child(
+                                    view().flex_1().child(
+                                        text(header.name.clone())
+                                            .text_size(px(ui::font(11.5)))
+                                            .font_family(ui::mono())
+                                            .text_color(ui::ink()),
+                                    ),
+                                )
+                                .child(
+                                    view().w(px(78.0)).child(
+                                        text(header.kind.clone())
+                                            .text_size(px(ui::font(11.0)))
+                                            .text_color(ui::primary()),
+                                    ),
+                                )
+                                .child(
+                                    view().w(px(150.0)).child(
+                                        text(if header.example.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            header.example.clone()
+                                        })
+                                        .number_of_lines(1)
+                                        .text_size(px(ui::font(11.0)))
+                                        .font_family(ui::mono())
+                                        .text_color(ui::muted()),
+                                    ),
+                                )
+                                .child(
+                                    view().w(px(52.0)).child(
+                                        text(if header.required { "是" } else { "否" })
+                                            .text_size(px(ui::font(11.0)))
+                                            .text_color(ui::muted()),
+                                    ),
+                                )
+                                .child(
+                                    view().w(px(190.0)).child(
+                                        text(if header.description.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            header.description.clone()
+                                        })
+                                        .number_of_lines(1)
+                                        .text_size(px(ui::font(11.0)))
+                                        .text_color(ui::muted()),
+                                    ),
+                                ),
+                        );
+                    }
+                    card.child(
+                        view()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(ui::caption("Headers"))
+                            .child(
+                                view()
+                                    .rounded(px(ui::round(7.0)))
+                                    .border(px(1.0))
+                                    .border_color(ui::line())
+                                    .child(table),
+                            ),
+                    )
+                })
                 .child(
                     view()
                         .p(px(10.0))
@@ -10696,6 +12036,9 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(ui::caption("示例数据"))
+                                .when(generated, |v| {
+                                    v.child(ui::badge("自动生成", ui::tok("warning")))
+                                })
                                 .child(example_row)
                                 .child(view().flex_1()),
                         )
@@ -10709,6 +12052,11 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
                                 .font_family(ui::mono())
                                 .text_color(ui::ink())
                                 .into_element()
+                        })
+                        .when(generated, |v| {
+                            v.child(ui::hint(
+                                "接口文档没有提供这个状态的响应体，这里按状态说明生成示例；可在「编辑 → 返回响应」里改成真实返回。",
+                            ))
                         }),
                 ),
         );
@@ -10776,7 +12124,96 @@ fn doc_section_heading(label: &'static str) -> Text {
         .text_color(ui::ink())
 }
 
-/// A table header + rows without a card title, used by the Mock page.
+/// The Mock address table: one row per documented response, the status code
+/// painted with its class colour and every later row carrying the
+/// `apifoxResponseId` selector (the original's Mock 期望 table).
+fn mock_address_table(rows: &[(u16, String, String)]) -> View {
+    let head = view()
+        .h(px(30.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .bg(ui::tok("muted"))
+        .child(view().w(px(190.0)).child(ui::caption("名称")))
+        .child(view().w(px(130.0)).child(ui::caption("来源")))
+        .child(view().flex_1().child(ui::caption("URL/参数")));
+    let mut card = view()
+        .rounded(px(ui::round(9.0)))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col()
+        .child(head);
+    if rows.is_empty() {
+        card = card.child(
+            view()
+                .px(px(12.0))
+                .py(px(16.0))
+                .child(ui::hint("还没有 Mock 地址")),
+        );
+    }
+    for (status, name, url) in rows {
+        let tone = status_tone(*status);
+        let target = url.clone();
+        card = card.child(
+            view()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    view()
+                        .w(px(190.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            text(status.to_string())
+                                .text_size(px(ui::font(11.5)))
+                                .font_family(ui::mono())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tone.text),
+                        )
+                        .when(!name.trim().is_empty(), |v| {
+                            v.child(
+                                text(name.clone())
+                                    .number_of_lines(1)
+                                    .text_size(px(ui::font(11.0)))
+                                    .text_color(ui::muted()),
+                            )
+                        }),
+                )
+                .child(
+                    view().w(px(130.0)).child(
+                        text("接口响应")
+                            .text_size(px(ui::font(11.5)))
+                            .text_color(ui::muted()),
+                    ),
+                )
+                .child(
+                    view().flex_1().child(
+                        text(url.clone())
+                            .number_of_lines(1)
+                            .text_size(px(ui::font(11.5)))
+                            .font_family(ui::mono())
+                            .text_color(ui::primary())
+                            .hover(|s| s.opacity(0.75))
+                            .on_press(move || {
+                                let _ = open_url(target.clone());
+                            }),
+                    ),
+                ),
+        );
+    }
+    view()
+        .w_full()
+        .child(scroll().horizontal().child(card.min_w(px(620.0))))
+}
+
 fn plain_table(
     columns: Vec<(&'static str, Option<f32>)>,
     rows: Vec<Vec<String>>,
@@ -11367,13 +12804,24 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
             })),
     );
     if let Some(response) = &case.last_response {
+        // Pretty-print JSON and colour keys, strings, numbers and literals so
+        // a case result reads like the 调试 response, not one wall of text.
+        let viewer: AnyElement = if response.is_json() {
+            json_view(&response.body).into_element()
+        } else {
+            text(pretty_body(&response.body))
+                .text_size(px(ui::font(11.5)))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .into_element()
+        };
         body = body.child(
             view()
                 .rounded(px(ui::round(8.0)))
                 .bg(ui::tok("muted"))
                 .p(px(10.0))
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(7.0))
                 .child(
                     view()
                         .flex_row()
@@ -11391,13 +12839,22 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                             "{} ms · {}",
                             response.time_ms,
                             bytes(response.size)
-                        ))),
+                        )))
+                        .child(view().flex_1())
+                        .when(response.is_json(), |v| {
+                            v.child(ui::badge("JSON", ui::tok("info")))
+                        }),
                 )
                 .child(
-                    text(response.body.clone())
-                        .text_size(px(ui::font(11.0)))
-                        .font_family(ui::mono())
-                        .text_color(ui::ink()),
+                    view()
+                        .w_full()
+                        .h(px(280.0))
+                        .rounded(px(ui::round(6.0)))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .p(px(8.0))
+                        .child(scroll().flex_1().child(viewer)),
                 ),
         );
     }
@@ -12265,9 +13722,41 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
     let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
         return view().into_element();
     };
-    let url = ctx
-        .state
-        .with(|s| s.ws.api(id).map(|a| s.mock_url(a)).unwrap_or_default());
+    let (port, module_mock_id, conflict_api_id) = ctx.state.with(|s| {
+        (
+            s.mock_port
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(mock::DEFAULT_PORT),
+            s.ws.api_mock_id(&api),
+            mock::path_conflict(&s.ws.apis, &api).then_some(api.id),
+        )
+    });
+    let responses = effective_responses(&api);
+    let mock_rows: Vec<(u16, String, String)> = responses
+        .iter()
+        .enumerate()
+        .map(|(index, response)| {
+            let short = status_short_name(response.status);
+            let name = if !short.is_empty() {
+                short
+            } else {
+                response.description.trim()
+            };
+            (
+                response.status,
+                name.to_string(),
+                mock::mock_url_for_status(
+                    port,
+                    &api,
+                    &module_mock_id,
+                    conflict_api_id,
+                    response.status,
+                    index,
+                ),
+            )
+        })
+        .collect();
     let enabled = api.mock_enabled;
     // Like Apifox's Mock page: a Mock address table, then expectations, then
     // the optional Mock script switch. There is no request address bar here.
@@ -12331,20 +13820,7 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
                         .child(ui::badge("本地 Mock", ui::tok("success")))
                         .child(ui::hint("由本机内置服务提供")),
                 )
-                .child(plain_table(
-                    vec![
-                        ("名称", Some(150.0)),
-                        ("来源", Some(130.0)),
-                        ("URL/参数", None),
-                    ],
-                    vec![vec![
-                        api.mock_status.to_string(),
-                        "接口响应".to_string(),
-                        url.clone(),
-                    ]],
-                    "还没有 Mock 地址",
-                    Some(2),
-                ))
+                .child(mock_address_table(&mock_rows))
                 .child(ui::hint("点击地址即可在新浏览器页面打开。")),
         )
         .child(
@@ -12564,12 +14040,24 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
             })
         })
     });
+    // The person can drag the top edge to give the response more room; the
+    // height is remembered in the workspace so it survives a restart.
+    let height = ctx
+        .response_h
+        .get()
+        .min((window().height.0 - 240.0).max(140.0));
+    let divider_active = ctx.response_hover.get() || ctx.response_dragging.get();
     view()
-        .h(px(300.0))
+        .relative()
+        .h(px(height))
         .flex_shrink_0()
         .flex_col()
         .border_t(px(1.0))
-        .border_t_color(ui::line())
+        .border_t_color(if divider_active {
+            ui::primary()
+        } else {
+            ui::line()
+        })
         .bg(ui::card())
         .child(
             view()
@@ -12656,6 +14144,137 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
             .otherwise(move || Vec::<AnyElement>::new()),
         )
         .child(response_body(ctx, id, response, error))
+        .child(response_resizer(ctx))
+        .child(when(
+            move || ctx.response_dragging.get(),
+            move || response_height_badge(ctx),
+        ))
+}
+
+/// The pill that follows the divider while it is held, so the new height is
+/// visible without guessing.
+fn response_height_badge(ctx: Ctx) -> impl IntoElement {
+    view()
+        .absolute()
+        .top(px(-34.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .flex_row()
+        .justify_center()
+        .pointer_events(PointerEvents::None)
+        .child(
+            view()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(ui::round(6.0)))
+                .bg(ui::primary())
+                .child(
+                    text(move || format!("响应区高度 {} px", ctx.response_h.get().round() as i32))
+                        .text_size(px(ui::font(10.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::tok("primary-foreground")),
+                ),
+        )
+}
+
+/// The response panel's height after a drag: `start` moved by `drag_by`
+/// points (up is negative), never below 140 nor above the room a window
+/// leaves for the address bar and request editor. Kept apart from the view
+/// so the limits are unit-tested.
+const RESPONSE_MIN_H: f32 = 140.0;
+const RESPONSE_DEFAULT_H: f32 = 300.0;
+const RESPONSE_CHROME_H: f32 = 240.0;
+
+fn response_height_for(start: f32, drag_by: f32, window_height: f32) -> f32 {
+    let tallest = (window_height - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
+    (start - drag_by).clamp(RESPONSE_MIN_H, tallest)
+}
+
+/// The band on the response panel's top edge. Dragging up makes the response
+/// taller and dragging down makes it shorter; the drag is reported as a
+/// downward offset, so the height moves the other way.
+///
+/// The band is deliberately taller than the divider line and straddles it:
+/// a hairline is hard to hit with a mouse. A short grip sits on the line so
+/// the edge can be found before hovering, the whole line takes the accent
+/// colour on hover and while held, and a quick double click restores the
+/// default height.
+fn response_resizer(ctx: Ctx) -> impl IntoElement {
+    resize_handle()
+        .axis(nsh_core::geometry::Axis::Vertical)
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "调整响应区高度，当前 {} 像素",
+                ctx.response_h.get().round() as i32
+            )))
+        })
+        .on_drag_start(move || {
+            // Start from the height actually on screen so a shorter window
+            // never makes the first drag jump.
+            let tallest = (window().height.0 - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
+            ctx.response_drag_from
+                .set(ctx.response_h.get_untracked().min(tallest));
+            ctx.response_dragging.set(true);
+        })
+        .on_drag_move(move |by: &Points| {
+            let height = response_height_for(ctx.response_drag_from.get(), by.0, window().height.0);
+            ctx.response_h.set(height);
+            ctx.bump();
+        })
+        .on_state_change(move |state: &ResizeHandleState| {
+            ctx.response_hover.set(matches!(
+                state,
+                ResizeHandleState::Hovered
+                    | ResizeHandleState::Pressed
+                    | ResizeHandleState::Dragging
+            ));
+        })
+        .on_drag_end(move |by: &Points| {
+            let now = unix_ms();
+            let was_click = by.0.abs() < 3.0;
+            if was_click && now.saturating_sub(ctx.response_last_click.get_untracked()) < 350 {
+                // Two quick clicks in a row: back to the default height,
+                // which is also a handy way out of a squashed panel.
+                let tallest = (window().height.0 - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
+                ctx.response_h
+                    .set(RESPONSE_DEFAULT_H.clamp(RESPONSE_MIN_H, tallest));
+                ctx.response_last_click.set(0);
+            } else if was_click {
+                ctx.response_last_click.set(now);
+            } else {
+                ctx.response_last_click.set(0);
+            }
+            ctx.response_dragging.set(false);
+            let height = ctx.response_h.get_untracked();
+            ctx.state.with(|s| {
+                s.ws.ui_response_height = height;
+                s.dirty = true;
+            });
+            ctx.save();
+        })
+        .child(
+            // A 9 px tall strip centred on the divider: 4 px reach into the
+            // request area above and 4 px into the response header below.
+            view()
+                .w_full()
+                .h(px(9.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    // The grip: a short, soft bar on the divider. It is
+                    // always faintly visible, so the edge reads as
+                    // draggable, and turns accent on hover or while held.
+                    view().w(px(46.0)).h(px(4.0)).rounded(px(2.0)).bg(
+                        if ctx.response_hover.get() || ctx.response_dragging.get() {
+                            ui::primary()
+                        } else {
+                            ui::line()
+                        },
+                    ),
+                ),
+        )
 }
 
 fn response_body(
@@ -13226,26 +14845,28 @@ fn render_history(ctx: Ctx) -> AnyElement {
                         .text_size(px(ui::font(12.0)))
                         .text_color(ui::muted()),
                 )
-                .child(
-                    view().flex_1().child(
-                        scroll().flex_1().child(
-                            text(
-                                entry
-                                    .response
-                                    .as_ref()
-                                    .map(|r| pretty_body(&r.body))
-                                    .unwrap_or_else(|| {
-                                        entry
-                                            .error
-                                            .clone()
-                                            .unwrap_or_else(|| "没有响应".to_string())
-                                    }),
-                            )
+                .child({
+                    // A run's response gets the same formatted, highlighted
+                    // JSON as the 调试 panel and the case drawer.
+                    let output: AnyElement = match &entry.response {
+                        Some(resp) if resp.is_json() => json_view(&resp.body).into_element(),
+                        Some(resp) => text(pretty_body(&resp.body))
                             .text_size(px(ui::font(12.0)))
-                            .text_color(ui::ink()),
-                        ),
-                    ),
-                ),
+                            .font_family(ui::mono())
+                            .text_color(ui::ink())
+                            .into_element(),
+                        None => text(
+                            entry
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "没有响应".to_string()),
+                        )
+                        .text_size(px(ui::font(12.0)))
+                        .text_color(ui::ink())
+                        .into_element(),
+                    };
+                    view().flex_1().child(scroll().flex_1().child(output))
+                }),
         )
         .into_element()
 }
@@ -14288,7 +15909,7 @@ fn dialog_host(ctx: Ctx) -> impl IntoElement {
                         s.tabs
                             .retain(|t| !matches!(t, TabId::Api(i) if api_ids.contains(i)));
                         if matches!(s.active, TabId::Api(i) if api_ids.contains(&i)) {
-                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Project);
                         }
                         s.touch();
                     });
@@ -14312,7 +15933,7 @@ fn dialog_host(ctx: Ctx) -> impl IntoElement {
                         s.ws.apis.retain(|a| a.id != id);
                         s.tabs.retain(|t| *t != TabId::Api(id));
                         if s.active == TabId::Api(id) {
-                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Project);
                         }
                         s.touch();
                     });
@@ -14342,7 +15963,7 @@ fn dialog_host(ctx: Ctx) -> impl IntoElement {
                         s.tabs
                             .retain(|t| !matches!(t, TabId::Api(i) if ids.contains(i)));
                         if matches!(s.active, TabId::Api(i) if ids.contains(&i)) {
-                            s.active = s.tabs.first().copied().unwrap_or(TabId::Welcome);
+                            s.active = s.tabs.first().copied().unwrap_or(TabId::Project);
                         }
                         s.touch();
                     });
@@ -14372,6 +15993,41 @@ fn dialog_host(ctx: Ctx) -> impl IntoElement {
             )],
             Dialog::NewSuite => vec![new_suite_dialog(ctx)],
             Dialog::Code(id) => vec![code_dialog(ctx, id)],
+            Dialog::ResponseExample {
+                api,
+                response,
+                example,
+            } => vec![response_example_dialog(ctx, api, response, example)],
+            Dialog::DeleteExample {
+                api,
+                response,
+                example,
+            } => vec![confirm_dialog(
+                ctx,
+                "删除示例",
+                "确定删除这组示例？删除后无法恢复。",
+                "删除",
+                move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(api) {
+                            if let Some(r) = a.responses.get_mut(response) {
+                                if example < r.examples.len() {
+                                    r.examples.remove(example);
+                                    r.selected_example =
+                                        r.selected_example.min(r.examples.len().saturating_sub(1));
+                                }
+                            }
+                        }
+                        s.touch();
+                    });
+                    ctx.example_draft.set(None);
+                    ctx.dialog.set(Dialog::None);
+                    ctx.state.with(|s| s.dialog = Dialog::None);
+                    ctx.save();
+                    ctx.toast("示例已删除", ToastKind::Info);
+                    ctx.bump();
+                },
+            )],
             Dialog::Settings => vec![settings_dialog(ctx)],
             Dialog::About => vec![about_dialog(ctx)],
         });
@@ -17649,6 +19305,7 @@ fn new_folder_dialog(ctx: Ctx, module: Id, parent: Option<Id>) -> AnyElement {
                             s.dialog = Dialog::None;
                             s.touch();
                         });
+                        ctx.example_draft.set(None);
                         ctx.dialog.set(Dialog::None);
                         ctx.save();
                         ctx.toast(format!("已创建目录“{label}”"), ToastKind::Success);
@@ -18762,6 +20419,532 @@ fn about_dialog(ctx: Ctx) -> AnyElement {
                     }))
                     .child(ui::primary_button("知道了", move || {
                         ctx.dialog.set(Dialog::None);
+                        ctx.bump();
+                    })),
+            ),
+    )
+    .into_element()
+}
+
+/// The explanation shown by the small ⓘ beside "OAS key". The original's
+/// tooltip is the locale string `responseExample.oasKey.tips` plus the
+/// `OAS-key.png` diagram (2527.4ac45ab4.async.js at 11,974): the same
+/// sentence, with a short example map drawn as text instead of the picture.
+fn oas_key_help() -> AnyElement {
+    let mut code = view()
+        .p(px(8.0))
+        .rounded(px(ui::round(6.0)))
+        .bg(ui::tok("muted"))
+        .flex_col()
+        .gap(px(1.0));
+    for line in [
+        "examples:",
+        "  foo:",
+        "    summary: A foo example",
+        "    value:",
+        "      foo: bar",
+        "  bar:",
+        "    summary: A bar example",
+        "    value:",
+        "      bar: baz",
+    ] {
+        code = code.child(
+            text(line)
+                .font_family(ui::mono())
+                .text_size(px(ui::font(10.5)))
+                .text_color(ui::muted()),
+        );
+    }
+    view()
+        .w(px(340.0))
+        .p(px(10.0))
+        .rounded(px(ui::round(8.0)))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(ui::line())
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            text("该值将在导入和导出 OpenAPI 文件时用作对应的字段名。")
+                .text_size(px(ui::font(11.5)))
+                .text_color(ui::ink()),
+        )
+        .child(code)
+        .into_element()
+}
+
+/// The 添加示例 / 修改示例 dialog. It edits one example's name, JSON body,
+/// OAS key and note; the response editor itself stays read-only so the body
+/// is never edited in two places at once.
+fn response_example_dialog(
+    ctx: Ctx,
+    api: Id,
+    response_index: usize,
+    example: Option<usize>,
+) -> AnyElement {
+    let (
+        exists,
+        _status,
+        initial_name,
+        initial_body,
+        initial_description,
+        initial_key,
+        initial_extensions,
+        count,
+    ) = ctx.state.with(|s| {
+        s.ws.api(api)
+            .and_then(|a| a.responses.get(response_index))
+            .map(|r| {
+                let editing = example.and_then(|index| r.examples.get(index));
+                (
+                    true,
+                    r.status,
+                    editing.map(|e| e.name.clone()).unwrap_or_default(),
+                    editing.map(|e| e.body.clone()).unwrap_or_default(),
+                    editing.map(|e| e.description.clone()).unwrap_or_default(),
+                    editing.map(|e| e.oas_key.clone()).unwrap_or_default(),
+                    editing
+                        .map(|e| e.oas_extensions.clone())
+                        .unwrap_or_default(),
+                    r.examples.len(),
+                )
+            })
+            .unwrap_or((
+                false,
+                200,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                0,
+            ))
+    });
+    if !exists {
+        return view().into_element();
+    }
+    let is_new = example.is_none();
+    let title: &'static str = if is_new {
+        "添加示例"
+    } else {
+        "修改示例"
+    };
+    // The draft signal lives on the context, so a redraw from 自动生成 or the
+    // description toggle cannot drop what has been typed.
+    let show_initial_description = !initial_description.trim().is_empty();
+    let show_initial_extensions = !initial_extensions.trim().is_empty();
+    let draft = ctx.example_draft.get_untracked().unwrap_or(ExampleDraft {
+        name: initial_name,
+        body: initial_body,
+        description: initial_description,
+        oas_key: initial_key,
+        oas_extensions: initial_extensions,
+        show_description: show_initial_description,
+        show_extensions: show_initial_extensions,
+    });
+    let name = signal(draft.name.clone());
+    let body = signal(draft.body.clone());
+    let description = signal(draft.description.clone());
+    let oas_key = signal(draft.oas_key.clone());
+    let oas_extensions = signal(draft.oas_extensions.clone());
+    let show_description = signal(draft.show_description);
+    let show_extensions = signal(draft.show_extensions);
+    // The newer dialog rejects a duplicate OAS key inside the same response
+    // (`Duplicate OAS key` validator, 2527.4ac45ab4.async.js at byte 16,308).
+    let duplicate_key = {
+        let key = oas_key.get().trim().to_string();
+        if key.is_empty() {
+            false
+        } else {
+            ctx.state.with(|s| {
+                s.ws.api(api)
+                    .and_then(|a| a.responses.get(response_index))
+                    .map(|r| r.oas_key_taken(example, &key))
+                    .unwrap_or(false)
+            })
+        }
+    };
+    let sync = move || {
+        ctx.example_draft.set(Some(ExampleDraft {
+            name: name.get(),
+            body: body.get(),
+            description: description.get(),
+            oas_key: oas_key.get(),
+            oas_extensions: oas_extensions.get(),
+            show_description: show_description.get(),
+            show_extensions: show_extensions.get(),
+        }));
+    };
+    // The extensions field is a JSON object; the original parses it and
+    // spreads it into the example (`...oasExtensions`, 56,618). A malformed
+    // value blocks saving instead of silently dropping it.
+    let extensions_invalid = {
+        let raw = oas_extensions.get().trim().to_string();
+        !raw.is_empty()
+            && !matches!(
+                serde_json::from_str::<serde_json::Value>(&raw),
+                Ok(serde_json::Value::Object(_))
+            )
+    };
+    let editor_h = (window().height.0 * 0.34).clamp(180.0, 320.0);
+
+    let close = move || {
+        ctx.example_draft.set(None);
+        ctx.dialog.set(Dialog::None);
+        ctx.state.with(|s| s.dialog = Dialog::None);
+        ctx.bump();
+    };
+    let close_x = move || {
+        ctx.example_draft.set(None);
+        ctx.dialog.set(Dialog::None);
+        ctx.state.with(|s| s.dialog = Dialog::None);
+        ctx.bump();
+    };
+
+    // The original opens this dialog with Ant Design `size:"720"`
+    // (2527.4ac45ab4.async.js at byte 17,743).
+    let card = overlay_card(720.0);
+    card.child(
+        view()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(title)
+                            .flex_1()
+                            .text_size(px(ui::font(16.0)))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::ink()),
+                    )
+                    .child(ui::icon_button(icons::Close, "关闭", close_x)),
+            )
+            .child(field_label("示例名称"))
+            .child(
+                input()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(9.0))
+                    .rounded(px(ui::round(6.0)))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(ui::font(12.5)))
+                    .text_color(ui::ink())
+                    .placeholder(if is_new {
+                        "例如：成功示例"
+                    } else {
+                        "示例名称"
+                    })
+                    .value(move || name.get())
+                    .on_change(move |text: &str| {
+                        name.set(text.to_string());
+                        sync();
+                    }),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui::caption("示例值"))
+                    .child(view().flex_1())
+                    .child(
+                        view()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(ui::round(5.0)))
+                            .hover(|s| s.bg(ui::tok("muted")))
+                            .on_press(move || {
+                                let sample = ctx.state.with(|s| {
+                                    s.ws.api(api)
+                                        .and_then(|a| a.responses.get(response_index))
+                                        .map(|r| r.selected_body().to_string())
+                                        .unwrap_or_default()
+                                });
+                                let sample = if sample.trim().is_empty() {
+                                    "{\n    \n}".to_string()
+                                } else {
+                                    // The dialog auto-generates with four spaces
+                                    // (75562.4355bffa.async.js at byte 60,370).
+                                    crate::mock::format_json_indented(&sample, 4)
+                                };
+                                body.set(sample.clone());
+                                sync();
+                                ctx.bump();
+                            })
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(ui::icon(icons::Refresh, 11.0, ui::primary()))
+                                    .child(
+                                        text("自动生成")
+                                            .text_size(px(ui::font(11.0)))
+                                            .text_color(ui::primary()),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .h(px(editor_h))
+                    .rounded(px(ui::round(7.0)))
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .bg(ui::tok("muted"))
+                    .child(
+                        editor()
+                            .language(SharedString::from("json"))
+                            .value(move || SharedString::from(body.get()))
+                            .on_change(move |text: &SharedString| {
+                                body.set(text.to_string());
+                                sync();
+                            })
+                            .line_numbers(true)
+                            .soft_wrap(false)
+                            .size_full(),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(ui::caption("OAS key"))
+                    .child(
+                        view()
+                            .tooltip(tooltip().child(oas_key_help()))
+                            .child(ui::icon(icons::Info, 12.0, ui::muted())),
+                    ),
+            )
+            .child(
+                input()
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(ui::round(6.0)))
+                    .bg(ui::card())
+                    .border(px(1.0))
+                    .border_color(ui::line())
+                    .text_size(px(ui::font(12.0)))
+                    .font_family(ui::mono())
+                    .text_color(ui::ink())
+                    .placeholder("导出 OpenAPI 时用作示例的键名，可留空")
+                    .value(move || oas_key.get())
+                    .on_change(move |text: &str| {
+                        oas_key.set(text.to_string());
+                        sync();
+                        ctx.bump();
+                    }),
+            )
+            .when(duplicate_key, |v| {
+                v.child(
+                    text("Duplicate OAS key")
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::tok("status-danger")),
+                )
+            })
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(ui::round(5.0)))
+                            .hover(|s| s.bg(ui::tok("muted")))
+                            .on_press(move || {
+                                let next = !show_description.get();
+                                show_description.set(next);
+                                sync();
+                                ctx.bump();
+                            })
+                            .child(
+                                text(if show_description.get() {
+                                    "− 描述"
+                                } else {
+                                    "+ 描述"
+                                })
+                                .text_size(px(ui::font(11.0)))
+                                .text_color(ui::primary()),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(ui::round(5.0)))
+                            .hover(|s| s.bg(ui::tok("muted")))
+                            .on_press(move || {
+                                let next = !show_extensions.get();
+                                show_extensions.set(next);
+                                sync();
+                                ctx.bump();
+                            })
+                            .child(
+                                text(if show_extensions.get() {
+                                    "− OAS 扩展"
+                                } else {
+                                    "+ OAS 扩展"
+                                })
+                                .text_size(px(ui::font(11.0)))
+                                .text_color(ui::primary()),
+                            ),
+                    )
+                    .child(view().flex_1()),
+            )
+            .when(show_description.get(), |v| {
+                v.child(
+                    input()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .rounded(px(ui::round(6.0)))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(ui::line())
+                        .text_size(px(ui::font(12.0)))
+                        .text_color(ui::ink())
+                        .placeholder("这组示例的用途，例如：重复请求时返回")
+                        .value(move || description.get())
+                        .on_change(move |text: &str| {
+                            description.set(text.to_string());
+                            sync();
+                        }),
+                )
+            })
+            .when(show_extensions.get(), |v| {
+                v.child(
+                    input()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .rounded(px(ui::round(6.0)))
+                        .bg(ui::card())
+                        .border(px(1.0))
+                        .border_color(if extensions_invalid {
+                            ui::tok("status-danger")
+                        } else {
+                            ui::line()
+                        })
+                        .text_size(px(ui::font(12.0)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink())
+                        .placeholder(r#"{"x-...": "..."}"#)
+                        .value(move || oas_extensions.get())
+                        .on_change(move |text: &str| {
+                            oas_extensions.set(text.to_string());
+                            sync();
+                            ctx.bump();
+                        }),
+                )
+            })
+            .when(extensions_invalid, |v| {
+                v.child(
+                    text("OAS 扩展必须是 JSON 对象")
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::tok("status-danger")),
+                )
+            })
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(view().flex_1())
+                    .child(ui::outline_button("取消", close))
+                    .child(ui::primary_button("确定", move || {
+                        let key = oas_key.get().trim().to_string();
+                        let key_is_taken = !key.is_empty()
+                            && ctx.state.with(|s| {
+                                s.ws.api(api)
+                                    .and_then(|a| a.responses.get(response_index))
+                                    .map(|r| r.oas_key_taken(example, &key))
+                                    .unwrap_or(false)
+                            });
+                        if key_is_taken {
+                            ctx.bump();
+                            return;
+                        }
+                        let name = name.get().trim().to_string();
+                        let name = if name.is_empty() {
+                            format!("示例 {}", count + 1)
+                        } else {
+                            name
+                        };
+                        // The dialog saves with four spaces: onFinish does
+                        // JSON.stringify(JSON.parse(data), null, 4) at
+                        // 75562.4355bffa.async.js byte 60,991.
+                        let body = {
+                            let raw = body.get();
+                            if raw.trim().is_empty() {
+                                String::new()
+                            } else {
+                                crate::mock::format_json_indented(&raw, 4)
+                            }
+                        };
+                        let description = description.get().trim().to_string();
+                        let oas_key = oas_key.get().trim().to_string();
+                        let oas_extensions = oas_extensions.get().trim().to_string();
+                        if !oas_extensions.is_empty()
+                            && !matches!(
+                                serde_json::from_str::<serde_json::Value>(&oas_extensions),
+                                Ok(serde_json::Value::Object(_))
+                            )
+                        {
+                            ctx.bump();
+                            return;
+                        }
+                        ctx.state.with(|s| {
+                            if let Some(a) = s.ws.api_mut(api) {
+                                if let Some(r) = a.responses.get_mut(response_index) {
+                                    let target = example
+                                        .and_then(|index| {
+                                            if index < r.examples.len() {
+                                                Some(index)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or_else(|| {
+                                            r.examples.push(ResponseExample::new(&name, &body));
+                                            r.examples.len() - 1
+                                        });
+                                    if let Some(e) = r.examples.get_mut(target) {
+                                        e.name = name.clone();
+                                        e.body = body.clone();
+                                        e.description = description.clone();
+                                        e.oas_key = oas_key.clone();
+                                        e.oas_extensions = oas_extensions.clone();
+                                    }
+                                    r.selected_example = target;
+                                    if response_index == 0 {
+                                        a.response_example = body.clone();
+                                        a.mock_body = body.clone();
+                                    }
+                                    s.dialog = Dialog::None;
+                                    s.touch();
+                                }
+                            }
+                        });
+                        ctx.dialog.set(Dialog::None);
+                        ctx.save();
+                        ctx.toast(
+                            if is_new {
+                                "已添加示例"
+                            } else {
+                                "示例已保存"
+                            },
+                            ToastKind::Success,
+                        );
                         ctx.bump();
                     })),
             ),
@@ -20666,6 +22849,16 @@ mod tests {
     }"#;
 
     #[test]
+    fn the_top_environment_chip_always_has_a_name() {
+        // The chip must never be blank: a deleted selection and a blank
+        // saved name both get a readable fallback.
+        assert_eq!(environment_display_name(Some("测试环境")), "测试环境");
+        assert_eq!(environment_display_name(Some("  测试环境  ")), "测试环境");
+        assert_eq!(environment_display_name(Some("   ")), "未命名环境");
+        assert_eq!(environment_display_name(None), "未选择环境");
+    }
+
+    #[test]
     fn docs_json_blocks_are_pretty_printed() {
         // Examples saved by imports or older versions can be compact; the
         // docs view must still show them with two-space indentation.
@@ -20953,6 +23146,53 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_project_opens_its_workspace_instead_of_the_home_page() {
+        let mut ws = seed::blank_workspace();
+        let (module, _) = ws.add_module("默认模块");
+        ws.migrate();
+        ws.active_project = ws.projects.first().map(|p| p.id).unwrap_or(0);
+        let mut tabs: Vec<TabId> = Vec::new();
+        let mut active = TabId::Welcome;
+        let mut mode = ApiMode::Docs;
+
+        let opened = resume_active_project(&ws, &mut tabs, &mut active, &mut mode);
+
+        assert_eq!(opened, None);
+        assert_eq!(active, TabId::Project);
+        assert!(tabs.contains(&TabId::Project));
+        assert!(ws.modules.iter().any(|m| m.id == module));
+    }
+
+    #[test]
+    fn an_empty_project_stays_empty_and_remains_enterable() {
+        let mut ws = seed::blank_workspace();
+        let team = ws.create_team("团队", "");
+        let (project, _) = ws.create_project(team, "空项目", "");
+        ws.migrate();
+        assert_eq!(ws.active_project, project);
+        assert!(ws.apis.is_empty());
+        assert!(ws.modules.is_empty(), "no module is invented on entry");
+        let mut tabs = vec![TabId::Project];
+        let mut active = TabId::Project;
+        let mut mode = ApiMode::Docs;
+        assert_eq!(
+            resume_active_project(&ws, &mut tabs, &mut active, &mut mode),
+            None
+        );
+        assert_eq!(active, TabId::Project);
+    }
+
+    #[test]
+    fn a_blank_workspace_gets_a_team_but_no_default_project() {
+        let mut ws = seed::blank_workspace();
+        ws.migrate();
+        assert_eq!(ws.projects.len(), 0, "no demo project is created");
+        assert_eq!(ws.teams.len(), 1);
+        assert_eq!(ws.active_project, 0);
+        assert!(ws.apis.is_empty());
+    }
+
+    #[test]
     fn reopening_the_active_project_from_home_opens_its_interface() {
         let ws = seed::demo_workspace();
         let first = ws.apis.first().expect("seeded api").id;
@@ -21076,5 +23316,81 @@ mod tests {
         assert_eq!(active, TabId::Api(second));
         assert_eq!(mode, ApiMode::Run);
         assert_eq!(tabs, vec![TabId::Api(second)]);
+    }
+
+    #[test]
+    fn a_described_status_gets_its_own_generated_example() {
+        let locked = generated_status_body(423, "Locked (SESSION_BUSY)", "已锁定");
+        assert!(locked.contains("\"SESSION_BUSY\""));
+        assert!(locked.contains("Locked (SESSION_BUSY)"));
+        assert!(locked.contains("\"error\""));
+
+        let conflict = generated_status_body(409, "Conflict (e.g. INPUT_DUPLICATE)", "");
+        assert!(conflict.contains("\"INPUT_DUPLICATE\""));
+
+        let ok = generated_status_body(200, "Success", "成功");
+        assert!(ok.contains("\"status\": 200"));
+        assert!(ok.contains("Success"));
+
+        let plain = generated_status_body(202, "Accepted (async in_progress)", "");
+        assert!(plain.contains("\"status\": 202"));
+        assert!(plain.contains("Accepted (async in_progress)"));
+    }
+
+    #[test]
+    fn status_tone_keeps_five_hundred_and_up_red() {
+        // The original's last numeric arm is `t >= 500` with no upper bound
+        // (module 17951 function `f` at byte 115,752), so 6xx is red as well.
+        assert_eq!(status_tone_prefix(200), "status-success");
+        assert_eq!(status_tone_prefix(302), "status-info");
+        assert_eq!(status_tone_prefix(404), "status-warning");
+        assert_eq!(status_tone_prefix(599), "status-danger");
+        assert_eq!(status_tone_prefix(600), "status-danger");
+        assert_eq!(status_tone_prefix(999), "status-danger");
+        assert_eq!(status_tone_prefix(103), "status-info");
+    }
+
+    #[test]
+    fn response_tabs_use_apifox_short_names_and_fall_back_to_the_description() {
+        assert_eq!(status_short_name(200), "OK");
+        assert_eq!(status_short_name(401), "Unauthorized");
+        assert_eq!(status_short_name(409), "Conflict");
+        assert_eq!(status_short_name(423), "");
+
+        let locked = ResponseDefinition {
+            status: 423,
+            description: "Locked (SESSION_BUSY)".to_string(),
+            ..ResponseDefinition::new(423, "")
+        };
+        assert_eq!(status_tab_name(&locked), "Locked (SESSION_BUSY)");
+        let accepted = ResponseDefinition {
+            status: 202,
+            description: "Accepted (async in_progress)".to_string(),
+            ..ResponseDefinition::new(202, "")
+        };
+        assert_eq!(status_tab_name(&accepted), "Accepted (async in_progress)");
+        let bare = ResponseDefinition::new(500, "");
+        assert_eq!(status_tab_name(&bare), "Server Error");
+    }
+
+    #[test]
+    fn dragging_the_response_divider_up_grows_and_down_shrinks() {
+        // Up is a negative drag offset: the top edge moves up, the panel
+        // gets taller. Down does the opposite.
+        assert_eq!(response_height_for(300.0, -80.0, 987.0), 380.0);
+        assert_eq!(response_height_for(380.0, 60.0, 987.0), 320.0);
+    }
+
+    #[test]
+    fn the_response_divider_stops_at_its_limits() {
+        // A long downward drag cannot hide the panel: it keeps 140 px.
+        assert_eq!(response_height_for(300.0, 900.0, 987.0), 140.0);
+        // A long upward drag leaves room for the address bar and editor.
+        assert_eq!(response_height_for(300.0, -2000.0, 987.0), 747.0);
+        // A short window never produces a negative or too-small panel.
+        assert_eq!(response_height_for(300.0, -2000.0, 320.0), 140.0);
+        // Starting from a stored height taller than the window shows is
+        // pulled back to what fits before the first drag.
+        assert_eq!(response_height_for(760.0, 0.0, 600.0), 360.0);
     }
 }

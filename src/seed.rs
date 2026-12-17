@@ -5,7 +5,8 @@ use serde_json::json;
 use crate::model::{
     evaluate, now_label, ApiCase, ApiDef, ApiKind, AssertKind, Assertion, Auth, AuthKind, BodyMode,
     CheckResult, ComponentDef, DataModel, Environment, Folder, GlobalParam, HistoryEntry, KvRow,
-    ModelField, ResponseData, RunReport, RunStatus, StepResult, TestSuite, Workspace,
+    ModelField, ResponseData, ResponseDefinition, ResponseHeader, RunReport, RunStatus, StepResult,
+    TestSuite, Workspace,
 };
 
 fn resp(status: u16, text: &str, body: serde_json::Value, time_ms: u64) -> ResponseData {
@@ -30,6 +31,23 @@ fn resp(status: u16, text: &str, body: serde_json::Value, time_ms: u64) -> Respo
     }
 }
 
+/// One documented status for the demo project, with its example body and any
+/// response headers. Used so the status tabs have something real to show.
+fn documented(
+    status: u16,
+    name: &str,
+    body: &str,
+    headers: &[(&str, &str, &str)],
+) -> ResponseDefinition {
+    let mut response = ResponseDefinition::seeded(status, name, body);
+    for (header, example, description) in headers {
+        let mut row = ResponseHeader::new(header, example);
+        row.description = description.to_string();
+        response.headers.push(row);
+    }
+    response
+}
+
 fn step(ws: &Workspace, api_id: u64, response: ResponseData, extra: &[Assertion]) -> StepResult {
     let api = ws.api(api_id).expect("seed api");
     let mut checks: Vec<CheckResult> = api.tests.iter().map(|a| evaluate(a, &response)).collect();
@@ -50,10 +68,13 @@ fn step(ws: &Workspace, api_id: u64, response: ResponseData, extra: &[Assertion]
     }
 }
 
-pub fn demo_workspace() -> Workspace {
-    let mut ws = Workspace {
-        version: 3,
-        name: "示例项目".to_string(),
+/// A first-launch workspace with no teams, projects or interfaces. A saved
+/// workspace is never replaced by this: once the person deletes everything,
+/// the empty workspace stays empty.
+pub fn blank_workspace() -> Workspace {
+    Workspace {
+        version: 8,
+        name: String::new(),
         project_id: String::new(),
         teams: Vec::new(),
         projects: Vec::new(),
@@ -73,11 +94,18 @@ pub fn demo_workspace() -> Workspace {
         history: Vec::new(),
         next_id: 1,
         ui_sidebar_width: 276.0,
+        ui_response_height: 300.0,
         ui_theme_mode: "system".to_string(),
         ui_theme_accent: "blue".to_string(),
         ui_theme_style: "default".to_string(),
         ui_font_scale: 1.0,
-    };
+    }
+}
+
+pub fn demo_workspace() -> Workspace {
+    let mut ws = blank_workspace();
+    ws.version = 3;
+    ws.name = "示例项目".to_string();
 
     let (user_module, _) = ws.add_module("用户服务");
     let (content_module, _) = ws.add_module("内容与订单");
@@ -346,6 +374,21 @@ pub fn demo_workspace() -> Workspace {
         {"id": 2, "name": "Ervin Howell", "username": "Antonette", "email": "Shanna@melissa.tv"}
     ]))
     .unwrap_or_default();
+    list.responses = vec![
+        documented(
+            200,
+            "成功",
+            &list.response_example,
+            &[("X-Total-Count", "3", "符合条件的用户总数")],
+        ),
+        documented(
+            401,
+            "未授权",
+            "{\n  \"error\": \"Unauthorized\"\n}",
+            &[("WWW-Authenticate", "Bearer", "需要 Bearer Token")],
+        ),
+    ];
+    list.selected_response = 0;
     let case_id = ws.alloc_id();
     let mut default_case = ApiCase::new(case_id, "默认分页", &list);
     default_case.group = "正向".to_string();
@@ -399,6 +442,27 @@ pub fn demo_workspace() -> Workspace {
         "company": {"name": "Romaguera-Crona"}
     }))
     .unwrap_or_default();
+    detail.responses = vec![
+        documented(
+            200,
+            "成功",
+            &detail.response_example,
+            &[("X-Request-Id", "req_7f31", "请求追踪号")],
+        ),
+        documented(
+            401,
+            "未授权",
+            "{\n  \"error\": \"Unauthorized\"\n}",
+            &[("WWW-Authenticate", "Bearer", "需要 Bearer Token")],
+        ),
+        documented(
+            404,
+            "用户不存在",
+            "{\n  \"error\": \"User not found\",\n  \"id\": 1\n}",
+            &[],
+        ),
+    ];
+    detail.selected_response = 0;
     let case_id = ws.alloc_id();
     let mut normal_case = ApiCase::new(case_id, "读取 1 号用户", &detail);
     normal_case.params = vec![KvRow::new("id", "1", "路径参数")];
@@ -442,6 +506,22 @@ pub fn demo_workspace() -> Workspace {
         "role": "admin"
     }))
     .unwrap_or_default();
+    create.responses = vec![
+        documented(201, "创建成功", &create.response_example, &[]),
+        documented(
+            400,
+            "参数校验失败",
+            "{\n  \"error\": \"validation_failed\",\n  \"fields\": [\"email\"]\n}",
+            &[],
+        ),
+        documented(
+            401,
+            "未授权",
+            "{\n  \"error\": \"Unauthorized\"\n}",
+            &[("WWW-Authenticate", "Bearer", "需要 Bearer Token")],
+        ),
+    ];
+    create.selected_response = 0;
     let case_id = ws.alloc_id();
     let mut create_case = ApiCase::new(case_id, "正常创建", &create);
     create_case.last_response = Some(create_response.clone());

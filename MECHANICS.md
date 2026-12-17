@@ -1,0 +1,527 @@
+# 行为与数值记录：返回状态、状态颜色与逐状态 Mock
+
+本文件记录原版 Apifox 中「一个接口多种返回状态」的实际实现依据：先反编译主程序，
+确认它只是 Electron 启动器；再反编译真正承载界面的渲染进程 bundle，找到状态标签、
+状态颜色、状态短名和逐状态 Mock 地址的原始函数。下面每个数值都标出来源函数地址
+（原生 Mach-O 用虚拟地址，JavaScript 用文件 + 字节偏移 + webpack 模块号）。
+
+## 1. 反编译范围
+
+### 1.1 原生主程序：10 个函数逐个读过
+
+- 文件：`/Applications/Apifox.app/Contents/MacOS/Apifox`
+- SHA-256：`4fe2b0606ea5acff7ceea047a3edc0a424ca597bae80359c0339e78a1bc54faa`
+- 格式：Mach-O 64-bit arm64，69,200 字节，10 个函数，已 strip；11 个导入
+  （8 个来自 `/usr/lib/libSystem.B.dylib`，3 个来自
+  `@rpath/Electron Framework.framework/Electron Framework`）。
+- 本机已开 Deep mode，但未安装 Ghidra，`native_function_pseudocode` 自动退回
+  内置 clean-room lifter（返回里明确标注了这一限制）；下表是它的结果，没有把
+  Ghidra 的输出冒充成已有证据。对一个 10 函数的启动器来说足够精确。
+- 本轮用 `native_function_pseudocode` 把全部 **10 个函数**逐个读完：`entry`
+  （0x1000005A8）、`sub_100000608`（0x100000608）、
+  `_ElectronInitializeICUandStartNode@stub`（0x100000704）、`_getenv@stub`
+  （0x100000710）、`_ElectronMain@stub`（0x10000071C）、
+  `IsRunAsNodeEnabled@stub`（0x100000728）、`_freopen@stub`（0x100000734）、
+  `___error@stub`（0x100000740）、`_fstat@stub`（0x10000074C），以及
+  `__mh_execute_header`（0x100000000，头部符号）。9 个导入桩的伪 C 都只有一条
+  `return <import>(…); /* tail call */`，没有业务分支。返回值都明确标注
+  “Deep mode 已开但 Ghidra 未安装，使用内置 lifter”；下面引用的是这套伪 C，
+  没有冒充 Ghidra 输出。`native_strings_browse` 读到全文件只有 2 个字符串，
+  `native_strings_find` 用 `response|status|mock|setting|message|port|http|example`
+  搜索为 0 条。
+- 本轮重新按地址读了 `entry` 的 24 条指令和 `sub_100000608` 的 63 条指令，并用
+  `native_strings_find` 搜过业务词：关键分支是 `0x1000005C4 cbnz w0`（只有
+  fuse 返回非 0 才继续查环境变量）、`0x1000005E8 cbz x0` 与
+  `0x1000005F0 cbz w8`（`getenv` 返回空指针或空字符串都走 `ElectronMain`）；
+  stdio 的三次 `freopen` 分别取 `___stdinp` @ GOT `0x100004000`、
+  `___stdoutp` @ `0x100004010`、`__stderrp` @ `0x100004008`，模式字节
+  `0x1000007E3`=`r`、`0x1000007E5`=`w`（原始字节是 `72 00 77 00`）。
+
+| 虚拟地址 | 函数 | 指令 / 大小 | 反编译结论 |
+| --- | --- | --- | --- |
+| `0x100000000` | `__mh_execute_header` | 0 / 0 | Mach-O 头符号，不是可执行函数 |
+| `0x1000005A8` | `entry` | 24 / 96 | 保存 argc/argv，重定向 stdio，按 fuse + 环境变量选择 Electron 入口 |
+| `0x100000608` | `sub_100000608` | 63 / 252 | 对 fd 0/1/2 做 `fstat`，`EBADF` 时 `freopen("/dev/null", …)` |
+| `0x100000704` | `_ElectronInitializeICUandStartNode@stub` | 3 / 12 | 跳到 Electron Framework 的导入桩 |
+| `0x100000710` | `_getenv@stub` | 3 / 12 | 跳到 libSystem 的 `getenv` |
+| `0x10000071C` | `_ElectronMain@stub` | 3 / 12 | 跳到 Electron Framework 的 `ElectronMain` |
+| `0x100000728` | `IsRunAsNodeEnabled@stub` | 3 / 12 | 跳到 `electron::fuses::IsRunAsNodeEnabled` |
+| `0x100000734` | `_freopen@stub` | 3 / 12 | 跳到 libSystem 的 `freopen` |
+| `0x100000740` | `___error@stub` | 3 / 12 | 跳到 libSystem 的 `__error`（errno 地址） |
+| `0x10000074C` | `_fstat@stub` | 3 / 12 | 跳到 libSystem 的 `fstat` |
+
+`entry` 的真实分支（0x1000005A8–0x100000604）：
+
+1. `x19/x20` 保存 `argv/argc`，`bl sub_100000608`；
+2. `bl IsRunAsNodeEnabled`；返回 0 → 尾调用 `ElectronMain`；
+3. 返回非 0 时读 `getenv("ELECTRON_RUN_AS_NODE")`；指针为空或首字节为 0
+   → 仍走 `ElectronMain`；
+4. 变量非空 → 尾调用 `ElectronInitializeICUandStartNode`。
+
+`sub_100000608` 把 0xA0 字节的 `stat` 缓冲区填 `0xAA`，依次 `fstat(0)`、
+`fstat(1)`、`fstat(2)`；返回 `-1` 且 `errno == 9`（`EBADF`）时，用
+`freopen("/dev/null", mode, stream)` 重定向：
+
+- fd 0（`__stdinp` @ GOT `0x100004000`）用 `"r"`（模式字节 @ `0x1000007E3`）；
+- fd 1（`__stdoutp` @ GOT `0x100004010`）用 `"w"`（@ `0x1000007E5`）；
+- fd 2（`__stderrp` @ GOT `0x100004008`）也用 `"w"`。
+
+这是 Electron 在 macOS 上“从 Finder 启动、没有终端”的 stdio 保护，与接口业务
+无关。整个文件只有两个可读字符串：`ELECTRON_RUN_AS_NODE` @ **0x1000007C4**
+（被 `entry` 引用一次）和 `/dev/null` @ **0x1000007D9**；搜索
+`response|status|Mock|mock|port|setting|http` 没有命中任何业务字符串。
+
+结论：原版是 Electron 2.8.58 应用，主程序只负责启动 Electron。参考链是
+`entry → ElectronMain → Electron Framework → app.asar/package.json 的 main →
+dist/main/main.js → dist/renderer/*.js`；状态码、颜色、短名、Mock 地址和示例
+命名的真正函数都在渲染进程 bundle 里。因此下面用“文件 + 字节偏移 + webpack
+模块号”标地址，不伪造不存在的原生业务函数。
+
+### 1.2 业务函数（渲染进程 bundle）
+
+以下偏移都按 `app.asar` 里解出的原始字节重新量过（文件开头的 `-*/` 也算在内；
+早期记录少了这 3 个字节，已按原始文件修正）。本轮又用 `native_bytes_find` 复核
+并改正了几处“模块起点/函数起点/表达式起点”混用的偏移：502594 模块 @ **44,035**、
+`function d` @ **44,290**、`p.replace` @ **45,192**、`&${s}=${n}` @ **45,652**；
+`index.0bd97205c9f6a349.js` 的 `M=Number("4523")` @ **143,534**；
+`92801.9aa60961.async.js` 的 `substring(0,100)` @ **57,573**。
+
+示例弹框的偏移也在这一轮按当前解包的字节重新量过：旧记录里的 `R` @ 60,684、
+`D` @ 64,938 是上一版解包的读数；当前 `75562.4355bffa.async.js` 里 `R` 从
+**60,648** 开始（`size:"720"` @ 60,809），`D` 从 **62,064** 开始。新版
+`2527.4ac45ab4.async.js`（模块 751720）才带 `描述` 与 `OAS key` 字段，
+`size:"720"` @ **17,743**。
+
+| 作用 | 文件 | 模块号 | 函数/位置（字节偏移） |
+| --- | --- | --- | --- |
+| 状态颜色公式 | `dist/renderer/98772.7cf8225d.async.js` | 17951 | `f`（导出 `xj`）@ **115,752**；模块 @ 112,891 |
+| 状态短名表 | 同上 | 195331 | `s`（导出 `UE`）@ **110,612**；模块 @ 110,397 |
+| 文档返回响应卡片 | 同上 | 673976 | `eu` @ **45,103**，标签 `eh` @ **45,588** |
+| 示例取值与 summary | `dist/renderer/92801.9aa60961.async.js` | 364035 | `getExampleValueAndSummary` 方法 @ **47,001**；`processSingleResponse` 方法 @ **56,910** |
+| 示例展示名 | 同上 | 364035 | `"".concat(d||n)` @ **57,557**，`substring(0,100)` @ **57,573**（另见 58,627、59,239） |
+| 响应导入（每个状态键） | 同上 | 364035 | `handleResponses` @ **60,087**（`Object.keys(e).forEach` @ 60,163，不筛 `default`）；`processSingleResponse` @ **56,898**；`isNaN(Number(t))?200:Number(t)` @ **57,329** |
+| Mock 表格逐状态行 | `dist/renderer/79800.a2ab59eb.async.js` | 450620 | `${A3}ResponseId` @ **5,971**；默认行 @ **7,015**；来源列 @ **7,075** |
+| Mock 地址拼接 | 同上 | 502594 | 模块 @ **44,035**；`function d`（导出 `M`）@ **44,290** |
+| 常量（apifox / 4523） | `dist/renderer/index.0bd97205c9f6a349.js` | 169508 | `A="apifox"` @ **143,278**，`M=Number("4523")` @ **143,534** |
+| Mock 两个 base（m1 / m2） | 同上 | 169508 | `S` @ **602,982**（pathMode `…/m1/{projectId}-{version}-{service}`；idMode 字面量 @ **603,051**）；`T` @ **603,111**（自托管，idMode 字面量 @ **603,160**） |
+| 状态标签样式 | `dist/renderer/async_panel_specs.4b8ee90a.css` | — | `.responseTabs` @ 19,905 起 |
+| 示例 Tabs 组件 | `dist/renderer/75562.4355bffa.async.js` | 443734 | `D` @ **62,064**；`F="responseExamples-NkMHc5"` @ 61,985；`tabBarGutter:2` @ 62,908；`actions-wrap` @ 63,492 |
+| 示例弹框（旧版表单） | 同上 | 443734 | `R` @ **60,648**；`size:"720"` @ 60,809；`onFinish` 4 空格 @ 60,991；自动生成 4 空格 @ 60,370 |
+| 示例弹框（新版字段） | `dist/renderer/2527.4ac45ab4.async.js` | 751720 | `X` @ **17,377**；`q` 表单 @ 12,321；`description` 字段 @ 16,060；`oasKey` @ 16,229；`Duplicate OAS key` @ 16,308；`size:"720"` @ 17,743 |
+| 卡片标签高度令牌 | `dist/renderer/index.efe6d7b0.css` | — | `--ui-tabs-card-height:42px` @ **84,738**；`--ui-tabs-card-gutter:2px` @ 84,664 |
+
+### 1.3 主进程 bundle 里与导出、端口有关的函数
+
+`app.asar.unpacked/dist/main` 是主进程真正执行的 bundle（`main.js` →
+`load-jsc('main.jsc')`；`server.local.js` → `load-jsc('server.local.jsc')`）。它是
+Node/Electron 的 JavaScript，不是原生 Mach-O，所以下面仍用“文件 + 字节偏移”
+标地址；这些偏移是本轮按原始文件重新量过的。
+
+| 作用 | 文件 | 函数/位置（字节偏移） |
+| --- | --- | --- |
+| 应用名 / API 前缀 | `context-extend-factory.js` | `function i(){return"apifox"}` @ **264,904**；`function n(){return"Apifox"}` @ 264,876 |
+| 本地 Mock 默认端口（主进程侧） | 同上 | `function s(){return Number(4523)}` @ **265,075**，字面量 `Number(4523)` @ **265,095** |
+| 官方站点 | 同上 | `function o()` @ **264,987**，`"https://apifox.com"` @ **265,055** |
+| 响应组件导出 | `local-server-impl.js` | `buildResponseComponent=e=>` @ **54,979**；示例键 ``oasKey||t.name||`example-${r+1}` `` @ **55,339 / 55,355** |
+| 路径响应导出（本重建版用的形状） | 同上 | `convertResponses=(e,t=[]` @ **55,987**；``oasKey||`${r+1}` `` @ **56,633**；`oasExtensions||"{}"` @ **56,676**；单示例判断 `1!==m||a` @ **56,974** |
+| 媒体类型示例注入 | 同上 | ``oasKey||`${t}` `` @ **53,470**；`oasExtensions||"{}"` @ 53,553 |
+| 响应对象的 `toOAS` | 同上 | `toOAS({orderIndex:e=0...` @ **2,053,699**；状态键 `[String(s.code)]`、`x-apifox` 扩展 |
+| 示例模型 | 同上 | `class i{id;name;data;responseId;description;oasKey;oasExtensions` @ **2,054,200**；`toOAS()` @ **2,054,478** |
+
+这组函数补上了渲染进程里看不到的两条规则：
+
+1. **默认端口 4523 不只在渲染进程里。** 主进程 `context-extend-factory.js` 的
+   `function s(){return Number(4523)}` 在同一位置返回它，说明这是应用级常量，
+   不是某个页面的局部值。
+2. **导出的示例键有明确的回退顺序。** `convertResponses` 用
+   `t.oasKey || String(序号)`（序号从 1 起）；`buildResponseComponent` 用
+   `t.oasKey || t.name || "example-" + 序号`。两者都会把 `oasExtensions` 解析后
+   展开到示例对象上（`...u` / `...oasExtensions`），再由 `summary`、`description`、
+   `value` 覆盖，所以扩展键不能盖掉这三个字段。
+
+## 2. 真实数值与规则
+
+### 2.1 状态颜色（`xj`，模块 17951）
+
+原版按状态码区间返回一组设计变量，而不是简单的“成功/失败”两种颜色：
+
+```js
+Number(code) >= 200 && < 300 -> green
+             >= 300 && < 400 -> blue
+             >= 400 && < 500 -> gold
+             >= 500          -> red
+             其它（含 1xx、非数字） -> blue
+```
+
+注意最后一条是 `t >= 500`，**没有上限**：599、600、999 都是红色；只有 1xx
+和小于 200 的值落到最后的蓝色兜底。重建版原先写成 `500..=599`，6xx 会错误地
+变成蓝色，本轮按 `f` @ 115,752 的最后一个分支改为 `500..=u16::MAX`。
+
+`text` / `bg` / `border` 分别取对应色阶的 `-6` / `-1` / `-2`。从
+`dist/renderer/index.efe6d7b0.css` 的 `[data-theme=light]` 与 `[data-theme=dark]`
+读出的实际值：
+
+| 色阶 | 文字（-6） | 浅色背景（-1） | 浅色边框（-2） | 深色背景 | 深色边框 |
+| --- | --- | --- | --- | --- | --- |
+| 2xx green | `#17B26A` | `#E3F6ED` | `#D1F0E1` | `#192C2C` | `#193E34` |
+| 3xx blue | `#2E90FA` | `#E6F2FE` | `#D5E9FE` | `#1C283D` | `#1E3657` |
+| 4xx gold | `#F79009` | `#FEF2E1` | `#FDE9CE` | `#342820` | `#4E361D` |
+| 5xx red | `#F04438` | `#FDE9E7` | `#FCDAD7` | `#331F26` | `#4D2428` |
+
+> 之前从截图像素取的 `#53AF71` / `#E99537` 是画面抗锯齿/压缩后的读数，不是原版
+> 设计变量；上面这些值才是原版 CSS 中的变量值。
+
+### 2.2 状态短名（`UE`，模块 195331）
+
+标签文字是 `httpCode.shortNames[code] || 响应 description`：
+
+```
+200 OK                 201 Created            204 No Content
+301 Moved Permanently  302 Found              304 Not Modified
+400 Bad Request        401 Unauthorized       403 Forbidden
+404 Not Found          405 Method Not Allowed 409 Conflict
+422 Unprocessable Entity 429 Too Many Requests
+500 Server Error       502 Bad Gateway        503 Service Unavailable
+```
+
+表里没有的代码（例如 202、423）直接显示该状态自己的 `description`；
+`description` 也为空时只显示状态码。
+
+### 2.3 状态标签的顺序与过滤（`eu` / `handleResponses`）
+
+- 文档页的原始 OpenAPI 标签 `eu` @ **45,103** 取 `Object.keys(operation.responses)`，
+  并过滤掉 `"default"`（`filter(e=>"default"!==e)` @ 45,206）；这一步只针对
+  原始文档视图。
+- JavaScript 对象的整数键按数值升序枚举，所以 `"200", "202", "400", "409", "423"`
+  自然按数值排列；`"default"` 在文档页不生成标签。
+- 只有一个状态时也照常显示。
+- 导入到项目时走的是另一条路：`handleResponses` @ **60,087** 遍历**所有**键
+  （只排除 `x-apifox` 的响应扩展键），`processSingleResponse` @ **56,898**
+  把非数字键写成 `code: isNaN(Number(t)) ? 200 : Number(t)` @ **57,329**。
+  所以 `default`、`2XX` 这类键会变成一条 **200** 响应，而不是被丢掉；之后按
+  `code` 升序稳定排序（`a.sort(function(e,t){"code"in …` @ 60,517）。
+- 重建版的 `ResponseDefinition.status` 是 `u16`，本轮按导入路径把非数字键
+  映射成 200（§3.4），因此 `default` 现在会作为 200 响应保留下来。
+
+### 2.4 标签样式（`async_panel_specs.4b8ee90a.css`）
+
+原文的文档页和编辑页都用 Ant Design 的**卡片式 Tabs**（`type:"card"`）：
+文档页 `_.A` 在 `98772.7cf8225d.async.js` 的 `eu` @ **45,096**；编辑页
+`ec` 在 `38929.0023261b.async.js` 的 `ec` @ **26,016**（模块 779437），
+`<Tabs type="card" simpleTab borderPane>`。
+
+| 规则 | 值 |
+| --- | --- |
+| `.responseTabs` | `margin-top: 4px` |
+| `.responseTabLabel` | `display:flex; align-items:center; gap:4px` |
+| `.responseCode` | `font-weight:600`（不随选中状态变化） |
+| `.responseTabName` | `max-width:200px`，单行省略 |
+| `.statusCodeTag` | `font-weight: var(--ui-font-weight-400)` |
+| 编辑页 `.response__tab-name` | `max-width:250px` |
+| `--ui-tabs-card-height` | `42px` |
+| `--ui-tabs-card-gutter` | `2px` |
+| `--ui-tabs-card-head-background` | `var(--ui-fill-3)` = 浅色 `#F2F3F5` |
+| `--ui-tabs-card-active-color` | `var(--ui-text-color)` |
+| `--ui-border-radius-base` | `8px` |
+| 激活标签 | 底色 `var(--ui-component-background)`（白），下边框与内容同色，视觉上与下方面板连成一张卡片 |
+
+原版标签的文字是「状态码 + 短名/说明」（`eh` @ **45,581** 的
+`K.UE[e] || description`），但**这一版按用户要求只显示状态码**，短名表仍保留
+在 `status_short_name` 里给 Mock 表使用。
+
+高度本轮按令牌改成 **42px**（之前状态卡片 36、示例卡片 30，都没有用上
+`--ui-tabs-card-height`）；间距仍是 2px。
+
+### 2.7 编辑页的返回响应与示例（模块 779437 / 443734）
+
+- 编辑页的返回响应面板与文档页共用卡片式状态标签：`200 202 400 409 423`，
+  数值升序，`default` 不出现；标签右侧有「＋ 添加」。
+- 每个状态下面是：`HTTP 状态码：` + 状态码输入 + `名称：` + 名称输入 +
+  `内容格式：` + JSON/RAW 徽标 + media type 输入；再下一行是 `说明：`。
+- 顺序为返回结构 → 示例 → 折叠的 `+ Headers`。原版把 Headers 放在示例之后
+  并默认折叠（附件图 1/3 的 `+ Headers`、`+ OAS 扩展`）。
+- 示例是第二层卡片标签（组件 `D` @ **62,064**，模块 443734）：
+  `<Tabs type="card" DnDType="responseExampleTabs">`，`tabBarGutter:2`
+  @ **62,908**；标签名是示例名，右侧 `+ 添加`；内容是该示例的 JSON。编辑/删除
+  按钮在 `.actions-wrap`（绝对定位右上角，padding 16px，`action-dutwGI`
+  24×24），悬停才显现；这一版把同样的铅笔/垃圾桶放在示例内容的右上角，悬停
+  示例内容时淡入，点铅笔打开弹框。
+- 示例弹框（组件 `R` @ **60,648**）：`size:"720"` @ **60,809**；标题
+  `api.createResponseExampleModal.title` / `api.editResponseExampleModal.title`；
+  字段为 `示例名称`、`示例值`（JsonEditor，行号 + 自动生成）、`OAS key`、可选的
+  `+ 描述`，底部 `取消` / `确定`。`onFinish` 在 **60,991** 用
+  `JSON.stringify(JSON.parse(data), null, 4)` 重新格式化，再 `name.trim()`。
+- 当前解包里还有一版更完整的弹框：`2527.4ac45ab4.async.js`（模块 751720）的
+  `X` @ **17,377**，同样是 `size:"720"`；表单 `q` @ **12,321** 把值字段叫
+  `value`，并提供 `description`（@ 16,060）、`oasKey`（@ 16,229）、
+  `oasExtensions` 三个可选块。`oasKey` 的 validator 在同一个响应的其他示例
+  已使用该 key 时报 `Duplicate OAS key`（@ **16,308**）。
+
+### 2.8 示例弹框的数值与规则
+
+| 规则 | 值 | 来源 |
+| --- | --- | --- |
+| 弹框宽度 | **720px** | `75562` `size:"720"` @ 60,809；`2527` @ 17,743 |
+| 标题 | 新建 `添加示例`，编辑 `修改示例` | locale (`api.createResponseExampleModal.title` / `api.editResponseExampleModal.title`)，`X` @ 17,377 的 mode 映射 |
+| 名称字段 | `示例名称`，保存时 `trim()` | `R` onFinish @ 60,991；locale `responseExample.label.name` |
+| 值字段 | `示例值`，JSON 编辑器，带行号与「自动生成」 | `R` autoGen @ 60,370；`2527` `q` 的 `P` 组件 |
+| 保存缩进 | **4 空格**（不是文档页的 2 空格） | `R` onFinish @ 60,991 |
+| 自动生成缩进 | **4 空格** | `R` autoGen @ 60,370 |
+| OAS key | 可选；同一响应内不得重复，重复报 `Duplicate OAS key` | `2527` 字段 @ 16,229，validator @ 16,308 |
+| OAS key 导入 | `examples` 映射的键存成 `oasKey`；显示名仍是 `summary \|\| key` | `92801` `processSingleResponse` @ **57,618** 压入 `{name,data,oasKey:n}` |
+| OAS key 回显 / 导出 | 编辑弹框读 `oasKey` 原样回显；导出时按 `oasKey` → 示例名 → `example-N` 回退；单示例且无 OAS key 时写 `example` | `92801` @ 57,618；`local-server-impl.js` `buildResponseComponent` @ 54,979 与 `example-${r+1}` @ 55,355；locale `responseExample.oasKey.tips` |
+| OAS 扩展 | 可选的 JSON 对象，导出时展开到示例对象上（`summary`/`description`/`value` 优先），导入时把所有 `x-` 键收回 | `local-server-impl.js` `convertResponses` @ 55,987，`oasExtensions` @ 56,676；`ResponseExample` @ 2,054,200；`2527` @ 16,420 |
+| 单示例 + OAS key | 原版 `convertResponses` 的 `1!==m||a ? (m>1 && ...)` @ 56,974 在“只有一个示例且它带 key”时既不写 `example` 也不写 `examples`；重建版仍写出 `examples`，避免丢数据（已知有意差异） | `local-server-impl.js` @ 56,974 |
+| OAS key 提示 | 「该值将在导入和导出 OpenAPI 文件时用作对应的字段名。」+ 示例 `examples: foo/bar` | locale `responseExample.oasKey.tips`；`2527` @ 11,974 |
+| 示例 Tabs 间距 | **2px** | `D` `tabBarGutter:2` @ 62,908 |
+| 示例按钮 | 24×24，绝对定位在内容右上角，`padding:16px` | `75562.06930afc.css` `.actions-wrap` / `.action-dutwGI` |
+| 空示例文案 | `内容为空` | locale `responseExample.content.empty` |
+| 删除确认文案 | 原版示例垃圾桶是 Popconfirm，标题复用 `api.deleteResponse.confirm` = `确定删除？ 确定后点击右上角保存按钮生效`；重建版每次删除都会立即保存，所以确认框写「确定删除这组示例？删除后无法恢复。」 | locale `api.deleteResponse.confirm`；`75562` `D` Popconfirm @ 63,900 |
+| 删除入口 | 垃圾桶始终显示，只剩一个示例时也能删到空 | `75562` `D` @ 62,064；`z` 的 `$splice([w,1])` @ 63,900 没有数量判断 |
+| 底部按钮 | `取消` / `确定` | `2527` `X` footer @ 17,870 起 |
+
+本重建版把示例写在内联响应里，对应原版 `convertResponses` 的形状：每个示例的键
+取 `oasKey`，没有 key 时先退回示例名，再退回 `example-N`（这是
+`buildResponseComponent` 的最后一级，`local-server-impl.js` @ 55,355）；只有
+一个示例且它没有 OAS key 时，仍按原版的 `example` 简写写出。`oasExtensions`
+会先展开，再写 `summary` / `description` / `value`，与原版
+`{...oasExtensions, summary, description, value}` 的顺序一致。
+
+版本差异：旧版表单给 `name` 加了 `required`，新版 `q` 没有；重建版为了少一次
+输入，名称为空时自动用「示例 N」。这一点在 §3.5 记为已知差异。
+
+### 2.5 状态详情（`ep`）
+
+选中一个状态后显示：
+
+1. `状态码: {code}` 标签 + 内容类型徽标；
+2. 响应 `description`（Markdown 渲染）；
+3. `headers` 对象存在时，按 schema 生成一张只读表；
+4. `content` 的 schema 生成只读字段树；
+5. 示例按以下优先级取值，并用 **2 空格** 缩进 JSON：
+   `content.example` → `content.examples` 第一项的 `value` →
+   由 schema 生成（`skipReadOnly`）→ 空字符串。
+
+文档本身没有示例、只有说明时，原版不会伪造一个“示例”；重建版为了每个标签都有
+可看的返回结果，仍会按说明生成带「自动生成」标记的示例，这部分是重建版自己的
+补充，不写回接口定义。
+
+### 2.6 逐状态 Mock（模块 450620 / 502594）
+
+原版 Mock 表按每个状态一行列出：
+
+- 来源列：`接口响应`；
+- 名称列：状态码 + 状态短名/说明；
+- URL：`http://127.0.0.1:{port}/m1/{projectId}-{version}-{service}{path}`；
+  非 `/` 开头的相对路径走 `…/m2/{projectId}-{version}-{service}/{api.id}`；
+- 第一条接口响应不加查询参数；从第二条开始加
+  `?apifoxResponseId={response.id}`；
+- 响应组件来源的行始终加该参数。
+
+地址拼接函数是 `d`（导出 `M`）@ **44,290**（模块 502594 从 **44,035** 开始）。它先选 base、再处理
+条件、最后序列化查询串，源码顺序就是规则本身：
+
+```js
+let m = `${A3}ApiId`;                       // A3 = "apifox" -> "apifoxApiId"
+let p = e.path.startsWith("/")
+  ? `${mockBaseUrls[mockType].pathMode[serverId]}${e.path}`
+  : `${mockBaseUrls[mockType].idMode[serverId]}/${e.id}`;
+let u = {};
+// mockConditions: query 条件并入 u；path 条件替换路径里的 {name}
+p = p.replace(/\{[^{}]+\}/g, "1");          // 45,192，剩余模板一律替换成 "1"
+if (e.hasPathConflict && e.identityPattern?.content.type === "methodAndPath")
+  u = { [m]: e.id, ...u };                   // apifoxApiId 放在最前面
+// cloudMock 再合并 restQueries
+let h = qs.stringify(u);
+if (responseId) h += `&apifoxResponseId=${responseId}`; // 45,652，单独取出，补在最后
+if (h) p += `?${h}`;
+```
+
+由此得到可执行规则：
+
+1. `path` 以 `/` 开头时走 pathMode base（`${pathModeBase}${path}`），否则走
+   `${idModeBase}/${api.id}`。两个 base 都在
+   `dist/renderer/index.0bd97205c9f6a349.js` 模块 169508：`S` @ **602,982**
+   返回 `http://127.0.0.1:{port}/m1/{projectId}-{version}-{service}`，同一函数的
+   idMode 字面量 @ **603,051** 返回 `…/m2/{projectId}-{version}-{service}`；
+   自托管版本 `T` @ **603,111** 用变量 base，idMode 字面量 @ **603,160**。
+   重建版原来对相对路径自己发明了 `/idMode/{id}`，本轮改成原版的
+   `/m2/<module>/<api.id>`，Mock 服务也按 `/m2/` 里的接口 id 匹配路由；
+2. query 条件按 `name=value` 并进查询对象；path 条件替换 `{name}`，带比较且
+   不匹配时替换成空串；
+3. 剩余 `{...}` 模板一律替换成 `"1"`；
+4. `hasPathConflict && identityPattern.type === "methodAndPath"` 时，把
+   `apifoxApiId=<api.id>` 放在查询对象最前面；
+5. query identity 下，`apifoxResponseId` 被单独取出，先 `qs.stringify` 其余
+   参数，再以 `&apifoxResponseId=<response.id>` 追加到最后；
+6. 有查询串才拼 `?`；
+7. 本地 Mock 默认端口 **4523**（`M=Number("4523")` @
+   `dist/renderer/index.0bd97205c9f6a349.js` 143,534），端口可在设置中改；
+   云端/自托管 Mock 只替换 base URL，路径规则相同。
+
+注意：`apifoxResponseId` 的值是响应在数据库里的 **id**，不是状态码。重建版没有
+持久响应 id，用状态码代替（同一接口内状态码唯一，见 §3.5）。
+
+### 2.9 顶部环境切换器的回显（reference/picture-2.jpg）
+
+原版把当前环境放在标签栏最右端：一个椭圆按钮，从左到右是地球图标、**当前环境
+名称**和下拉箭头；点开后第一行是「选择环境」，下面逐个列出环境（当前项有勾选），
+最后是「管理环境…」。参考图 `reference/picture-2.jpg` 的右上角可以读到
+「开发环境」这个回显（另有图标与箭头）。也就是说，切换环境后，按钮必须立刻显示
+**刚刚选中的那个环境名**，而不是保持旧名字或空白。
+
+重建版原来的实现是：`env_switcher` 在标签栏第一次绘制时把
+`active_environment().name` 取成一个普通 `String` 交给 `text(...)`。标签栏外层
+的 `dynamic` 只订阅 `ctx.active`，而 `Stored::with` 按 NSH 的语义是
+**untracked**（读取不建立订阅，见 nsh-core 0.7.2 `element/reactive.rs`
+`Stored::with` → `with_untracked`）。因此切换环境时 `ctx.bump()` 只让订阅了
+`rev` 的子树重画，按钮文字仍是旧值；若当时没有可读的名字，就留下一个只有图标和
+箭头的空按钮。表现正是「顶部切换了环境之后，没有回显当前的环境」。
+
+修复规则（`src/app.rs`）：
+
+1. 按钮文字改成 `text(move || { ctx.rev.get(); active_environment_label(ctx) })`，
+   读取 `rev` 建立订阅，切换后立即重算并重新排版宽度；
+2. 名字统一经过 `environment_display_name`：没有环境 → `未选择环境`，名字为空白
+   → `未命名环境`，保证按钮永远有字；
+3. 鼠标悬停时用提示补充「当前环境：<名称>」；
+4. 回归测试 `the_top_environment_chip_always_has_a_name` 覆盖两个兜底；
+   `RUSTAPI_PREVIEW=envswitched` 会在启动约 0.9 s 后切到下一个环境，截图可复核
+   （`shots/env-switched-before-fix.png` 仍是「测试环境」，
+   `shots/env-switched-after-fix.png` 已变成「开发环境」）。
+
+## 3. 重建版据此做的改动
+
+### 3.1 颜色令牌（`theme.json`）
+
+新增 `status-success`、`status-info`、`status-warning`、`status-danger` 及各自的
+`-bg`、`-border`，浅色/深色分别写入 §2.1 的十六进制值。
+
+### 3.2 文档页（`src/app.rs`）
+
+- `status_tone(status)`：按 §2.1 的区间返回 `text/bg/border`，替换原来的
+  `<400 success / else warning` 两分法；3xx 现在是蓝色，5xx 是红色。
+- `status_short_name(status)`：写入 §2.2 的短名表，Mock 地址表仍用它。
+- `status_card_tabs`：卡片式状态标签，只显示状态码（用户要求，不再显示短名/
+  说明），2px gutter、**42px 高**（`CARD_TAB_HEIGHT`，取自
+  `--ui-tabs-card-height`）、8px 上圆角、未选中 `muted`、选中白色并与下方卡片
+  连成一体；文档页和编辑页共用。示例卡片标签也改为 42px、2px 间距。
+- 编辑页 `response_definition_editor` 只挂载当前选中的状态卡片；状态标签右侧
+  「＋ 添加」新建响应。
+- 示例区改成卡片标签 + 只读 JSON 预览；悬停示例标签条时右侧淡入铅笔/垃圾桶，
+  铅笔打开 `Dialog::ResponseExample` 弹框，编辑名称、JSON、OAS key、描述和
+  OAS 扩展。
+  弹框宽 **720px**，保存和「自动生成」都用 **4 空格** 缩进
+  （`mock::format_json_indented`），OAS key 与同一响应内其他示例重复时显示
+  `Duplicate OAS key` 并拒绝保存；OAS 扩展不是 JSON 对象时显示
+  `OAS 扩展必须是 JSON 对象` 并拒绝保存。
+- 示例为空时文案改为原版的「内容为空」。
+- `+ Headers` 移到示例下方并默认折叠。
+- 状态详情标题改为带背景/边框的状态徽标，颜色取 `status_tone`。
+- Mock 页的地址表改为逐状态一行：名称 = 状态码 + 短名，来源 = 接口响应，
+  URL = `mock::mock_url_for_status(...)`。
+
+### 3.3 Mock 服务（`src/mock.rs`）
+
+- `MockRoute` 新增 `responses: Vec<MockResponse>`，每个状态保留自己的
+  status/body/headers。
+- 请求带 `?apifoxResponseId=<code>` 时优先返回对应状态；没有该参数时返回默认
+  响应（保存的 Mock body / 首个 2xx 示例 / 生成数据）。
+- 选中状态的响应头（`ResponseHeader.example` 非空）随响应一起返回。
+- `mock_url_for_status`：第一条无 `apifoxResponseId`，之后按 §2.6 的顺序拼
+  `apifoxApiId`（有冲突时）→ 接口自己的 query → `apifoxResponseId`，例如
+  `?apifoxApiId=7&verbose=true&apifoxResponseId=409`。
+- 新增 `split_api_url` / `replace_path_templates` / `split_mock_url`：
+  - 接口 URL 里的 `?a=1` 不再被丢掉，会保留在 Mock 地址里；
+  - `{id}` 等 path 模板替换成 `1`，因此模板化接口的 Mock 地址可以直接打开；
+  - 不以 `/` 开头的 path 走 `/m2/<module-id>/<api.id>`（`d` @ 44,290 的 else
+    分支 + `index` 的 idMode base @ 603,111），Mock 服务按接口 id 命中这条路由。
+- 新增 `mock::path_conflict` + `mock_url_with_conflict`：同一 workspace 内若有
+  另一个接口的 **method + path** 与当前接口相同（对应原版 `hasPathConflict` +
+  `methodAndPath` identity），地址先加 `?apifoxApiId=<api.id>`，再按原版顺序把
+  `apifoxResponseId` 放在最后（模块 502594 的规则，见 §2.6）。
+- 默认端口取 `mock::DEFAULT_PORT = 4523`（§2.6 的原版常量）。4523 被占用时
+  `start_with_fallback` 改绑随机空闲端口，界面显示实际端口，不会卡在绑定失败。
+- 逐状态示例优先用该状态自己的示例；只有说明时用
+  `generated_response_body` 生成，与文档页共用同一函数。
+- 端到端测试：同一路径下默认请求返回 200，`?apifoxResponseId=423` 返回 423、
+  `Retry-After: 1` 和 `SESSION_BUSY` 响应体。
+
+### 3.4 导入（`src/importer.rs`）
+
+- 导入所有状态键：数字键保留原值，`default`、`2XX` 等非数字键按原版
+  `processSingleResponse` 的 `isNaN(Number(t)) ? 200 : Number(t)` @ 57,329
+  写成 **200**，不再跳过（§2.3）。
+- 状态按数值升序稳定排序，第一个 2xx 作为默认 Mock/断言状态。
+- 响应示例的展示名称取示例对象的 `summary`；没有 `summary`（或为空）时回退到
+  `examples` 映射的键名，并截断到 **100** 个字符。原版渲染进程 bundle
+  `dist/renderer/92801.9aa60961.async.js` 模块 364035 的
+  `getExampleValueAndSummary` 方法 @ **47,001** 先解析示例的 `$ref`，summary 取
+  “被引用对象的 summary，否则示例自己的 summary”；`processSingleResponse` 方法 @
+  **56,910** 再用 `"".concat(d||n)` @ **57,557** / `substring(0,100)` @ **57,573** 生成
+  `{responseId, name, data, oasKey}`。示例体优先取 `value`，`$ref` 先解析；
+  该函数里的 JSON 缩进是 4 空格，文档响应体显示函数 `y` 用 2 空格。
+- 导入时 `collect_media_examples` 也先 `resolve_ref`，因此 `$ref` 到
+  `{summary, value}` 的示例同样能拿到 summary；`summary` 为空字符串时按原版
+  `d||n` 的语义回退到键名。
+- 截断按 JavaScript `substring(0, 100)` 的 **UTF-16 code unit** 计算
+  （`utf16_prefix`），不是 Unicode 标量；BMP 外字符（emoji）算 2 个，
+  所以 100 个 code unit 只保留 50 个 emoji。
+- 示例的 `oasExtensions` 从示例对象里所有 `x-` 键收回（也接受显式的
+  `oasExtensions` 文本），存成 JSON 字符串；导出时先展开扩展，再写
+  `summary` / `description` / `value`，因此扩展不会覆盖这三个字段
+  （`local-server-impl.js` `convertResponses` @ 55,987）。
+- 导出示例键按 `oas_key` → 示例名 → `example-N` 回退；只有一个示例且没有
+  OAS key 时用 `example` 简写。原版 `convertResponses` 在没有 key 时直接用
+  `String(序号)`，没有“示例名”这一级；重建版保留名称回退，是为了让人手写的
+  示例在文件里仍然可读，这是有意差异（§3.5）。
+
+### 3.5 已知差异与限制
+
+- 原版响应有数据库 id；重建版的 `ResponseDefinition` 没有持久 id，逐状态 Mock
+  用**状态码**作为 `apifoxResponseId` 的值（同一接口内状态码唯一）。语义一致，
+  值不同。
+- 原版用 `qs.stringify` 对查询参数做 URL 编码；重建版保留接口 URL 里已有的
+  query 原文，新增的 `apifoxApiId` / `apifoxResponseId` 只拼数字，没有做百分号
+  编码。端口默认值、path 模板、参数顺序已按 §2.6 对齐；编码这一处仍是差异。
+- 原版文档页把 `default` 键排除在标签之外，导入到项目时又把它当作 200；
+  重建版只走导入路径，所以带 `default` 的文档现在会出现第二条 200 响应
+  （与 `handleResponses` 一致），这是原版两条路径叠加后的结果。
+- 主程序没有业务函数；本文件中的 JS 函数地址是“文件 + 字节偏移 + 模块号”，
+  不是原生虚拟地址。原生部分记录真正存在的 10 个函数（§1.1）；渲染进程的
+  业务函数在 §1.2，主进程的端口与导出函数在 §1.3。
+- 原版深色主题的 `-1/-2` 背景/边框值来自 `[data-theme=dark]`；重建版的深色
+  令牌按同一组值写入，但未逐像素比对。
+- `OAS 扩展` 现在有字段、导入和导出，但输入框是单行文本（原版 `2527` 的
+  `oasExtensions` @ 16,420 是 JSON 编辑器区），长对象编辑体验不如原版；保存前
+  只校验“是 JSON 对象”，不校验键名是否以 `x-` 开头。OAS key 的导入、回显、
+  导出和 ⓘ 提示已经补齐（§2.8）。
+- 删除示例原来立即生效，这一轮改成先弹确认，确认后才删除并保存；垃圾桶在只剩
+  一个示例时也显示，可以把示例删到空，与原版 `$splice` 一致。原版复用
+  `api.deleteResponse.confirm` 的“确定后点击右上角保存按钮生效”，重建版每步
+  都会保存，因此文案改成“确定删除这组示例？删除后无法恢复。”，不要求再点保存。
+- 旧版表单要求名称必填，新版没有；重建版在名称为空时自动用「示例 N」，不阻断
+  保存。这是重建版的便利处理，不是原版规则。
+
+## 4. 验证
+
+- `cargo build`：通过。
+- `cargo test`：**115** 项库测试 + 2 项集成测试通过。本轮新增/更新：
+  `status_tone_keeps_five_hundred_and_up_red`（§2.1 的 `>= 500` 无上限）、
+  `openapi_default_and_range_status_keys_become_200` 与
+  `default_and_range_status_keys_become_200_responses`（§2.3 的非数字键 → 200）、
+  `a_relative_path_uses_the_id_mode_address` 改为 `/m2/m/7`，并新增
+  `the_id_mode_address_is_served_by_interface_id` 真正启动 Mock 服务请求
+  `/m2/m/7`。原有的 4 空格保存/自动生成、OAS key 唯一性、逐状态 Mock 测试继续通过。
+- 三张预览截图重新生成：`shots/final-edit-2.png`（42px 状态/示例卡片）、
+  `shots/final-modal3.png`（720px 弹框）、`shots/response-docs-2.png`；
+  OCR 读到的弹框标题、字段、说明位置与 §2.7 一致。
+- 截图实测（2× 像素）：`final-modal3.png` 里白色弹框从 x=722 到 2157，
+  宽 1436px ≈ **718 CSS**（720 减去边框/圆角），与 `size:"720"` 一致；
+  `final-edit-2.png` 里白色状态卡片从 y=416 开始、面板从 y≈500 开始，
+  84px = **42 CSS**，与 `--ui-tabs-card-height` 一致。
+- `tests/mock_mechanics_live.rs`：真正启动 `MockServer`，用 §2.6 生成的地址
+  发请求，观察到默认地址返回 200、`?verbose=true&apifoxResponseId=423` 返回
+  423 且带 `Retry-After: 1`；这是运行时测量，不只是源码字面值。
+- `rebuild_check`：构建、截图通过；mechanics 仍标记为“行为未逐项测量”，
+  运行时的 `mock_mechanics_live` 已补上 Mock 这一组。

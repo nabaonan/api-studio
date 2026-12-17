@@ -10,10 +10,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use tiny_http::{Header, Response, Server, StatusCode};
 
 use crate::model::{ApiDef, MockCondition, MockExpectation, Workspace};
+
+/// The original's local Mock default port: `M = Number("4523")` in
+/// `dist/renderer/index.0bd97205c9f6a349.js`, module 169508 at byte 143,534.
+/// It is only the first choice: `MockServer::start_with_fallback` moves to a
+/// free port when another program (the original Apifox included) already
+/// holds it.
+pub const DEFAULT_PORT: u16 = 4523;
 
 #[derive(Clone, Debug)]
 pub struct MockRoute {
@@ -25,6 +33,10 @@ pub struct MockRoute {
     pub path: String,
     pub status: u16,
     pub body: String,
+    /// Every documented response, in the interface's own order. The first one
+    /// is the default; the others are selected with `?apifoxResponseId=<code>`
+    /// exactly like the original Mock table does.
+    pub responses: Vec<MockResponse>,
     pub delay_ms: u64,
     /// Conditional responses configured on the Mock tab. The first enabled
     /// expectation whose conditions all match wins over the default body.
@@ -32,6 +44,14 @@ pub struct MockRoute {
     /// 3 = saved Mock body, 2 = documented example, 1 = last real response,
     /// 0 = generated sample data. Higher ranks win ties on the same path.
     pub saved_rank: u8,
+}
+
+/// One documented response as the Mock server serves it.
+#[derive(Clone, Debug)]
+pub struct MockResponse {
+    pub status: u16,
+    pub body: String,
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +140,16 @@ impl MockServer {
                                     )
                             })
                         });
+                        let selected = query_value(&query, "apifoxResponseId")
+                            .and_then(|value| value.parse::<u16>().ok())
+                            .and_then(|code| {
+                                matched.and_then(|route| {
+                                    route.responses.iter().find(|r| r.status == code)
+                                })
+                            });
+                        let selected_headers = selected
+                            .map(|response| response.headers.clone())
+                            .unwrap_or_default();
                         let (status, body, delay) = match matched {
                             Some(route) => {
                                 let (status, body) = match expectation {
@@ -131,14 +161,24 @@ impl MockServer {
                                             expectation.body.clone()
                                         },
                                     ),
-                                    None => (
-                                        route.status.max(100),
-                                        if route.body.trim().is_empty() {
-                                            "{}".to_string()
-                                        } else {
-                                            route.body.clone()
-                                        },
-                                    ),
+                                    None => match selected {
+                                        Some(response) => (
+                                            response.status.max(100),
+                                            if response.body.trim().is_empty() {
+                                                "{}".to_string()
+                                            } else {
+                                                response.body.clone()
+                                            },
+                                        ),
+                                        None => (
+                                            route.status.max(100),
+                                            if route.body.trim().is_empty() {
+                                                "{}".to_string()
+                                            } else {
+                                                route.body.clone()
+                                            },
+                                        ),
+                                    },
                                 };
                                 (status, body, route.delay_ms)
                             }
@@ -171,6 +211,11 @@ impl MockServer {
                                         response = response.with_header(h);
                                     }
                                 }
+                            }
+                        }
+                        for (name, value) in &selected_headers {
+                            if let Ok(h) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+                                response = response.with_header(h);
                             }
                         }
                         if method == "HEAD" {
@@ -263,6 +308,16 @@ fn cors_methods() -> Header {
     )
 }
 
+/// One query parameter's value, without decoding `%XX` (the status selector
+/// and identity fields are plain digits or slugs). The first occurrence wins,
+/// as the original's query handling does.
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| value.to_string())
+    })
+}
+
 fn path_matches(pattern: &str, actual: &str) -> bool {
     let mut p = pattern.trim_end_matches('/').split('/');
     let mut a = actual.trim_end_matches('/').split('/');
@@ -315,6 +370,15 @@ fn route_score(route: &MockRoute, method: &str, actual: &str) -> Option<i32> {
     if actual == id_path || actual == format!("{id_path}/") {
         return Some(120 + bonus);
     }
+    // The id-mode address is `/m2/<module-id>/<api-id>`: the interface is
+    // chosen by its id, not by its path. The original calls this base
+    // `idMode` (`index.0bd97205c9f6a349.js` @ 603,111).
+    if let Some((module, id)) = strip_id_mode_prefix(actual) {
+        if id == route.api_id.to_string() {
+            let module_bonus = if module == route.mock_id { 6 } else { 0 };
+            return Some(bonus + 130 + module_bonus + if same_method { 4 } else { 0 });
+        }
+    }
     // Apifox-style `/m1/<module-id>/<path>`: when the id matches this
     // route's module, the remainder is the interface path and wins over any
     // path-only guess. Two modules can therefore hold the same path.
@@ -358,6 +422,15 @@ fn strip_module_prefix(actual: &str) -> Option<(&str, &str)> {
     match rest.split_once('/') {
         Some((id, tail)) if !id.is_empty() => Some((id, tail)),
         None if !rest.is_empty() => Some((rest, "/")),
+        _ => None,
+    }
+}
+
+/// Split `/m2/<module-id>/<api-id>` into its module id and interface id.
+fn strip_id_mode_prefix(actual: &str) -> Option<(&str, &str)> {
+    let rest = actual.strip_prefix("/m2/")?.trim_end_matches('/');
+    match rest.rsplit_once('/') {
+        Some((module, id)) if !id.is_empty() => Some((module, id)),
         _ => None,
     }
 }
@@ -456,22 +529,52 @@ pub fn routes_from_workspace(ws: &Workspace) -> Vec<MockRoute> {
     ws.apis
         .iter()
         .filter(|a| a.mock_enabled)
-        .map(|a| MockRoute {
-            api_id: a.id,
-            mock_id: ws.api_mock_id(a),
-            name: a.name.clone(),
-            method: a.method.to_ascii_uppercase(),
-            path: api_path(&a.url),
-            status: a.mock_status.max(100),
-            body: example_body(a),
-            delay_ms: a.mock_delay_ms,
-            expectations: a
-                .mock_expectations
+        .map(|a| {
+            let responses = a
+                .responses
                 .iter()
-                .filter(|e| e.enabled)
-                .cloned()
-                .collect(),
-            saved_rank: saved_rank(a),
+                .map(|response| {
+                    let documented = response.selected_body().trim();
+                    let body = if documented.is_empty() {
+                        generated_response_body(
+                            response.status,
+                            &response.description,
+                            &response.name,
+                        )
+                    } else {
+                        format_json(documented)
+                    };
+                    let headers = response
+                        .headers
+                        .iter()
+                        .filter(|header| !header.example.trim().is_empty())
+                        .map(|header| (header.name.clone(), header.example.clone()))
+                        .collect();
+                    MockResponse {
+                        status: response.status,
+                        body,
+                        headers,
+                    }
+                })
+                .collect();
+            MockRoute {
+                api_id: a.id,
+                mock_id: ws.api_mock_id(a),
+                name: a.name.clone(),
+                method: a.method.to_ascii_uppercase(),
+                path: api_path(&a.url),
+                status: a.mock_status.max(100),
+                body: example_body(a),
+                responses,
+                delay_ms: a.mock_delay_ms,
+                expectations: a
+                    .mock_expectations
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .cloned()
+                    .collect(),
+                saved_rank: saved_rank(a),
+            }
         })
         .collect()
 }
@@ -491,6 +594,55 @@ fn saved_rank(api: &ApiDef) -> u8 {
     } else {
         0
     }
+}
+
+/// A readable example for a status the document only described, matching the
+/// behaviour the docs page uses: error statuses get `{"error": {...}}`, a code
+/// in the description such as "Locked (SESSION_BUSY)" is kept, and a success
+/// status gets `{"status": n, "message": ...}`.
+pub fn generated_response_body(status: u16, description: &str, name: &str) -> String {
+    let line = description.split(['。', '\n']).next().unwrap_or("").trim();
+    let message = if line.is_empty() {
+        if name.trim().is_empty() {
+            "Response".to_string()
+        } else {
+            name.trim().to_string()
+        }
+    } else {
+        line.to_string()
+    };
+    let code = description
+        .split(['(', '（'])
+        .nth(1)
+        .map(|inside| {
+            inside
+                .trim_start_matches("e.g. ")
+                .trim_start_matches("例如 ")
+                .trim_end_matches([')', '）'])
+                .trim()
+                .to_string()
+        })
+        .filter(|token| {
+            !token.is_empty()
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .unwrap_or_else(|| format!("HTTP_{status}"));
+    let value = if status >= 400 {
+        json!({
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        })
+    } else {
+        json!({
+            "status": status,
+            "message": message,
+        })
+    };
+    serde_json::to_string_pretty(&value).unwrap_or_default()
 }
 
 /// What a Mock request returns: the saved Mock body, the documented example,
@@ -539,13 +691,35 @@ pub fn generated_example(api: &ApiDef) -> String {
 
 /// Pretty-print JSON with two-space indentation; leave text that is not JSON
 /// exactly as it is, so form / raw bodies still work.
+///
+/// The docs response body uses this width (`JSON.stringify(..., null, 2)` in
+/// module 17951), but the example dialog does not: the original saves with
+/// four spaces there (see [`format_json_indented`]).
 pub fn format_json(text: &str) -> String {
+    format_json_indented(text, 2)
+}
+
+/// Pretty-print JSON with an explicit indent width. The original example
+/// dialog does `JSON.stringify(JSON.parse(data), null, 4)` on save
+/// (75562.4355bffa.async.js at byte 60,991) and the same four spaces when it
+/// auto-generates a body from the schema (byte 60,370). Non-JSON text is left
+/// untouched, matching the `try/catch` around the parse.
+pub fn format_json_indented(text: &str, indent: usize) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     match serde_json::from_str::<Value>(trimmed) {
-        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string()),
+        Ok(value) => {
+            let pad = vec![b' '; indent];
+            let formatter = serde_json::ser::PrettyFormatter::with_indent(&pad);
+            let mut out = Vec::new();
+            let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
+            match value.serialize(&mut serializer) {
+                Ok(()) => String::from_utf8(out).unwrap_or_else(|_| text.to_string()),
+                Err(_) => text.to_string(),
+            }
+        }
         Err(_) => text.to_string(),
     }
 }
@@ -718,16 +892,163 @@ pub fn api_path(url: &str) -> String {
     }
 }
 
+/// Whether another interface in `apis` uses the same method and path. The
+/// original calls this `hasPathConflict`; its Mock URL then carries
+/// `apifoxApiId=<id>` so the server can tell the two apart
+/// (`dist/renderer/79800.a2ab59eb.async.js`, module 502594 at byte 44,035,
+/// function `d` at byte 44,290: `hasPathConflict && identityPattern.type === "methodAndPath"`
+/// adds `${A3}ApiId`, i.e. `apifoxApiId`).
+pub fn path_conflict(apis: &[ApiDef], api: &ApiDef) -> bool {
+    let method = api.method.trim();
+    let path = api_path(&api.url);
+    apis.iter().any(|other| {
+        other.id != api.id
+            && other.method.trim().eq_ignore_ascii_case(method)
+            && api_path(&other.url) == path
+    })
+}
+
+/// Split an interface URL into its path (as written, so a relative path is
+/// still relative) and its query string. `{{baseUrl}}/users/{id}?a=1` gives
+/// (`/users/{id}`, `a=1`).
+fn split_api_url(url: &str) -> (String, String) {
+    let url = url.trim();
+    let without_scheme = if let Some(pos) = url.find("://") {
+        &url[pos + 3..]
+    } else {
+        url
+    };
+    let without_fragment = without_scheme.split('#').next().unwrap_or("");
+    let (before_query, query) = match without_fragment.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (without_fragment, ""),
+    };
+    let path = if let Some(pos) = before_query.find('/') {
+        &before_query[pos..]
+    } else {
+        before_query
+    };
+    (path.to_string(), query.to_string())
+}
+
+/// Replace every `{name}` left in a path with `1`, the original's
+/// `p.replace(/\{[^{}]+\}/g, "1")` in module 502594 function `d` at byte
+/// 44,035. This is what makes a templated Mock address openable at all.
+fn replace_path_templates(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(start) = rest.find('{') {
+        let Some(close) = rest[start..].find('}') else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push('1');
+        rest = &rest[start + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The Mock base URL and the API's own query, kept apart so the caller can
+/// put `apifoxApiId` first and `apifoxResponseId` last. A path that starts
+/// with `/` uses the path-mode base (`${pathModeBase}${path}`); any other
+/// path uses the id-mode base (`${idModeBase}/${api.id}`), exactly the branch
+/// in module 502594 function `d` at byte 44,035.
+fn split_mock_url(port: u16, api: &ApiDef, module_mock_id: &str) -> (String, String) {
+    let (raw_path, query) = split_api_url(&api.url);
+    let module = module_mock_id.trim();
+    let host = format!("http://127.0.0.1:{port}");
+    // The original's two bases are
+    // `http://127.0.0.1:{port}/m1/{projectId}-{version}-{service}` and
+    // `http://127.0.0.1:{port}/m2/{projectId}-{version}-{service}`
+    // (`index.0bd97205c9f6a349.js` module 169508 `S` @ 602,982 / `T` @
+    // 603,111). A path that starts with `/` appends the path to the m1 base;
+    // any other path uses the m2 base plus the interface id. The earlier
+    // rebuild invented `/idMode/{id}` for the second case.
+    let base = if raw_path.starts_with('/') {
+        let prefix = if module.is_empty() {
+            host
+        } else {
+            format!("{host}/m1/{module}")
+        };
+        format!("{prefix}{}", replace_path_templates(&raw_path))
+    } else if module.is_empty() {
+        format!("{host}/m2/{}", api.id)
+    } else {
+        format!("{host}/m2/{module}/{}", api.id)
+    };
+    (base, query)
+}
+
+fn join_url(base: String, parts: &[String]) -> String {
+    if parts.is_empty() {
+        base
+    } else {
+        format!("{base}?{}", parts.join("&"))
+    }
+}
+
 /// The address shown in the Mock tab and copied to the clipboard. Each
 /// module has its own Stable id, so the `/m1/` segment differs between
-/// modules exactly like the original's.
+/// modules exactly like the original's. Path templates become `1` and the
+/// interface's own query string is kept; see §2.6 of MECHANICS.md.
 pub fn mock_url(port: u16, api: &ApiDef, module_mock_id: &str) -> String {
-    let path = api_path(&api.url);
-    if module_mock_id.trim().is_empty() {
-        format!("http://127.0.0.1:{port}{path}")
-    } else {
-        format!("http://127.0.0.1:{port}/m1/{}{path}", module_mock_id.trim())
+    let (base, query) = split_mock_url(port, api, module_mock_id);
+    let mut parts = Vec::new();
+    if !query.is_empty() {
+        parts.push(query);
     }
+    join_url(base, &parts)
+}
+
+/// The default Mock address, with `?apifoxApiId=<id>` when the interface's
+/// method+path is shared with another one. `apifoxApiId` is inserted before
+/// the API's own query, matching the original's `u = {[m]: e.id, ...u}`.
+pub fn mock_url_with_conflict(
+    port: u16,
+    api: &ApiDef,
+    module_mock_id: &str,
+    conflict_api_id: Option<u64>,
+) -> String {
+    let (base, query) = split_mock_url(port, api, module_mock_id);
+    let mut parts = Vec::new();
+    if let Some(id) = conflict_api_id {
+        parts.push(format!("apifoxApiId={id}"));
+    }
+    if !query.is_empty() {
+        parts.push(query);
+    }
+    join_url(base, &parts)
+}
+
+/// The address of one response status. The first documented response is the
+/// interface's default and needs no selector; every later one carries
+/// `apifoxResponseId=<status>`, the parameter the original Mock table shows.
+/// `apifoxApiId` (when the path conflicts) is first, the API's own query is
+/// kept in the middle, and the response id is last, because the original
+/// takes `apifoxResponseId` out of the query object, stringifies the rest and
+/// appends `&apifoxResponseId=...` (module 502594 function `d` at byte
+/// 44,035).
+pub fn mock_url_for_status(
+    port: u16,
+    api: &ApiDef,
+    module_mock_id: &str,
+    conflict_api_id: Option<u64>,
+    status: u16,
+    index: usize,
+) -> String {
+    let (base, query) = split_mock_url(port, api, module_mock_id);
+    let mut parts = Vec::new();
+    if let Some(id) = conflict_api_id {
+        parts.push(format!("apifoxApiId={id}"));
+    }
+    if !query.is_empty() {
+        parts.push(query);
+    }
+    if index != 0 {
+        parts.push(format!("apifoxResponseId={status}"));
+    }
+    join_url(base, &parts)
 }
 
 /// The stable id address, handy when two interfaces share a path.
@@ -767,6 +1088,7 @@ mod tests {
                 path: "/users/{id}".to_string(),
                 status: 201,
                 body: "{\"ok\":true}".to_string(),
+                responses: Vec::new(),
                 delay_ms: 0,
                 expectations: Vec::new(),
                 saved_rank: 3,
@@ -783,6 +1105,54 @@ mod tests {
         assert_eq!(server.hits().len(), 2);
         drop(server);
         assert!(reqwest::blocking::get(format!("{base}/users/7")).is_err());
+    }
+
+    #[test]
+    fn selects_a_documented_status_by_apifox_response_id() {
+        let server = MockServer::start(
+            0,
+            vec![MockRoute {
+                api_id: 9,
+                mock_id: "111-222-333".to_string(),
+                name: "创建会话".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/responses".to_string(),
+                status: 200,
+                body: "{\"default\":true}".to_string(),
+                responses: vec![
+                    MockResponse {
+                        status: 200,
+                        body: "{\"default\":true}".to_string(),
+                        headers: Vec::new(),
+                    },
+                    MockResponse {
+                        status: 423,
+                        body: "{\"error\":{\"code\":\"SESSION_BUSY\"}}".to_string(),
+                        headers: vec![("Retry-After".to_string(), "1".to_string())],
+                    },
+                ],
+                delay_ms: 0,
+                expectations: Vec::new(),
+                saved_rank: 3,
+            }],
+        )
+        .unwrap();
+        let base = server.base_url();
+        let default = reqwest::blocking::get(format!("{base}/v1/responses")).unwrap();
+        assert_eq!(default.status().as_u16(), 200);
+        assert!(default.text().unwrap().contains("default"));
+
+        let locked =
+            reqwest::blocking::get(format!("{base}/v1/responses?apifoxResponseId=423")).unwrap();
+        assert_eq!(locked.status().as_u16(), 423);
+        assert_eq!(
+            locked
+                .headers()
+                .get("Retry-After")
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+        assert!(locked.text().unwrap().contains("SESSION_BUSY"));
     }
 
     #[test]
@@ -812,6 +1182,20 @@ mod tests {
         assert_eq!(body, "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}");
         assert_eq!(format_json("plain text"), "plain text");
         assert_eq!(format_json(""), "");
+    }
+
+    #[test]
+    fn the_example_dialog_reformats_with_four_spaces() {
+        // 75562.4355bffa.async.js: JSON.stringify(JSON.parse(data), null, 4)
+        // at byte 60,991 (save) and byte 60,370 (auto-generate).
+        assert_eq!(
+            format_json_indented(r#"{"a":1,"b":[2,3]}"#, 4),
+            "{\n    \"a\": 1,\n    \"b\": [\n        2,\n        3\n    ]\n}"
+        );
+        assert_eq!(format_json_indented("not json", 4), "not json");
+        assert_eq!(format_json_indented("", 4), "");
+        // The docs body keeps its two-space width.
+        assert_eq!(format_json_indented(r#"{"a":1}"#, 2), "{\n  \"a\": 1\n}");
     }
 
     #[test]
@@ -893,6 +1277,7 @@ mod tests {
             path: "/api/v1/users".to_string(),
             status: 200,
             body: "[{\"id\":1}]".to_string(),
+            responses: Vec::new(),
             delay_ms: 0,
             expectations: Vec::new(),
             saved_rank: 3,
@@ -933,7 +1318,109 @@ mod tests {
             "http://127.0.0.1:3666/m1/7573896-7311617-8920703/users"
         );
         assert_eq!(mock_url(3666, &api, ""), "http://127.0.0.1:3666/users");
+        assert_eq!(
+            mock_url_for_status(3666, &api, "7573896-7311617-8920703", None, 200, 0),
+            "http://127.0.0.1:3666/m1/7573896-7311617-8920703/users"
+        );
+        assert_eq!(
+            mock_url_for_status(3666, &api, "7573896-7311617-8920703", None, 423, 5),
+            "http://127.0.0.1:3666/m1/7573896-7311617-8920703/users?apifoxResponseId=423"
+        );
         assert_eq!(mock_url_by_id(3666, 7), "http://127.0.0.1:3666/mock/7");
+    }
+
+    #[test]
+    fn mock_urls_fill_path_templates_and_keep_the_api_query() {
+        let mut api = api();
+        api.url = "{{baseUrl}}/users/{id}?verbose=true&lang=zh".to_string();
+        let module = "7573896-7311617-8920703";
+        assert_eq!(
+            mock_url(3666, &api, module),
+            format!("http://127.0.0.1:3666/m1/{module}/users/1?verbose=true&lang=zh")
+        );
+        assert_eq!(
+            mock_url_for_status(3666, &api, module, None, 423, 1),
+            format!(
+                "http://127.0.0.1:3666/m1/{module}/users/1?verbose=true&lang=zh&apifoxResponseId=423"
+            )
+        );
+    }
+
+    #[test]
+    fn mock_url_puts_apifox_api_id_first_and_the_response_id_last() {
+        let mut api = api();
+        api.url = "{{baseUrl}}/users/{id}?verbose=true".to_string();
+        assert_eq!(
+            mock_url_for_status(3666, &api, "m", Some(7), 409, 3),
+            "http://127.0.0.1:3666/m1/m/users/1?apifoxApiId=7&verbose=true&apifoxResponseId=409"
+        );
+    }
+
+    #[test]
+    fn a_relative_path_uses_the_id_mode_address() {
+        let mut api = api();
+        api.url = "users".to_string();
+        // Module 169508 builds the id-mode base as
+        // `http://127.0.0.1:{port}/m2/{projectId}-{version}-{service}`, then
+        // function `d` appends `/${api.id}` (module 502594 @ 44,290).
+        assert_eq!(mock_url(3666, &api, "m"), "http://127.0.0.1:3666/m2/m/7");
+    }
+
+    #[test]
+    fn the_id_mode_address_is_served_by_interface_id() {
+        let server = MockServer::start(
+            0,
+            vec![MockRoute {
+                api_id: 7,
+                mock_id: "m".to_string(),
+                name: "相对路径".to_string(),
+                method: "GET".to_string(),
+                path: "users".to_string(),
+                status: 200,
+                body: "{\"id\":7}".to_string(),
+                responses: vec![MockResponse {
+                    status: 200,
+                    body: "{\"id\":7}".to_string(),
+                    headers: Vec::new(),
+                }],
+                delay_ms: 0,
+                expectations: Vec::new(),
+                saved_rank: 0,
+            }],
+        )
+        .expect("start Mock server");
+        let body = reqwest::blocking::get(format!("{}/m2/m/7", server.base_url()))
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(body, "{\"id\":7}");
+    }
+
+    #[test]
+    fn a_shared_method_and_path_adds_apifox_api_id_before_the_response_id() {
+        let mut first = api();
+        first.id = 7;
+        let mut second = api();
+        second.id = 8;
+        let mut different = api();
+        different.id = 9;
+        different.method = "POST".to_string();
+
+        assert!(path_conflict(&[first.clone(), second.clone()], &first));
+        assert!(!path_conflict(&[first.clone(), different], &first));
+        assert_eq!(
+            mock_url_with_conflict(
+                3666,
+                &first,
+                "7573896-7311617-8920703",
+                path_conflict(&[first.clone(), second], &first).then_some(first.id),
+            ),
+            "http://127.0.0.1:3666/m1/7573896-7311617-8920703/users?apifoxApiId=7"
+        );
+        assert_eq!(
+            mock_url_for_status(3666, &first, "7573896-7311617-8920703", Some(7), 409, 3),
+            "http://127.0.0.1:3666/m1/7573896-7311617-8920703/users?apifoxApiId=7&apifoxResponseId=409"
+        );
     }
 }
 
@@ -951,6 +1438,7 @@ mod expectation_tests {
             path: "/users".to_string(),
             status: 200,
             body: body.to_string(),
+            responses: Vec::new(),
             delay_ms: 0,
             expectations: Vec::new(),
             saved_rank: 3,
@@ -1041,6 +1529,7 @@ mod fallback_tests {
                 path: "/users".to_string(),
                 status: 200,
                 body: "[{\"id\":1,\"name\":\"Leanne Graham\",\"username\":\"Bret\"}]".to_string(),
+                responses: Vec::new(),
                 delay_ms: 0,
                 expectations: Vec::new(),
                 saved_rank: 3,
