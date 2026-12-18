@@ -189,6 +189,47 @@ pub fn prepare(api: &ApiDef, env: Option<&Environment>) -> Result<PreparedReques
     prepare_with(api, env, &[])
 }
 
+/// The address a request actually goes to: the environment's 前置 URL in
+/// front of a relative interface path.
+///
+/// This mirrors the original's `getRequestBaseUrl`
+/// (`dist/renderer/18375.66daf0bc.async.js`, module 501434, function `l` at
+/// byte 996): a path that starts with `{{`, `http://` or `https://` is used
+/// as written, and only a relative path receives the environment's base
+/// address. The original leaves the join to its caller; here it is one
+/// function so the debug send, the automated test runner and the WebSocket
+/// handshake all agree.
+pub fn resolve_request_url(raw: &str, env: Option<&Environment>) -> String {
+    let url = resolve_vars(raw.trim(), env);
+    if url.is_empty()
+        || url.starts_with("{{")
+        || url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("ws://")
+        || url.starts_with("wss://")
+    {
+        return url;
+    }
+    let base = env
+        .map(|e| resolve_vars(e.base_url().trim().trim_end_matches('/'), env))
+        .unwrap_or_default();
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty()
+        || !(base.starts_with("http://")
+            || base.starts_with("https://")
+            || base.starts_with("ws://")
+            || base.starts_with("wss://"))
+    {
+        // No usable prefix: leave the path visible so the error can show it.
+        return url;
+    }
+    if url.starts_with('/') {
+        format!("{base}{url}")
+    } else {
+        format!("{base}/{url}")
+    }
+}
+
 /// Build a request with the project's global parameters attached: shared
 /// headers, Cookies, query flags and JSON body fields. Interface-level values
 /// win, so a global parameter never overwrites what the person typed.
@@ -197,12 +238,14 @@ pub fn prepare_with(
     env: Option<&Environment>,
     global_params: &[GlobalParam],
 ) -> Result<PreparedRequest, String> {
-    let mut url = resolve_vars(api.url.trim(), env);
+    let mut url = resolve_request_url(api.url.trim(), env);
     if url.is_empty() {
         return Err("请求地址为空".to_string());
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(format!("地址需要以 http:// 或 https:// 开头：{url}"));
+        return Err(format!(
+            "地址需要以 http:// 或 https:// 开头：{url}。请检查当前环境的前置 URL 是否已填写；接口地址只填路径（例如 /users）时会自动拼上前置 URL。"
+        ));
     }
 
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -1159,5 +1202,91 @@ mod tests {
         let mut api = ApiDef::empty(1, 1, "bad");
         api.url = "/only/a/path".to_string();
         assert!(prepare(&api, None).is_err());
+    }
+
+    #[test]
+    fn relative_path_gets_the_environment_prefix() {
+        // The person's report: the 前置 URL is configured, the interface
+        // stores only its path, and sending used to fail with "地址需要以
+        // http:// 或 https:// 开头" because the prefix was never joined.
+        let env = Environment {
+            vars: vec![
+                // A trailing slash on the base must not double the path slash.
+                KvRow::new("baseUrl", "https://api.test/", "前置 URL"),
+                KvRow::new("id", "42", ""),
+            ],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "detail");
+        api.url = "/users/{id}".to_string();
+        api.params = vec![KvRow::new("id", "{{id}}", "")];
+        let req = prepare(&api, Some(&env)).unwrap();
+        assert_eq!(req.url, "https://api.test/users/42");
+    }
+
+    #[test]
+    fn relative_path_without_a_leading_slash_still_joins() {
+        let env = Environment {
+            vars: vec![KvRow::new("baseUrl", "https://api.test/v1", "")],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "posts");
+        api.url = "posts?limit=5".to_string();
+        let req = prepare(&api, Some(&env)).unwrap();
+        assert_eq!(req.url, "https://api.test/v1/posts?limit=5");
+    }
+
+    #[test]
+    fn absolute_address_is_not_prefixed() {
+        let env = Environment {
+            vars: vec![KvRow::new("baseUrl", "https://api.test", "")],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "other");
+        api.url = "https://other.test/ping".to_string();
+        let req = prepare(&api, Some(&env)).unwrap();
+        assert_eq!(req.url, "https://other.test/ping");
+    }
+
+    #[test]
+    fn unresolved_variable_path_is_not_prefixed() {
+        // The original returns an empty base when the path starts with `{{`,
+        // so an unknown variable stays visible instead of producing a
+        // nonsense prefixed address.
+        let env = Environment {
+            vars: vec![KvRow::new("baseUrl", "https://api.test", "")],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "missing");
+        api.url = "{{missing}}/users".to_string();
+        let error = prepare(&api, Some(&env)).expect_err("no scheme in the resolved path");
+        assert!(error.contains("{{missing}}/users"), "{error}");
+    }
+
+    #[test]
+    fn prefix_can_itself_reference_a_variable() {
+        let env = Environment {
+            vars: vec![
+                KvRow::new("baseUrl", "{{origin}}/v1", "前置 URL"),
+                KvRow::new("origin", "https://api.test", ""),
+            ],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "nested base");
+        api.url = "/users".to_string();
+        let req = prepare(&api, Some(&env)).unwrap();
+        assert_eq!(req.url, "https://api.test/v1/users");
+    }
+
+    #[test]
+    fn base_url_variable_still_resolves() {
+        let env = Environment {
+            vars: vec![KvRow::new("baseUrl", "https://api.test", "")],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "variable base");
+        api.url = "{{baseUrl}}/users".to_string();
+        let req = prepare(&api, Some(&env)).unwrap();
+        assert_eq!(req.url, "https://api.test/users");
     }
 }

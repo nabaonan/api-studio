@@ -6263,7 +6263,9 @@ fn recent_apis(ctx: Ctx) -> View {
 
 fn resolved_ws_url(ctx: Ctx, api: &ApiDef) -> String {
     let env = ctx.active_env();
-    let url = crate::http::resolve_vars(api.url.trim(), env.as_ref());
+    // A WebSocket interface follows the same rule as an HTTP one: a relative
+    // path is appended to the environment's 前置 URL before the handshake.
+    let url = crate::http::resolve_request_url(api.url.trim(), env.as_ref());
     if let Some(rest) = url.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = url.strip_prefix("http://") {

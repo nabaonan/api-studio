@@ -13,32 +13,69 @@ use nsh_platform_windows as platform;
 
 /// The original launcher's closed-stdio guard, decompiled from
 /// `sub_100000608` @ `0x100000608`: `fstat(0)`, `fstat(1)`, `fstat(2)`; when a
-/// call fails with `EBADF` (errno 9) the stream is reopened on `/dev/null`,
-/// with `r` for stdin and `w` for stdout/stderr. macOS starts a Finder-launched
-/// app without a terminal, so those descriptors can be closed; the guard keeps
-/// the first log write from failing. The original uses `freopen` on the stdio
-/// streams; redirecting the same descriptors is equivalent and needs no
-/// `FILE *` access.
+/// call fails with `EBADF` (errno 9) the stream is reopened with
+/// `freopen("/dev/null", mode, stream)`, where the mode is `r` for stdin and
+/// `w` for stdout/stderr. macOS starts a Finder-launched app without a
+/// terminal, so those descriptors can be closed; the guard keeps the first log
+/// write from failing.
+///
+/// This follows the original instruction for instruction, including the
+/// `freopen` call and its stdio streams: `entry` @ `0x1000005A8` calls this
+/// guard before anything else, and the three `freopen` call sites
+/// (`0x100000694`, `0x1000006C8`, `0x1000006FC`) load `__stdoutp` @
+/// `0x100004010`, `__stderrp` @ `0x100004008` and `__stdinp` @ `0x100004000`
+/// from the GOT. Using `freopen` also repairs the `FILE` object, which is what
+/// the original's `__stdinp/__stdoutp/__stderrp` slots point at; `open` +
+/// `dup2` only repaired the descriptor.
+/// The `FILE *` and mode the original hands to `freopen` for one descriptor.
+///
+/// Kept separate from the probing loop so the mapping is pinned by a test to
+/// the original's three call sites: stdin `"r"`, stdout and stderr `"w"`.
+#[cfg(target_os = "macos")]
+fn stdio_repair_for(fd: i32) -> Option<(*mut libc::FILE, &'static std::ffi::CStr)> {
+    // The streams the original passes as `freopen`'s third argument, loaded
+    // from the GOT before each call: `__stdinp` @ 0x100004000, `__stdoutp` @
+    // 0x100004010, `__stderrp` @ 0x100004008.
+    extern "C" {
+        static mut __stdinp: *mut libc::FILE;
+        static mut __stdoutp: *mut libc::FILE;
+        static mut __stderrp: *mut libc::FILE;
+    }
+
+    // SAFETY: these are the C runtime's own `FILE *` globals; reading the
+    // pointer value does not dereference it.
+    let streams = unsafe { [__stdinp, __stdoutp, __stderrp] };
+    match fd {
+        // "r" is the byte at 0x1000007E3, "w" the byte at 0x1000007E5.
+        0 => Some((streams[0], c"r")),
+        1 => Some((streams[1], c"w")),
+        2 => Some((streams[2], c"w")),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn guard_closed_stdio() {
     use std::mem::MaybeUninit;
+
     unsafe {
         for fd in 0..=2 {
             let mut stat = MaybeUninit::<libc::stat>::uninit();
+            // fstat(0) @ 0x100000634, fstat(1) @ 0x100000644,
+            // fstat(2) @ 0x100000654; `tbnz w0,#0x1f` skips successes.
             if libc::fstat(fd, stat.as_mut_ptr()) == 0 {
                 continue;
             }
+            // The original compares errno with 9 (EBADF) at 0x100000670,
+            // 0x1000006A4 and 0x1000006D8; every other error is ignored.
             if *libc::__error() != libc::EBADF {
                 continue;
             }
-            let flags = if fd == 0 { libc::O_RDONLY } else { libc::O_WRONLY };
-            let dev_null = libc::open(c"/dev/null".as_ptr(), flags);
-            if dev_null >= 0 {
-                libc::dup2(dev_null, fd);
-                if dev_null != fd {
-                    libc::close(dev_null);
-                }
-            }
+            let Some((stream, mode)) = stdio_repair_for(fd) else {
+                continue;
+            };
+            // "/dev/null" @ 0x1000007D9 is shared by all three calls.
+            libc::freopen(c"/dev/null".as_ptr(), mode.as_ptr(), stream);
         }
     }
 }
@@ -388,3 +425,19 @@ fn render_view_layer(
 compile_error!(
     "Run this binary on macOS, Windows or Linux; package the crate with nsh for iOS, Android and the web."
 );
+
+#[cfg(all(test, target_os = "macos"))]
+mod launcher_tests {
+    use super::*;
+
+    /// `sub_100000608` @ 0x100000608 uses `"r"` for fd 0 and `"w"` for fd 1
+    /// and fd 2, and has no fourth branch.
+    #[test]
+    fn closed_stdio_modes_follow_the_original() {
+        assert_eq!(stdio_repair_for(0).expect("stdin").1, c"r");
+        assert_eq!(stdio_repair_for(1).expect("stdout").1, c"w");
+        assert_eq!(stdio_repair_for(2).expect("stderr").1, c"w");
+        assert!(stdio_repair_for(3).is_none());
+        assert!(stdio_repair_for(-1).is_none());
+    }
+}

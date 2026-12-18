@@ -23,7 +23,7 @@
   （0x100000710）、`_ElectronMain@stub`（0x10000071C）、
   `IsRunAsNodeEnabled@stub`（0x100000728）、`_freopen@stub`（0x100000734）、
   `___error@stub`（0x100000740）、`_fstat@stub`（0x10000074C），以及
-  `__mh_execute_header`（0x100000000，头部符号）。9 个导入桩的伪 C 都只有一条
+  `__mh_execute_header`（0x100000000，头部符号）。7 个导入桩的伪 C 都只有一条
   `return <import>(…); /* tail call */`，没有业务分支。返回值都明确标注
   “Deep mode 已开但 Ghidra 未安装，使用内置 lifter”；下面引用的是这套伪 C，
   没有冒充 Ghidra 输出。`native_strings_browse` 读到全文件只有 2 个字符串，
@@ -58,8 +58,9 @@
    → 仍走 `ElectronMain`；
 4. 变量非空 → 尾调用 `ElectronInitializeICUandStartNode`。
 
-`sub_100000608` 把 0xA0 字节的 `stat` 缓冲区填 `0xAA`，依次 `fstat(0)`、
-`fstat(1)`、`fstat(2)`；返回 `-1` 且 `errno == 9`（`EBADF`）时，用
+`sub_100000608` 建 0xA0 字节栈帧，把 `sp..sp+0x8F` 共 0x90 字节填 `0xAA`
+（`movi v0.16b,#0xaa` 后 4 条 `stp q0,q0` + 1 条 `str q0`），依次 `fstat(0)`、
+`fstat(1)`、`fstat(2)`；返回负值且 `errno == 9`（`EBADF`）时，用
 `freopen("/dev/null", mode, stream)` 重定向：
 
 - fd 0（`__stdinp` @ GOT `0x100004000`）用 `"r"`（模式字节 @ `0x1000007E3`）；
@@ -78,7 +79,7 @@ dist/main/main.js → dist/renderer/*.js`；状态码、颜色、短名、Mock �
 模块号”标地址，不伪造不存在的原生业务函数。
 
 本轮又从头核了一遍（Deep mode 已开；`native_function_pseudocode` 对
-`entry` 0x1000005A8、`sub_100000608` 0x100000608、6 个导入桩
+`entry` 0x1000005A8、`sub_100000608` 0x100000608、7 个导入桩
 0x100000704/710/71C/728/734/740/74C 以及 `__mh_execute_header`
 0x100000000 逐个返回，全部 10 个函数都等到结果；返回里明确写着
 “Ghidra isn't installed, built-in decompiler fallback”，没有冒充 Ghidra）。
@@ -135,6 +136,95 @@ dist/main/main.js → dist/renderer/*.js`；状态码、颜色、短名、Mock �
 `/idMode` 或 `/mock` 这两个前缀；`/m2/` 的两个字面量就在上面量的字节处。
 重建版里对应的 `mock_url_by_id`（返回 `/mock/<id>`）和 Mock 服务的 `/mock/`
 路由都是早期自己发明的，本轮一并删除，见 §3.3。
+
+### 1.1.2 本轮逐条重读并把 `freopen` 规则落进构建
+
+本轮不转抄旧记录，重新 `core_target_open`
+`/Applications/Apifox.app/Contents/MacOS/Apifox`（SHA-256
+`4fe2b0606ea5acff7ceea047a3edc0a424ca597bae80359c0339e78a1bc54faa`，69,200
+字节），并逐个等齐了全部 10 个函数的 `native_function_pseudocode` 结果：
+
+| 地址 | 函数 | 本轮结果 |
+| --- | --- | --- |
+| `0x100000000` | `__mh_execute_header` | 只有 `goto label_0`，是 Mach-O 头符号，不是可执行函数 |
+| `0x1000005A8` | `entry` | 先 `sub_100000608()`；再按 `IsRunAsNodeEnabled` + `getenv("ELECTRON_RUN_AS_NODE")` 选 `ElectronMain` / `ElectronInitializeICUandStartNode` |
+| `0x100000608` | `sub_100000608` | `fstat(0/1/2)`，`errno==9` 时对三个 stdio 流 `freopen("/dev/null", "r"/"w")` |
+| `0x100000704` | `_ElectronInitializeICUandStartNode@stub` | 12 字节 tail-call 导入桩 |
+| `0x100000710` | `_getenv@stub` | 12 字节 tail-call 导入桩 |
+| `0x10000071C` | `_ElectronMain@stub` | 12 字节 tail-call 导入桩 |
+| `0x100000728` | `IsRunAsNodeEnabled@stub` | 12 字节 tail-call 导入桩 |
+| `0x100000734` | `_freopen@stub` | 12 字节 tail-call 导入桩 |
+| `0x100000740` | `___error@stub` | 12 字节 tail-call 导入桩 |
+| `0x10000074C` | `_fstat@stub` | 12 字节 tail-call 导入桩 |
+
+字符串搜索（`native_strings_find`）对 `setting`、`message`、`port`、`status`、
+`mock` 全部 **0** 条；`native_strings_browse` 全文件仍只有 **2** 条：
+`ELECTRON_RUN_AS_NODE` @ **0x1000007C4**、`/dev/null` @ **0x1000007D9**。
+`native_xrefs_list` 顺着引用走完了这两条字符串：
+
+- `ELECTRON_RUN_AS_NODE` 只被 `entry` 的 **0x1000005DC** 引用一次；
+- `/dev/null` 只被 `sub_100000608` 的 **0x100000684**、**0x1000006B8**、
+  **0x1000006EC** 引用三次。
+
+`native_function_instructions_list` 读出的 63 条指令给出了每一条规则的确切地址：
+
+| 规则 / 值 | 地址 |
+| --- | --- |
+| `fstat(0)` / `fstat(1)` / `fstat(2)` | **0x100000634 / 0x100000644 / 0x100000654** |
+| `tbnz w0,#0x1f`（只在返回负值时继续） | **0x100000638 / 0x100000648 / 0x100000658** |
+| `___error()` 后 `cmp w8,#0x9`（EBADF） | **0x100000670 / 0x1000006A4 / 0x1000006D8** |
+| 模式字节 `r`（stdin） | **0x1000007E3**，`adr` @ **0x1000006F4** |
+| 模式字节 `w`（stdout / stderr） | **0x1000007E5**，`adr` @ **0x10000068C / 0x1000006C0** |
+| 路径 `/dev/null` | **0x1000007D9**，`adr` @ **0x100000684 / 0x1000006B8 / 0x1000006EC** |
+| `__stdoutp` / `__stderrp` / `__stdinp` GOT | **0x100004010 / 0x100004008 / 0x100004000** |
+| `freopen` 调用 | **0x100000694 / 0x1000006C8 / 0x1000006FC** |
+
+结论（本轮更新）：主程序没有接口、设置或消息逻辑，`native_strings_find` 的
+“setting / message” 是 **0 条**；唯一的业务性行为就是 `entry` 先做的 stdio
+保护。参考链是 `entry → ElectronMain → Electron Framework → app.asar/
+package.json main → dist/main/main.js → dist/renderer/*.js`，设置与消息在渲染
+进程的语言包里（`locale.zh-CN.…js` 的 `app.setting.*`、`message.*` 等键），
+不在原生层。重建版能对应上的原生规则只有这一条，本轮把它从“等价实现”改成
+原版的逐条调用：`src/main.rs` 的 `guard_closed_stdio` 现在直接用
+`freopen("/dev/null", "r"/"w", __stdinp/__stdoutp/__stderrp)`，与
+**0x100000694 / 0x1000006C8 / 0x1000006FC** 三处调用一致。
+
+### 1.1.3 本轮再次按地址复核，并把规则钉进构建测试
+
+本轮重新 `core_target_open` 同一 SHA-256 `4fe2b060…54faa` 的主程序，
+`native_functions_list` 仍为 **10** 个函数；`native_strings_find` 搜
+`apifox`、`ELECTRON`、`/dev/null`、`mock`、`setting`、`response`、`port`，
+只有前三条有命中（`ELECTRON_RUN_AS_NODE` @ **0x1000007C4**、`/dev/null` @
+**0x1000007D9**），业务词全部 **0** 条。10 个函数的
+`native_function_pseudocode` 又逐个调用并等齐，结论与 §1.1.1 一致：只有
+`entry` 与 `sub_100000608` 有真实函数体。
+
+`native_function_instructions_list`（63 条）本轮给出的完整对应：
+
+| 指令 / 值 | 地址 |
+| --- | --- |
+| `fstat(0)` / `fstat(1)` / `fstat(2)` | **0x100000634 / 0x100000644 / 0x100000654** |
+| 失败判断 `tbnz w0,#0x1f` | **0x100000638 / 0x100000648 / 0x100000658** |
+| `___error()` | **0x100000668 / 0x10000069C / 0x1000006D0** |
+| 取 errno `ldr w8,[x0]` | **0x10000066C / 0x1000006A0 / 0x1000006D4** |
+| `cmp w8,#0x9`（EBADF） | **0x100000670 / 0x1000006A4 / 0x1000006D8** |
+| 非 EBADF 时 `b.ne` 跳过 | **0x100000674 / 0x1000006A8 / 0x1000006DC** |
+| 载入 `__stdoutp` / `__stderrp` / `__stdinp` | **0x10000067C / 0x1000006B0 / 0x1000006E4**（GOT 0x100004010 / 0x100004008 / 0x100004000） |
+| `/dev/null` 的 `adr` | **0x100000684 / 0x1000006B8 / 0x1000006EC** |
+| 模式 `"w"` 的 `adr` | **0x10000068C / 0x1000006C0**；模式 `"r"` @ **0x1000006F4** |
+| `freopen` 调用 | **0x100000694 / 0x1000006C8 / 0x1000006FC** |
+
+模式字节按原文件量过：`0x1000007D9` 起是 `/dev/null\0r\0w\0`，所以
+**0x1000007E3** = `r`（fd 0），**0x1000007E5** = `w`（fd 1 和 fd 2），没有
+第四个分支。重建版把这条规则抽成 `src/main.rs` 的 `stdio_repair_for(fd)`：
+fd 0 返回 `__stdinp` + `r`，fd 1 返回 `__stdoutp` + `w`，fd 2 返回
+`__stderrp` + `w`，其余 fd 返回 `None`；`guard_closed_stdio()` 仍按 0→1→2
+逐个 `fstat`，只处理 `EBADF`，再调用原版的 `freopen`。新增
+`launcher_tests::closed_stdio_modes_follow_the_original` 钉住这组映射，并新增
+`tests/launcher_stdio_live.rs`：真的把子进程的 fd 0/1/2 关掉，运行本程序的
+`--screenshot`，断言退出码 0 且写出 PNG（实测 5.62 秒）。主程序没有接口、
+设置或消息逻辑，所以原生层能落进构建的规则仅此一条；其余数值仍按 §2 的
+渲染/主进程 bundle 地址。
 
 ### 1.2 业务函数（渲染进程 bundle）
 
@@ -547,6 +637,41 @@ if (h) p += `?${h}`;
 `examples` 映射的键就是导出时的字段名，所以重建版保留 `oas_key` 并在导出时
 写回（§3.4）。
 
+### 2.12 调试地址：前置 URL 与相对路径的拼接（`getRequestBaseUrl`）
+
+原版的环境不把完整地址存进接口，而是给每个接口只存路径，发送时用环境的
+“前置 URL”拼在前面。规则在渲染进程的
+`dist/renderer/18375.66daf0bc.async.js`（模块 **501434**，函数 `l`，字节
+**996**；同模块导出名 `getRequestBaseUrl`）：
+
+| 条件 | 返回的前置 | 依据 |
+| --- | --- | --- |
+| 没有选择环境（`!environment`） | `""`（不拼接） | 函数首行 @ **996** |
+| 路径以 `{{` 开头 | `""`（交给变量解析，不拼接） | `u.startsWith("{{")` |
+| 路径以 `http://` 开头 | `""`（绝对地址原样使用） | `u.startsWith("http://")` |
+| 路径以 `https://` 开头 | `""`（绝对地址原样使用） | `u.startsWith("https://")` |
+| 其余（相对路径） | `environment.baseUrls[serverId]`，缺省取 `baseUrls.default` | `let{baseUrls:c={}}=l; ... c.default||""` |
+
+`serverId` 先看接口自己的 `serverId`；接口没写时沿目录树向上找有
+`serverId` 的目录（`getTargetFolder` 函数 `a` @ **441**、
+`getTargetFolderServerId` 函数 `o` @ **723**），目录也没写时才用
+`default`。这条链由同模块的 `checkInheritParent` 函数 `s` @ **410** 与
+`checkExist` 函数 `i` @ **358** 判定。
+
+因此“环境中已经配置了前缀、但发送时仍报地址必须以 `http://` 开头”只可能是
+调用方没有把 `getRequestBaseUrl` 的返回值拼到路径前。原版函数的返回值只有
+环境前缀，**路径本身不包含在返回值里**；调用方得到前缀后才与接口路径组成
+最终地址。拼接本身是普通字符串相加：请求构建器在
+`dist/offline/main/3498.js` 字节 **16,126** 处写的是
+`i = \`${r || ""}${b}\``（`r` 是前缀，`b` 是替换过路径参数后的路径）；
+没有 `httpFolderMap` 时的兜底分支还要求路径以 `/` 开头，才把
+`environment.baseUrls.default` 拼在前面（同一段 `else if(this.environment&&b.startsWith("/"))`）。
+原版不做斜杠去重，界面保证路径以 `/` 开头。
+
+重建版此前把“前缀 + 路径”只用于显示（`resolve_prefixed_url`），发送走
+`prepare_with` 时直接读接口的存储路径，所以带有前缀的界面上仍会把
+`/third/v1/upload` 这样的相对路径交给 HTTP 客户端并报错。
+
 ## 3. 重建版据此做的改动
 
 ### 3.1 颜色令牌（`theme.json`）
@@ -732,10 +857,43 @@ Hermes 的 `/v1/responses` 文档在 `requestBody.content.application/json` 下�
 （`EBADF`）时把该流重开到 `/dev/null`，stdin 用 `r`、stdout/stderr 用 `w`。
 macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的状态。重建版在
 `main()` 的第一行调用 `guard_closed_stdio()`，按同一规则逐个 `fstat`；`EBADF`
-时 `open("/dev/null")` 后 `dup2` 到原 fd（stdin 只读、stdout/stderr 只写）。
-原版用 `freopen` 操作 `__stdinp/__stdoutp/__stderrp`，重定向同一批描述符与它
-等价，且不需要访问 C 的 `FILE *`。这没有改动任何业务数值；正常从终端启动时
-`fstat` 成功，行为与之前一致。
+时直接调用原版的 `freopen("/dev/null", mode, stream)`：`mode` 的 `r` 取自
+**0x1000007E3**，`w` 取自 **0x1000007E5**，`stream` 分别是 GOT 里的
+`__stdinp` @ **0x100004000**、`__stdoutp` @ **0x100004010**、`__stderrp` @
+**0x100004008**，对应 `freopen` 调用点 **0x100000694 / 0x1000006C8 /
+0x1000006FC**。
+
+早期版本用 `open("/dev/null") + dup2`，只修复描述符；原版用 `freopen` 同时
+修复 `FILE *` 对象本身，与本轮在 **0x1000006E4–0x100000700** 读到的
+`__stdinp`/`__stdoutp`/`__stderrp` 取法一致，所以改成逐字对应。正常从终端
+启动时 `fstat` 成功，不进入任何 `freopen` 分支，行为与之前相同；三个描述符
+都关闭时仍能启动（见 §4）。
+
+为避免这条映射再次在重构中漂移，`stdio_repair_for(fd)` 单独返回
+`(FILE *, mode)`：fd 0 → `"r"`，fd 1/2 → `"w"`，其他 fd → `None`，直接对应
+**0x1000006F4** 与 **0x10000068C/0x1000006C0** 的 `adr`。两个测试锁住它：
+
+- `launcher_tests::closed_stdio_modes_follow_the_original`（`cargo test --bin
+  apifox-studio`）检查这四个返回值；
+- `tests/launcher_stdio_live.rs` 在子进程 `pre_exec` 里 `close(0..=2)`，再跑
+  `--screenshot`，断言退出码 0、PNG 头正确且大于 1 KB。它模拟的正是
+  `entry` → `sub_100000608` 在 Finder 启动时遇到的“三个 fd 都关了”的状态，
+  防止以后有人把 `freopen` 改回只修描述符、或让启动依赖 stdout。
+
+### 3.8 发送时的前置 URL 拼接（`src/http.rs` / `src/app.rs`）
+
+新增 `http::resolve_request_url(raw, env)`：先按环境解析 `{{变量}}`；当结果以
+`{{`、`http://`、`https://`（以及 `ws://`/`wss://`）开头时原样返回；只有相对
+路径才读取环境的 `baseUrl`（`Environment::base_url`，与 `baseUrl`/`prefixUrl`/
+`serverUrl`/“前置URL”同义），去掉末尾 `/` 后与路径拼成
+`{base}/{path}`。`prepare_with` 用它生成最终地址，因此调试发送、自动化测试、
+请求详情和 WebSocket 握手共用同一条规则。原版是纯拼接（§2.12），重建版额外
+去掉前缀末尾的 `/`、给缺省路径补上开头的 `/`，正常输入下结果相同，对“前缀
+末尾多了斜杠”或“路径漏了斜杠”的手填数据更宽容。错误提示也补上了排查方向：
+当前环境没有前置 URL，或接口只填了路径时，会提示先去环境里填写。
+
+没有前置 URL 时仍返回原相对路径并由原有校验报错（`rejects_relative_urls`），
+这样不会把拼错的地址悄悄发出去；原版同样由调用方在得不到前缀时保留路径。
 
 ## 4. 验证
 
@@ -748,10 +906,13 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
   全部 0 条，`native_function_pseudocode` 对 10 个地址逐个返回（entry 与
   sub_100000608 的具体分支见 §1.1）。结论与旧记录一致：业务数值在 `app.asar`
   的 bundle 里。
-- `cargo build`：通过（本轮新增 `src/main.rs` 的 `guard_closed_stdio`，见 §3.7）。
+- `cargo build`：通过（本轮把 `src/main.rs` 的 `guard_closed_stdio` 改为原版的
+  `freopen` 调用，见 §3.7）。
 - stdio 保护实测：`sh -c 'exec 0<&- 1>&- 2>&-; ./target/debug/apifox-studio
-  --screenshot /tmp/stdio-guard.png'` 退出码 0，PNG 正常生成（485,487 字节），
-  说明三个描述符关闭时启动不会因写入而失败。
+  --screenshot /tmp/stdio-guard.png'` 退出码 0，PNG 正常生成（**518,691** 字节），
+  说明三个描述符关闭时 `freopen` 确实把 `__stdinp/__stdoutp/__stderrp` 重开到了
+  `/dev/null`，启动不会因写入而失败。改前用 `open+dup2` 也能启动（485,487
+  字节），改后行为不变、调用与原版逐条一致。
 - `cargo test`：**133** 项库测试 + 3 项集成测试通过。本轮新增/更新：
   `openapi_request_body_keeps_every_named_example`（§2.11：给定文档的三组请求体
   示例按 summary 命名、映射键成为 OAS key、第一组成 body，参数 `examples` 的
@@ -807,3 +968,41 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
   在同一请求体面板里 OCR 到“请求体 / 示例 / 重命名文件 / 重命名文件夹 /
   禁止重命名 SKILL.md / 第一组 JSON”；`shots/round-mechanics.png` 仍是默认文档页
   的回归截图。换新构建后仍能启动、绘制并写出文件，截图模式可用。
+- 本轮修复前置 URL 拼接（§2.12 / §3.8）。新增 6 项库测试：
+  `relative_path_gets_the_environment_prefix`（`https://api.test/` + `/users/{id}`
+  → `https://api.test/users/42`，末尾斜杠不重复）、
+  `relative_path_without_a_leading_slash_still_joins`（`/v1` + `posts?limit=5`）、
+  `absolute_address_is_not_prefixed`（绝对地址不被环境改写）、
+  `unresolved_variable_path_is_not_prefixed`（`{{missing}}/users` 保持原样并报错）、
+  `prefix_can_itself_reference_a_variable`（`baseUrl={{origin}}/v1` 解析成
+  `https://api.test/v1/users`）、`base_url_variable_still_resolves`
+  （`{{baseUrl}}/users` 仍走变量路径）。另加 `tests/prefix_live.rs`：真正起本地
+  TCP 服务，接口只存 `/users/7?expand=posts`、环境前置为
+  `http://127.0.0.1:{port}/api/`，断言请求行是 `/api/users/7?expand=posts`，
+  即修复后的地址确实上了线，而不只是内存里的字符串。
+- `cargo test`：**139** 项库测试 + **4** 项集成测试全部通过。
+- 本轮 `--screenshot shots/prefix-fix.png`：退出 0，写出 **529,571** 字节、
+  3014×1974 的 PNG；OCR 仍能读到默认页的接口树、文档页和“开发环境”等元素，
+  说明这次改动没有破坏首屏绘制。
+- 本轮（再次按地址反编译后）复核：`core_target_open` 重开
+  `/Applications/Apifox.app/Contents/MacOS/Apifox`（SHA-256 `4fe2b060…54faa`，
+  69,200 字节），`native_functions_list` 10 个函数，`native_function_pseudocode`
+  对 10 个地址逐个等齐；`native_strings_find` 只有 `ELECTRON_RUN_AS_NODE`
+  与 `/dev/null` 两条字符串，`apifox|mock|setting|response|port` 全 0 条。
+  指令级地址与模式字节见 §1.1.3。结论仍是：原生主程序没有接口、设置或消息
+  逻辑，业务规则在 `app.asar` 的 bundle 里，不能伪造原生函数地址。
+- 构建改动：把 `sub_100000608` 的 fd→(stream, mode) 映射抽成
+  `src/main.rs::stdio_repair_for(fd)`（fd 0 = `__stdinp`+`r`，fd 1 =
+  `__stdoutp`+`w`，fd 2 = `__stderrp`+`w`），`guard_closed_stdio()` 仍按
+  0→1→2 探测、只处理 `EBADF` 并 `freopen("/dev/null", …)`；调用序列与原版
+  **0x100000634/644/654 → 0x100000670/6A4/6D8 → 0x100000694/6C8/6FC** 一致。
+- 新增测试：`launcher_tests::closed_stdio_modes_follow_the_original`（bin 单测）
+  验证四个 fd 的映射；`tests/launcher_stdio_live.rs` 真的在 `pre_exec` 里
+  `close(0..=2)` 后启动本程序的 `--screenshot`，断言退出码 0、PNG 头正确且
+  大于 1 KB（实测 5.64 秒）。关掉三个 fd 的手工运行仍退出 0 并写出
+  **529,417** 字节的 PNG。
+- `cargo build`：通过。`cargo test`：**139** 项库测试 + **1** 项 bin 测试 +
+  **5** 项集成测试全部通过（新增的 `launcher_stdio_live` 在内）。
+- 本轮 `rebuild_check`：构建通过，3014×1974 截图通过（与
+  `reference/picture-3.jpg` 约 68% 相似）；`mechanics.json` **70** 条全部有来源、
+  **0** 条 estimated，但行为逐项测量仍标记为未完成（工具限制）。

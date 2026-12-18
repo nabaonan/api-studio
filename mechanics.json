@@ -128,8 +128,8 @@
     {
       "name": "native closed-stdio fallback",
       "group": "native",
-      "value": "fstat(0/1/2); on EBADF (errno 9) freopen /dev/null with r for stdin, w for stdout/stderr",
-      "source": "Mach-O sub_100000608 0x100000608; mode bytes 0x1000007E3 (r) and 0x1000007E5 (w); rebuilt in src/main.rs guard_closed_stdio"
+      "value": "fstat(0/1/2) at 0x100000634/644/654; only when the call returns negative and errno==9 (EBADF) freopen(\"/dev/null\", mode, stream): r for stdin, w for stdout and stderr",
+      "source": "Mach-O sub_100000608 0x100000608; errno compares 0x100000670/6A4/6D8; mode bytes 0x1000007E3 (r) and 0x1000007E5 (w); GOT __stdinp 0x100004000, __stdoutp 0x100004010, __stderrp 0x100004008; freopen calls 0x100000694/6C8/6FC; rebuilt as src/main.rs stdio_repair_for + guard_closed_stdio; tests/launcher_stdio_live.rs closes fds 0-2 and runs the binary"
     },
     {
       "name": "Mock URL path templates",
@@ -405,6 +405,30 @@
       "group": "editor",
       "value": "内容为空",
       "source": "dist/renderer/59065.5fd5e038.async.js responseExample.content.empty at byte 6694"
+    },
+    {
+      "name": "request base URL rule",
+      "group": "request",
+      "value": "relative path -> environment baseUrls[serverId] or baseUrls.default; path starting with {{, http:// or https:// -> no prefix",
+      "source": "dist/renderer/18375.66daf0bc.async.js module 501434 function l (getRequestBaseUrl) at byte 996"
+    },
+    {
+      "name": "request base URL server lookup",
+      "group": "request",
+      "value": "interface serverId, else nearest folder serverId, else default",
+      "source": "dist/renderer/18375.66daf0bc.async.js getTargetFolder a at 441, checkInheritParent s at 410, getTargetFolderServerId o at 723"
+    },
+    {
+      "name": "no environment means no prefix",
+      "group": "request",
+      "value": true,
+      "source": "dist/renderer/18375.66daf0bc.async.js getRequestBaseUrl function l: !environment returns empty at byte 996"
+    },
+    {
+      "name": "request URL join",
+      "group": "request",
+      "value": "plain string concatenation: prefix + path; no slash de-duplication; fallback joins baseUrls.default only when the path starts with /",
+      "source": "dist/offline/main/3498.js request builder at byte 16126 (`i=`${r||\"\"}${b}``) and the else-if branch requiring b.startsWith(\"/\")"
     }
   ]
 }
