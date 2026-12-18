@@ -698,6 +698,51 @@ if (h) p += `?${h}`;
 **178,115** / **178,187**）。“以 `/` 结尾会多一个斜杠”的前提正是 §2.12 的
 纯字符串拼接，所以提示与拼接规则是一套。
 
+### 2.14 关于页的版本与检查更新（About 版本组件 / updater locale）
+
+原版“关于”页的版本区在渲染进程 bundle 里（ASAR 字节约 **97,59x,xxx** 的
+About 组件，`checkingForUpdate` @ **97,596,120**、`AVAILABLE FOR DOWNLOAD` @
+**97,596,154**）。版本行显示“当前版本 {version}”，右侧是一个主按钮：
+
+| 状态 | 按钮文案 | 按钮行为 |
+| --- | --- | --- |
+| IDLE | 检查更新（`app.setting.menu.version.checkUpdate`） | 发起检查 |
+| CHECKING FOR UPDATES | 检查更新中（`about.version.checkingForUpdate`） | disabled + loading |
+| DOWNLOADING | 下载中（`about.version.downloading`） | disabled + loading |
+| AVAILABLE FOR DOWNLOAD | 安装并重启（`about.version.installRestart`） | 下载并打开更新弹层 |
+| DOWNLOADED / READY | 重启升级 / 更新并重启（`about.version.updateRestart`） | 安装 |
+| IDLE from error | 检查更新 | 先弹错误提示，提示里有“去下载”链接 |
+
+按钮带更新图标，`minWidth:124` 在组件里出现 **6** 次：ASAR
+97,586,000+9,793=**97,595,793**、+10,052=**97,596,052**、
++10,367=**97,596,367**、+11,030=**97,597,030**、+11,352=**97,597,352**、
++11,683=**97,597,683**。新版本时版本行改成“发现新版本 {versionName}”
+（`about.version.newVersionFound`）。更新弹层用 Ant Design `Progress`
+（`percent` + `status:"active"`，组件在 ASAR 约 **84,92x,xxx**，
+`downloadProgress` @ **84,922,274**）。
+
+原版中文 locale 的对应文案（ASAR **105,232,000** 起的 about 段、**105,490,000**
+起的 updater 段，逐字节命中）：
+
+| key | 中文 |
+| --- | --- |
+| `app.setting.menu.version.currentVersion` | 当前版本 |
+| `app.setting.menu.about.version.checkingForUpdate` | 检查更新中 |
+| `app.setting.menu.about.version.downloading` | 下载中 |
+| `app.setting.menu.about.version.toDownload` | 去下载 |
+| `updater.alreadyNewestVersion` | 您现在使用的版本为最新版本（{appVersion}），无需更新 |
+| `updater.checkingUpdate` | 正在检查更新... |
+| `updater.downloadingTipWithVersion` | 发现新版本（{latestVersion}），正在下载中，请稍候... |
+| `updater.goDownload` | 去下载 |
+| `updater.updateCancelled` | 已取消更新 |
+| `updater.useManualDownload` | 检查更新出错，请手动下载新版本 |
+
+原版的更新源是 electron-updater 的 generic provider
+（`Contents/Resources/app-update.yml`：`provider: generic`，URL 指向
+`https://api.apifox.cn/api/v1/configs/client-updates/2.8.58/mac-arm64/`）。
+本任务明确要求改成 **GitHub 的 Release**，所以重建版保留上表的版本区布局、
+状态文案和百分比进度，数据源换成 GitHub。
+
 ## 3. 重建版据此做的改动
 
 ### 3.1 颜色令牌（`theme.json`）
@@ -934,6 +979,40 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
   §3.8 去掉前缀末尾的 `/`、给缺省路径补 `/`，所以这条提示是建议，不改变发送
   结果。新增 `model::tests::base_url_warning_follows_the_original_tz`。
 
+### 3.10 检查更新与软件内下载（本轮）
+
+- 新模块 `src/update.rs`：`check_latest` 请求
+  `https://api.github.com/repos/nabaonan/api-studio/releases/latest`
+  （`User-Agent: RustAPI-Studio/<version>`，20 秒超时），解析 `tag_name`、
+  `body`、`html_url` 和 `assets`；`pick_asset` 先按平台词（macos/windows/linux）
+  加扩展名（.dmg/.zip/.tar.gz）选包，找不到再退回同扩展名的第一个。
+  403/429 与 404 分别给出“频率限制”和“还没有发布版本”的中文提示。
+- 版本比较 `is_newer`：去掉前缀 `v`，按点分数字逐段比较，短的一侧补 0，
+  预发布后缀不参与；`1.0` 与 `1.0.0` 相等。当前版本来自 `build.rs`：
+  发布工作流把 `RUSTAPI_VERSION=<tag 版本>` 传进三个平台的构建，本地构建回退到
+  `Cargo.toml` 的 `1.0.12`。GitHub 上最新是 `v1.0.12`，所以本机构建检查后显示
+  “最新版本”，不会误报。
+- 关于页 `about_settings` 的版本行显示 `RustAPI Studio` + `v<version>` 徽标 +
+  “检查更新”按钮；下方按状态展开：检查中、已是最新（含上次检查时间）、
+  发现新版本（可滚动的更新说明 + 查看更新日志 + 去下载）、下载中（轨道 +
+  百分比 + 已下载/总计 + 速度 + 取消）、已下载（路径 + 打开安装包 +
+  打开所在文件夹）、失败（原因 + 重试）。文案沿用 §2.14 的原版中文。
+- 下载在 `reqwest` 的阻塞线程里进行，按 64 KiB 读、写 `.part` 临时文件，
+  收到字节数写进 `Arc` 计数器；UI 每 120 ms 取一次快照，所以进度条不阻塞绘制。
+  收到的字节数与 Release 给出的 `size` 不一致时不改名，并报“下载不完整”。
+  下载目录是应用数据目录下的 `updates/`，可用 `RUSTAPI_UPDATE_DOWNLOAD_DIR`
+  覆盖（测试用）。完成后只打开安装包，不自动替换正在运行的程序（见 §4 的限制）。
+- 开发/核对用的环境变量（不设置时完全不影响用户）：
+  `RUSTAPI_UPDATE_PREVIEW=checking|uptodate|available|downloading|downloaded|error`
+  直接摆出对应界面；`RUSTAPI_UPDATE_AUTOCHECK=1` 启动后真检查一次；
+  `RUSTAPI_UPDATE_AUTODOWNLOAD=1` 检查到新版本后自动开始下载；
+  `RUSTAPI_UPDATE_API` 可指向本地假 GitHub 接口；`RUSTAPI_SHOT_DELAY_MS`
+  调整截图前的等待时间。
+- 与原版的差异：原版用 electron-updater 下载完可以“安装并重启”；本重建版
+  只把安装包下载好并提供打开/定位，不自动安装。原版进度只有百分比，这里额外
+  显示已下载/总计与速度。更新源按任务要求改为 GitHub，而不是 Apifox 自己的
+  更新服务。
+
 ## 4. 验证
 
 - 截图核对：用保存了 Hermes 14 组示例的工作区**副本**运行 `--screenshot`，
@@ -1067,3 +1146,31 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 - 本轮 `rebuild_check`：构建通过，3014×1974 截图通过（与
   `reference/picture-3.jpg` 约 68% 相似）；`mechanics.json` 现有 **72** 条、
   **72** 条有来源、**0** 条 estimated；行为逐项测量仍标为未完成（工具限制）。
+
+- 本轮检查更新（§2.14/§3.10）：`native_bytes_find` 在从 ASAR 取出的
+  locale/组件片段里逐字节命中 `app.setting.menu.about.version.checkingForUpdate`
+  @0x1aa4、`minWidth:124` 六处（0x2641/0x2744/0x287f/0x2b16/0x2c58/0x2da3）、
+  `checkingForUpdate` @0x2788、`AVAILABLE FOR DOWNLOAD` @0x27aa、
+  `您现在使用的版本为最新版本（{appVersion}），无需更新` @0x10fc、
+  `updater.updateCancelled` @0x1147。原件片段只临时解出到 `/tmp`，没有拷进 app/。
+- `cargo build`：通过。`cargo test`：**149** 项库测试 + **1** 项 bin 测试 +
+  **5** 项集成测试全部通过（新增 update 模块 8 项：解析/选包、错误对象、版本比较、
+  状态映射、Markdown 摘要、文件名、真实流式下载进度、取消）。
+- 真 GitHub 检查：`RUSTAPI_UPDATE_AUTOCHECK=1` + About 预览运行截图，OCR 到
+  “您现在使用的版本为最新版本（1.0.12），无需更新”“上次检查 20:45”，说明
+  网络请求、JSON 解析和版本比较都走通。
+- 软件内下载：用本地假 GitHub 接口（`RUSTAPI_UPDATE_API`）返回 v9.9.9 和
+  8 MiB 资源，`RUSTAPI_UPDATE_AUTODOWNLOAD=1` 运行截图：
+  - 下载中：OCR 到“正在下载 …（16%）”“1.31 MB / 8.00 MB · 417.4 KB/s”“取消”，
+    目录里只有 `.part` 文件；
+  - 下载完成：8,388,608 字节文件按资源名落盘，界面显示“新版本已下载完成”、
+    路径、“打开安装包 / 打开所在文件夹 / 查看更新日志”。
+- 版本注入：`RUSTAPI_VERSION=9.9.9` 重新构建后，关于页 OCR 到
+  “RustAPI Studio v9.9.9”，去掉该变量重建又回到 v1.0.12，说明发布流水线
+  能把 tag 版本带进二进制。
+- 本轮 `rebuild_check`：构建通过，3014×1974 截图通过（与
+  `reference/picture-3.jpg` 约 68% 相似）；`mechanics.json` 现有 **86** 条、
+  **86** 条有来源、**0** 条 estimated；行为逐项测量仍标为未完成（工具限制）。
+- 未完成/限制：下载完成后不自动安装（§3.10）；GitHub 匿名检查有 60 次/小时的
+  频率限制，界面会提示稍后再试；私有仓库需要额外鉴权，当前公开仓库可用；
+  Windows/Linux 的下载与“打开/定位”命令只有 cfg 分支，未在真机验证。

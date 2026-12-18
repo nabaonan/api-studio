@@ -441,6 +441,94 @@
       "group": "environment",
       "value": "trailing / -> slash advice; host ending .your-api-server.com (or the rebuild placeholder api.example.com) -> replace placeholder; no scheme check",
       "source": "dist/renderer/11113.d597642f.async.js function tz (tz) at byte 46,883; locale zh-CN 178,442 / 178,565"
+    },
+    {
+      "name": "update check endpoint",
+      "group": "update",
+      "value": "https://api.github.com/repos/nabaonan/api-studio/releases/latest",
+      "source": "src/update.rs api_url; public repo nabaonan/api-studio (release v1.0.12 verified live 2026-12-18)"
+    },
+    {
+      "name": "update asset selection",
+      "group": "update",
+      "value": "first asset whose name contains the platform word (macos/windows/linux) and ends .dmg/.zip/.tar.gz, else the first asset with that extension",
+      "source": "src/update.rs pick_asset; release assets RustAPI-Studio-1.0.12-macOS-universal.dmg / -windows-x86_64.zip / -linux-x86_64.tar.gz"
+    },
+    {
+      "name": "version comparison",
+      "group": "update",
+      "value": "dot-separated numbers, leading v stripped, shorter side padded with 0, a pre-release suffix ignored",
+      "source": "src/update.rs version_numbers/is_newer (equivalent to the original's semver compare in the About component)"
+    },
+    {
+      "name": "running version",
+      "group": "update",
+      "value": "RUSTAPI_VERSION at build time, else Cargo.toml package version",
+      "source": "build.rs; .github/workflows/release.yml sets RUSTAPI_VERSION in the macOS/Windows/Linux build steps; Cargo.toml 1.0.12"
+    },
+    {
+      "name": "update check timeout",
+      "group": "update",
+      "value": 20,
+      "unit": "s",
+      "source": "src/update.rs check_latest (.timeout(20s))"
+    },
+    {
+      "name": "update check timing",
+      "group": "update",
+      "value": "on demand only (检查更新 / retry), never at startup",
+      "source": "src/app.rs start_update_check and update_check_button"
+    },
+    {
+      "name": "update download timeout",
+      "group": "update",
+      "value": 600,
+      "unit": "s",
+      "source": "src/update.rs download_inner (.timeout(600s); cancel checked every 64 KiB)"
+    },
+    {
+      "name": "update download chunk",
+      "group": "update",
+      "value": 65536,
+      "unit": "bytes",
+      "source": "src/update.rs download_inner ([0_u8; 64 * 1024])"
+    },
+    {
+      "name": "partial download file",
+      "group": "update",
+      "value": "written as .<name>.part and renamed to the asset name only when the received size matches the expected size",
+      "source": "src/update.rs part_path/download_inner"
+    },
+    {
+      "name": "download progress percent",
+      "group": "update",
+      "value": "round(received/total*100), where total falls back to the asset's size",
+      "source": "src/update.rs UpdateView::fraction/percent"
+    },
+    {
+      "name": "download folder",
+      "group": "update",
+      "value": "<app data dir>/updates (overridable with RUSTAPI_UPDATE_DOWNLOAD_DIR)",
+      "source": "src/update.rs download_dir"
+    },
+    {
+      "name": "original about check button width",
+      "group": "update",
+      "value": 124,
+      "unit": "px",
+      "source": "app.asar About version component at 97,586,000+9,793=97,595,793 and five more minWidth:124 occurrences (97,596,052 / 97,596,367 / 97,597,030 / 97,597,352 / 97,597,683)"
+    },
+    {
+      "name": "original about version labels",
+      "group": "update",
+      "value": "当前版本 {version}; 检查更新; 检查更新中; 下载中; 安装并重启; 重启升级; 发现新版本 {versionName}",
+      "source": "app.asar locale zh-CN at 105,232,000+ (currentVersion @0x8dd, checkingForUpdate @0x1aa4, toDownload @0x1fb8); About component strings at 97,596,120 (checkingForUpdate) and 97,596,154 (AVAILABLE FOR DOWNLOAD)"
+    },
+    {
+      "name": "original update result labels",
+      "group": "update",
+      "value": "您现在使用的版本为最新版本（{appVersion}），无需更新; 发现新版本（{latestVersion}），正在下载中，请稍候...; 去下载; 已取消更新; 检查更新出错，请手动下载新版本",
+      "source": "app.asar locale zh-CN at 105,486,000+ (alreadyNewestVersion @0x10fc, updateCancelled @0x1147, goDownload, downloadingTipWithVersion, useManualDownload)"
     }
   ]
 }

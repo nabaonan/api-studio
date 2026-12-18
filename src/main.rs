@@ -235,7 +235,11 @@ fn place_workspace_on_primary() -> bool {
 #[cfg(target_os = "macos")]
 fn schedule_shot(path: std::path::PathBuf) {
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(4000));
+        let delay = std::env::var("RUSTAPI_SHOT_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(4000);
+        std::thread::sleep(std::time::Duration::from_millis(delay));
         dispatch2::DispatchQueue::main().exec_async(move || {
             if let Err(error) = capture(&path) {
                 eprintln!("screenshot: {error}");

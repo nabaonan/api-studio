@@ -74,6 +74,8 @@ jobs:
       # One job builds both architectures and fuses them with lipo, so only a
       # single macOS runner is charged per release instead of two.
       - name: Build Apple Silicon and Intel
+        env:
+          RUSTAPI_VERSION: ${{ needs.version.outputs.version }}
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
@@ -112,6 +114,8 @@ jobs:
           key: windows-x86_64
 
       - name: Build
+        env:
+          RUSTAPI_VERSION: ${{ needs.version.outputs.version }}
         run: cargo build --release --locked
 
       - name: Package zip
@@ -147,6 +151,8 @@ jobs:
         run: cargo test --release --locked --lib
 
       - name: Build
+        env:
+          RUSTAPI_VERSION: ${{ needs.version.outputs.version }}
         run: cargo build --release --locked
 
       - name: Package tarball

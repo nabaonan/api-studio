@@ -1,6 +1,6 @@
 [package]
 name = "apifox-studio"
-version = "1.0.0"
+version = "1.0.12"
 edition = "2021"
 rust-version = "1.97"
 description = "A native API workspace built with Native Shell (NSH) and Rust"

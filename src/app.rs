@@ -418,6 +418,9 @@ pub struct State {
     pub ws_sessions: Vec<WsSession>,
     /// The text being typed into the WebSocket composer.
     pub ws_draft: String,
+    /// The update download running in the background, if any. Not saved: a
+    /// fresh launch starts with no transfer.
+    pub update_job: Option<crate::update::Download>,
 }
 
 fn workspace_path() -> Option<std::path::PathBuf> {
@@ -564,6 +567,7 @@ impl State {
             dialog_group: "响应组件".to_string(),
             ws_sessions: Vec::new(),
             ws_draft: String::new(),
+            update_job: None,
         };
         state.migrate();
         state.browse_team = state.ws.active_team;
@@ -1395,6 +1399,9 @@ pub struct Ctx {
     pub response_headers_open: Signal<bool>,
     /// The live 添加/修改示例 form; see [`ExampleDraft`].
     pub example_draft: Signal<Option<ExampleDraft>>,
+    /// The About page's update state: idle, checking, a newer release, the
+    /// live download progress, or an error.
+    pub update_view: Signal<crate::update::UpdateView>,
 }
 
 impl Ctx {
@@ -1792,6 +1799,7 @@ fn WorkspaceShell() -> impl IntoElement {
     let theme_prefs = signal(ThemePrefs::startup());
     let response_headers_open = signal(false);
     let example_draft = signal(None::<ExampleDraft>);
+    let update_view = signal(crate::update::UpdateView::new());
     let var_pick = signal(None::<VarPick>);
     if preview == "varpick" {
         let api = state.with(|s| s.ws.apis.first().map(|a| a.id).unwrap_or(0));
@@ -1934,7 +1942,77 @@ fn WorkspaceShell() -> impl IntoElement {
         theme_prefs,
         response_headers_open,
         example_draft,
+        update_view,
     };
+
+    // Copy the background download's progress into the About page. The
+    // blocking download thread only writes counters; the UI reads them here
+    // a few times a second, so redrawing never blocks on the network.
+    let update_ctx = ctx;
+    set_interval(Duration::from_millis(120), move || {
+        let snapshot = update_ctx.state.with(|s| {
+            s.update_job
+                .as_ref()
+                .map(|job| (job.snapshot(), job.speed()))
+        });
+        let Some((snapshot, speed)) = snapshot else {
+            return;
+        };
+        let mut next = update_ctx.update_view.get_untracked();
+        let mut finished = false;
+        match &snapshot.state {
+            crate::update::DownloadState::Pending | crate::update::DownloadState::Running => {
+                next.phase = crate::update::Phase::Downloading;
+                next.received = snapshot.received;
+                next.total = snapshot.total;
+                next.speed = speed;
+            }
+            crate::update::DownloadState::Done(path) => {
+                next.phase = crate::update::Phase::Downloaded;
+                next.received = snapshot.received;
+                next.total = snapshot.total;
+                next.speed = 0;
+                next.path = path.display().to_string();
+                finished = true;
+            }
+            crate::update::DownloadState::Failed(error) => {
+                next.phase = crate::update::Phase::Failed;
+                next.error = error.clone();
+                next.speed = 0;
+                finished = true;
+            }
+            crate::update::DownloadState::Cancelled => {
+                next.phase = crate::update::Phase::Available;
+                next.received = 0;
+                next.total = 0;
+                next.speed = 0;
+                next.error = "已取消更新".to_string();
+                finished = true;
+            }
+        }
+        if next != update_ctx.update_view.get_untracked() {
+            update_ctx.update_view.set(next);
+            update_ctx.bump();
+        }
+        if finished {
+            update_ctx.state.with(|s| s.update_job = None);
+        }
+    });
+
+    // Screenshot-only update states, so every panel can be checked without
+    // reaching GitHub. Never used unless the variable is set.
+    if let Ok(name) = std::env::var("RUSTAPI_UPDATE_PREVIEW") {
+        if let Some(state) = update_preview(&name) {
+            ctx.update_view.set(state);
+        }
+    }
+    // A development hook for an end-to-end check of the real GitHub call.
+    if std::env::var("RUSTAPI_UPDATE_AUTOCHECK").is_ok() {
+        let check_ctx = ctx;
+        set_timeout(Duration::from_millis(350), move || {
+            start_update_check(check_ctx)
+        });
+    }
 
     // A screenshot-only preview of a top-bar environment *switch*: start on
     // one environment, then choose the next one a moment later. A static
@@ -8469,11 +8547,11 @@ fn request_body_examples_strip(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
     // such as the Hermes gateway ships 14 named examples, and a single row
     // hid everything after the sixth one with no way to scroll to it.
     let mut tabs = view().flex_row().flex_wrap().items_center().gap(px(2.0));
-    tabs = tabs.child(
-        view()
-            .pr(px(6.0))
-            .child(ui::caption(format!("示例 {}/{}", selected + 1, count))),
-    );
+    tabs = tabs.child(view().pr(px(6.0)).child(ui::caption(format!(
+        "示例 {}/{}",
+        selected + 1,
+        count
+    ))));
     for (index, example) in api.body_examples.iter().enumerate() {
         let active = index == selected;
         let name = if example.name.trim().is_empty() {
@@ -16451,7 +16529,7 @@ fn settings_dialog(ctx: Ctx) -> AnyElement {
                     .child(settings_nav_item(ctx, SettingsTab::About, "关于 RustAPI"))
                     .child(view().flex_1())
                     .child(
-                        text("RustAPI Studio 1.0")
+                        text(format!("RustAPI Studio {}", crate::update::VERSION))
                             .px(px(8.0))
                             .text_size(px(ui::font(10.5)))
                             .text_color(ui::muted()),
@@ -16864,48 +16942,479 @@ fn general_settings(ctx: Ctx, prefs: &ThemePrefs) -> AnyElement {
 }
 
 fn about_settings(ctx: Ctx) -> AnyElement {
-    overlay_card(640.0)
+    let update = ctx.update_view.get();
+    let version = crate::update::VERSION;
+    let phase = update.phase;
+    // The card is at most 640 wide and pads 18 px on each side; the status
+    // panel adds another 10, so the progress bar is measured from that.
+    let card_w = (window().width.0 - 48.0).max(280.0).min(640.0);
+    let bar_w = (card_w - 56.0).max(160.0);
+
+    let mut content = view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(dialog_title_with(
+            "关于",
+            "RustAPI Studio",
+            settings_popup_close(ctx, "关闭关于"),
+        ))
         .child(
             view()
                 .flex_col()
-                .gap(px(12.0))
-                .child(dialog_title_with(
-                    "关于",
-                    "RustAPI Studio",
-                    settings_popup_close(ctx, "关闭关于"),
-                ))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            text("RustAPI Studio 1.0")
-                                .text_size(px(ui::font(20.0)))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(ui::ink()),
-                        )
-                        .child(ui::hint(
-                            "用 Native Shell 与 Rust 构建的本地优先 API 工作台：接口文档、编辑、调试、自动化测试、Mock、WebSocket 与导入导出都保存在这台电脑上。",
-                        ))
-                        .child(ui::divider())
-                        .child(settings_line("界面框架", "Native Shell (NSH) + Rust", None))
-                        .child(settings_line("主题", "浅色 / 深色 / 跟随系统", None))
-                        .child(settings_line("数据", "只保存在本机，不上传云端", None)),
-                )
+                .gap(px(8.0))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        .child(
+                            text("RustAPI Studio")
+                                .text_size(px(ui::font(20.0)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(ui::badge(format!("v{version}"), ui::primary()))
                         .child(view().flex_1())
-                        .child(ui::primary_button("完成", move || {
-                            ctx.settings_popup.set(None);
-                            ctx.dialog.set(Dialog::None);
-                            ctx.bump();
-                        })),
-                ),
+                        .child(update_check_button(ctx, phase)),
+                )
+                .child(ui::hint(
+                    "用 Native Shell 与 Rust 构建的本地优先 API 工作台：接口文档、编辑、调试、自动化测试、Mock、WebSocket 与导入导出都保存在这台电脑上。",
+                )),
+        );
+
+    if let Some(panel) = update_panel(ctx, &update, bar_w) {
+        content = content.child(panel);
+    }
+
+    content = content
+        .child(ui::divider())
+        .child(
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(settings_line("界面框架", "Native Shell (NSH) + Rust", None))
+                .child(settings_line("主题", "浅色 / 深色 / 跟随系统", None))
+                .child(settings_line("数据", "只保存在本机，不上传云端", None))
+                .child(settings_line(
+                    "更新来源",
+                    format!("GitHub · {}", crate::update::repo()),
+                    None,
+                )),
         )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(view().flex_1())
+                .child(ui::primary_button("完成", move || {
+                    ctx.settings_popup.set(None);
+                    ctx.dialog.set(Dialog::None);
+                    ctx.bump();
+                })),
+        );
+    overlay_card(640.0).child(content).into_element()
+}
+
+/// The 检查更新 button beside the version. It is the original's primary
+/// "检查更新" action (`app.setting.menu.version.checkUpdate`), with its
+/// disabled "检查更新中" state while a request is in flight.
+fn update_check_button(ctx: Ctx, phase: crate::update::Phase) -> AnyElement {
+    // The original's one button doubles as the state indicator, with a
+    // 124 px minimum width so its label changes do not move the layout.
+    let (label, busy) = match phase {
+        crate::update::Phase::Checking => ("检查更新中…", true),
+        crate::update::Phase::Downloading => ("下载中…", true),
+        _ => ("检查更新", false),
+    };
+    ui::outline_button_icon(icons::Refresh, label, move || start_update_check(ctx))
+        .min_w(px(124.0))
+        .disabled(busy)
         .into_element()
+}
+
+/// The expanding area under the version row. It is absent until a check
+/// starts, so the About page looks unchanged on first open.
+fn update_panel(ctx: Ctx, state: &crate::update::UpdateView, bar_w: f32) -> Option<AnyElement> {
+    let phase = state.phase;
+    if phase == crate::update::Phase::Idle {
+        return None;
+    }
+    let mut panel = view()
+        .flex_col()
+        .gap(px(7.0))
+        .p(px(10.0))
+        .rounded(px(ui::round(8.0)))
+        .bg(ui::tok("muted"))
+        .border(px(1.0))
+        .border_color(ui::line());
+    match phase {
+        crate::update::Phase::Idle => {}
+        crate::update::Phase::Checking => {
+            panel = panel.child(update_status_row(
+                icons::Refresh,
+                ui::muted(),
+                "正在检查更新…".to_string(),
+            ));
+        }
+        crate::update::Phase::UpToDate => {
+            panel = panel.child(update_status_row(
+                icons::Check,
+                ui::tok("success"),
+                format!(
+                    "您现在使用的版本为最新版本（{}），无需更新",
+                    crate::update::VERSION
+                ),
+            ));
+            if !state.checked_at.is_empty() {
+                panel = panel.child(ui::hint(format!("上次检查 {}", state.checked_at)));
+            }
+        }
+        crate::update::Phase::Available => {
+            panel = panel.child(update_status_row(
+                icons::Sparkles,
+                ui::tok("warning"),
+                format!("发现新版本 v{}", state.latest),
+            ));
+            if !state.notes.trim().is_empty() {
+                let mut notes = view().w_full().flex_col().gap(px(1.0));
+                for line in state.notes.lines().take(80) {
+                    notes = notes.child(
+                        text(line.to_string())
+                            .text_size(px(ui::font(11.0)))
+                            .text_color(ui::muted()),
+                    );
+                }
+                panel = panel.child(scroll().max_h(px(108.0)).w_full().child(notes));
+            }
+            let mut actions = view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(ui::hint(if state.asset_size > 0 {
+                    format!(
+                        "适用于当前系统的安装包 · {}",
+                        crate::http::human_size(state.asset_size)
+                    )
+                } else {
+                    "这个版本没有适用于当前系统的安装包".to_string()
+                }))
+                .child(view().flex_1());
+            if !state.html_url.trim().is_empty() {
+                let url = state.html_url.clone();
+                actions = actions.child(ui::outline_button("查看更新日志", move || {
+                    open_update_page(ctx, url.clone())
+                }));
+            }
+            if !state.asset_url.trim().is_empty() {
+                actions = actions.child(ui::primary_button("去下载", move || {
+                    start_update_download(ctx)
+                }));
+            }
+            panel = panel.child(actions);
+        }
+        crate::update::Phase::Downloading => {
+            let percent = state.percent();
+            panel = panel.child(update_status_row(
+                icons::Download,
+                ui::primary(),
+                format!("正在下载 {}（{percent}%）", state.asset_name),
+            ));
+            let fill = (bar_w * state.fraction()).max(0.0);
+            panel = panel.child(
+                view()
+                    .w(px(bar_w))
+                    .h(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(ui::card())
+                    .child(
+                        view()
+                            .w(px(fill))
+                            .h(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(ui::primary()),
+                    ),
+            );
+            let total = if state.total > 0 {
+                state.total
+            } else {
+                state.asset_size
+            };
+            let speed = if state.speed > 0 {
+                format!(" · {}/s", crate::http::human_size(state.speed))
+            } else {
+                String::new()
+            };
+            panel = panel.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        ui::hint(format!(
+                            "{} / {}{speed}",
+                            crate::http::human_size(state.received),
+                            crate::http::human_size(total)
+                        ))
+                        .flex_1(),
+                    )
+                    .child(ui::outline_button("取消", move || {
+                        cancel_update_download(ctx)
+                    })),
+            );
+        }
+        crate::update::Phase::Downloaded => {
+            panel = panel.child(update_status_row(
+                icons::Check,
+                ui::tok("success"),
+                "新版本已下载完成，可以打开安装包完成升级".to_string(),
+            ));
+            panel = panel.child(
+                text(state.path.clone())
+                    .text_size(px(ui::font(10.5)))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted()),
+            );
+            let path = state.path.clone();
+            let path_for_reveal = state.path.clone();
+            panel = panel.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(ui::primary_button("打开安装包", move || {
+                        if let Err(error) =
+                            crate::update::open_downloaded(std::path::Path::new(&path))
+                        {
+                            ctx.toast(error, ToastKind::Error);
+                            ctx.bump();
+                        }
+                    }))
+                    .child(ui::outline_button("打开所在文件夹", move || {
+                        if let Err(error) =
+                            crate::update::reveal_downloaded(std::path::Path::new(&path_for_reveal))
+                        {
+                            ctx.toast(error, ToastKind::Error);
+                            ctx.bump();
+                        }
+                    }))
+                    .child(view().flex_1())
+                    .when(!state.html_url.trim().is_empty(), |row| {
+                        let url = state.html_url.clone();
+                        row.child(ui::outline_button("查看更新日志", move || {
+                            open_update_page(ctx, url.clone())
+                        }))
+                    }),
+            );
+        }
+        crate::update::Phase::Failed => {
+            panel = panel.child(update_status_row(
+                icons::Info,
+                ui::tok("destructive"),
+                format!("更新失败：{}", state.error),
+            ));
+            let retry_download = !state.asset_url.trim().is_empty();
+            panel = panel.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(view().flex_1())
+                    .child(ui::outline_button("打开 Releases 页面", move || {
+                        open_update_page(ctx, crate::update::releases_url(&crate::update::repo()))
+                    }))
+                    .child(ui::outline_button("重试", move || {
+                        if retry_download {
+                            start_update_download(ctx);
+                        } else {
+                            start_update_check(ctx);
+                        }
+                    })),
+            );
+        }
+    }
+    Some(panel.into_element())
+}
+
+fn update_status_row(icon: nsh_icon::Icon, color: AdaptiveColor, message: String) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(ui::icon(icon, 13.0, color))
+        .child(
+            text(message)
+                .flex_1()
+                .text_size(px(ui::font(12.0)))
+                .text_color(ui::ink()),
+        )
+}
+
+/// Ask GitHub for the latest release, on a blocking thread so the window
+/// keeps drawing. The result is turned into the About page's view.
+fn start_update_check(ctx: Ctx) {
+    if ctx.update_view.get_untracked().phase == crate::update::Phase::Checking {
+        return;
+    }
+    // While a transfer is running the same button is disabled; this guard
+    // also covers a press that arrives in the same frame.
+    if ctx.state.with(|s| s.update_job.is_some()) {
+        return;
+    }
+    let checking = crate::update::UpdateView {
+        phase: crate::update::Phase::Checking,
+        current: crate::update::VERSION.to_string(),
+        ..Default::default()
+    };
+    ctx.update_view.set(checking);
+    ctx.bump();
+    let repo = crate::update::repo();
+    Owner::detached().run(move || {
+        spawn(async move {
+            let result = match blocking(move || crate::update::check_latest(&repo)).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("检查更新任务失败：{error}")),
+            };
+            let view = match result {
+                Ok((release, asset)) => {
+                    crate::update::view_for(release, asset, crate::update::VERSION)
+                }
+                Err(error) => crate::update::UpdateView::failed(error),
+            };
+            let download_now = view.phase == crate::update::Phase::Available
+                && std::env::var("RUSTAPI_UPDATE_AUTODOWNLOAD").is_ok();
+            ctx.update_view.set(view);
+            ctx.bump();
+            // Development hook: continue from a successful check straight to
+            // the download, so the whole flow can be checked in one run.
+            if download_now {
+                set_timeout(Duration::from_millis(250), move || {
+                    start_update_download(ctx)
+                });
+            }
+        });
+    });
+}
+
+/// Start the in-app download of the asset offered by the current release.
+fn start_update_download(ctx: Ctx) {
+    let view = ctx.update_view.get_untracked();
+    if view.asset_url.trim().is_empty() {
+        return;
+    }
+    let Some(dir) = crate::update::download_dir() else {
+        ctx.toast("无法找到下载目录，请检查系统设置", ToastKind::Error);
+        ctx.bump();
+        return;
+    };
+    let dest = dir.join(crate::update::safe_file_name(
+        &view.asset_name,
+        &view.asset_url,
+    ));
+    let job = crate::update::Download::new(view.asset_size);
+    ctx.state.with(|s| s.update_job = Some(job.clone()));
+
+    let mut next = view;
+    next.phase = crate::update::Phase::Downloading;
+    next.received = 0;
+    next.total = next.asset_size;
+    next.speed = 0;
+    next.error.clear();
+    ctx.update_view.set(next);
+    ctx.bump();
+
+    let url = ctx.update_view.get_untracked().asset_url;
+    Owner::detached().run(move || {
+        spawn(async move {
+            let worker = job.clone();
+            let path = dest.clone();
+            let result = blocking(move || crate::update::download(&worker, &url, &path)).await;
+            if let Err(error) = result {
+                job.fail(format!("下载任务失败：{error}"));
+            }
+            ctx.bump();
+        });
+    });
+}
+
+fn cancel_update_download(ctx: Ctx) {
+    ctx.state.with(|s| {
+        if let Some(job) = &s.update_job {
+            job.cancel();
+        }
+    });
+    ctx.bump();
+}
+
+fn open_update_page(ctx: Ctx, url: String) {
+    if let Err(error) = crate::update::open_url(&url) {
+        ctx.toast(error, ToastKind::Error);
+        ctx.bump();
+    }
+}
+
+/// Static About-page states for screenshots. Only read when
+/// `RUSTAPI_UPDATE_PREVIEW` is set; it never reaches the network.
+fn update_preview(name: &str) -> Option<crate::update::UpdateView> {
+    let version = crate::update::VERSION.to_string();
+    let platform = match crate::update::Platform::current() {
+        crate::update::Platform::Macos => "macOS-universal.dmg",
+        crate::update::Platform::Windows => "windows-x86_64.zip",
+        crate::update::Platform::Linux => "linux-x86_64.tar.gz",
+    };
+    let mut view = crate::update::UpdateView::new();
+    view.current = version.clone();
+    match name {
+        "checking" => view.phase = crate::update::Phase::Checking,
+        "uptodate" => {
+            view.phase = crate::update::Phase::UpToDate;
+            view.latest = version;
+            view.checked_at = "14:32".to_string();
+        }
+        "available" => {
+            view.phase = crate::update::Phase::Available;
+            view.latest = "1.0.13".to_string();
+            view.asset_name = format!("RustAPI-Studio-1.0.13-{platform}");
+            view.asset_url = "https://example.test/RustAPI-Studio.dmg".to_string();
+            view.asset_size = 29_219_956;
+            view.html_url =
+                "https://github.com/nabaonan/api-studio/releases/tag/v1.0.13".to_string();
+            view.notes = "新功能\n\n- 关于页可以直接检查更新，并在软件内下载新版本（abc1234）\n- 下载时显示进度、速度与取消按钮（def5678）\n\n修复\n\n- 环境前置地址与相对路径拼接（cbc5acf）".to_string();
+            view.checked_at = "14:32".to_string();
+        }
+        "downloading" => {
+            view.phase = crate::update::Phase::Downloading;
+            view.latest = "1.0.13".to_string();
+            view.asset_name = format!("RustAPI-Studio-1.0.13-{platform}");
+            view.asset_url = "https://example.test/RustAPI-Studio.dmg".to_string();
+            view.asset_size = 29_219_956;
+            view.total = 29_219_956;
+            view.received = 12_284_416;
+            view.speed = 2_412_544;
+            view.html_url =
+                "https://github.com/nabaonan/api-studio/releases/tag/v1.0.13".to_string();
+        }
+        "downloaded" => {
+            view.phase = crate::update::Phase::Downloaded;
+            view.latest = "1.0.13".to_string();
+            view.asset_name = format!("RustAPI-Studio-1.0.13-{platform}");
+            view.asset_size = 29_219_956;
+            view.received = 29_219_956;
+            view.total = 29_219_956;
+            view.path = format!("/Users/me/Library/Application Support/RustAPI Studio/updates/RustAPI-Studio-1.0.13-{platform}");
+            view.html_url =
+                "https://github.com/nabaonan/api-studio/releases/tag/v1.0.13".to_string();
+        }
+        "error" => {
+            view.phase = crate::update::Phase::Failed;
+            view.error = "无法连接 GitHub，请检查网络后重试".to_string();
+        }
+        _ => return None,
+    }
+    Some(view)
 }
 
 fn settings_section(title: &'static str, lines: Vec<View>) -> View {
@@ -18672,19 +19181,18 @@ fn apply_import_preview(ctx: Ctx) {
             // Land on the part the document actually filled. A spec whose
             // request parameters live in headers or named body examples
             // otherwise opens on an empty Params tab and looks unparsed.
-            s.editor_tab = s
-                .ws
-                .api(id)
-                .map(|a| {
-                    if a.body_mode != BodyMode::None {
-                        EditorTab::Body
-                    } else if a.headers.iter().any(|row| !row.key.trim().is_empty()) {
-                        EditorTab::Headers
-                    } else {
-                        EditorTab::Params
-                    }
-                })
-                .unwrap_or(EditorTab::Params);
+            s.editor_tab =
+                s.ws.api(id)
+                    .map(|a| {
+                        if a.body_mode != BodyMode::None {
+                            EditorTab::Body
+                        } else if a.headers.iter().any(|row| !row.key.trim().is_empty()) {
+                            EditorTab::Headers
+                        } else {
+                            EditorTab::Params
+                        }
+                    })
+                    .unwrap_or(EditorTab::Params);
             s.rail = Rail::Apis;
             if !s.tabs.contains(&TabId::Api(id)) {
                 s.tabs.push(TabId::Api(id));

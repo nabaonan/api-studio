@@ -110,6 +110,37 @@ pub fn outline_button(
         )
 }
 
+/// A bordered secondary button with a small leading icon, used for the
+/// About page's 检查更新 action.
+pub fn outline_button_icon(
+    name: Icon,
+    label: impl Into<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    nsh_base::button()
+        .px(px(11.0))
+        .py(px(5.0))
+        .rounded(px(round(7.0)))
+        .border(px(1.0))
+        .border_color(tok("border"))
+        .bg(tok("card"))
+        .hover(|s| s.bg(tok("muted")))
+        .active(|s| s.opacity(0.7))
+        .on_press(on_press)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(icon(name, 12.0, tok("primary")))
+                .child(
+                    text(label.into())
+                        .text_size(px(font(12.5)))
+                        .text_color(tok("foreground")),
+                ),
+        )
+}
+
 /// A quiet icon button.
 pub fn icon_button(
     name: Icon,
