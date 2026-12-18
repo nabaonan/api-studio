@@ -77,6 +77,65 @@ dist/main/main.js → dist/renderer/*.js`；状态码、颜色、短名、Mock �
 命名的真正函数都在渲染进程 bundle 里。因此下面用“文件 + 字节偏移 + webpack
 模块号”标地址，不伪造不存在的原生业务函数。
 
+本轮又从头核了一遍（Deep mode 已开；`native_function_pseudocode` 对
+`entry` 0x1000005A8、`sub_100000608` 0x100000608、6 个导入桩
+0x100000704/710/71C/728/734/740/74C 以及 `__mh_execute_header`
+0x100000000 逐个返回，全部 10 个函数都等到结果；返回里明确写着
+“Ghidra isn't installed, built-in decompiler fallback”，没有冒充 Ghidra）。
+`core_target_open` 重开的仍是 SHA-256 `4fe2b060…54faa`、69,200 字节的
+`/Applications/Apifox.app/Contents/MacOS/Apifox`；`native_strings_find`
+用 `response|status|mock|setting|message|port|http|example|apifox|project|environment`
+搜索为 **0** 条，`native_strings_browse` 只有 **2** 条字符串
+（`ELECTRON_RUN_AS_NODE` @ 0x1000007C4、`/dev/null` @ 0x1000007D9）。
+因此业务数值仍按 `app.asar` 的渲染/主进程 bundle 标地址。
+
+为确认记录不是旧解包的残留，本轮把 `app.asar` 里的原始文件按 ASAR 头单独
+取出来重新量了字节（不整包解压）：`f` @ 115,752 的最后一段确为
+`t>=500?{red…}:{blue…}`；短名表 @ 110,612 的 17 项与 §2.2 完全一致；
+`M=Number("4523")` @ 143,534；`/m1/`、`/m2/` 模板 @ 603,051/603,160；
+`getExampleValueAndSummary` @ 47,001、`processSingleResponse` @ 56,910、
+`isNaN(Number(t))?200:Number(t)` @ 57,329、`substring(0,100)` @ 57,573、
+`handleResponses` @ 60,087、`handleRequestBody` @ 53,652、
+`handleOASExamples` @ 55,500、`a.slice(0,100)`（请求体 OAS key）@ 56,626
+均逐字节命中。
+
+### 1.1.1 本轮（2026-12-18）重新逐个函数反编译
+
+本轮不从旧记录转抄，重新用 `core_target_open` 打开同一 SHA-256
+`4fe2b060…54faa`、69,200 字节的主程序，然后：
+
+1. `native_functions_list`：仍是 **10** 个函数（entry 0x1000005A8、sub_100000608
+   0x100000608、7 个导入桩、`__mh_execute_header` 0x100000000）；entry 24 条指令、
+   sub_100000608 63 条指令，其余每个桩 3 条。
+2. `native_strings_find`：对 `status`、`mock`、`setting`、`message`、`example`、
+   `port`、`response`、`apifox` 逐一搜索，全部 **0** 条；`native_strings_browse`
+   全文件仍只有 **2** 条（`ELECTRON_RUN_AS_NODE` @ 0x1000007C4、`/dev/null` @
+   0x1000007D9）。主程序没有接口、状态、示例或 Mock 业务字符串。
+3. `native_function_pseudocode`：上列 10 个地址逐个调用并等齐结果。entry 的伪 C
+   重新给出 `sub_100000608()` → `IsRunAsNodeEnabled()`；非 0 时
+   `getenv("ELECTRON_RUN_AS_NODE")`，空指针或首字节 0 走 `ElectronMain`，否则走
+   `ElectronInitializeICUandStartNode`。sub_100000608 的伪 C 重新给出
+   `fstat(0)`/`(1)`/`(2)`，返回 -1 且 `errno == 9` 时
+   `freopen("/dev/null", mode, stream)`，模式字节分别是 `data_1000007e3`（r）与
+   `data_1000007e5`（w）。其余 7 个是 12 字节的 tail-call 导入桩。这一轮仍是
+   内置 lifter 的输出（返回里明确写 Ghidra 未安装），没有冒充 Ghidra。
+
+本轮又用 `native_bytes_find` 按原始文件偏移复核了渲染进程和主进程 bundle 的
+关键地址，全部命中：短名表 @ **110,612**（`Moved Permanently` @ 110,660）；
+状态颜色函数最后分支 `>=500` @ **116,057**（函数 `f` @ 115,752）；
+`isNaN(Number(` @ **57,336**、`substring(0,100)` @ **57,573**；
+`handleRequestBody` @ **53,652**；`Number("4523")` @ **143,536**（`M=` 表达式
+@ 143,534）；idMode 的 `/m2/` 字面量 @ **603,058 / 603,167**（模板从 603,051 /
+603,160 开始）；`ResponseId` @ **5,979**（79800 里由 `${A3}ResponseId` 拼出，
+不是字面量）。这些值与 §1.2、§2 的规则逐条一致。
+
+据此发现并修正了一处旧记录：`mechanics.json` 的 “Mock URL id mode” 仍写着
+`/idMode/<api.id>`，与同文件的 “Mock id-mode base”（`/m2/…`）矛盾。原版
+`d` @ **44,290** 的 else 分支只拼接 idMode base 和 `/<api.id>`，没有
+`/idMode` 或 `/mock` 这两个前缀；`/m2/` 的两个字面量就在上面量的字节处。
+重建版里对应的 `mock_url_by_id`（返回 `/mock/<id>`）和 Mock 服务的 `/mock/`
+路由都是早期自己发明的，本轮一并删除，见 §3.3。
+
 ### 1.2 业务函数（渲染进程 bundle）
 
 以下偏移都按 `app.asar` 里解出的原始字节重新量过（文件开头的 `-*/` 也算在内；
@@ -100,6 +159,9 @@ dist/main/main.js → dist/renderer/*.js`；状态码、颜色、短名、Mock �
 | 示例取值与 summary | `dist/renderer/92801.9aa60961.async.js` | 364035 | `getExampleValueAndSummary` 方法 @ **47,001**；`processSingleResponse` 方法 @ **56,910** |
 | 示例展示名 | 同上 | 364035 | `"".concat(d||n)` @ **57,557**，`substring(0,100)` @ **57,573**（另见 58,627、59,239） |
 | 响应导入（每个状态键） | 同上 | 364035 | `handleResponses` @ **60,087**（`Object.keys(e).forEach` @ 60,163，不筛 `default`）；`processSingleResponse` @ **56,898**；`isNaN(Number(t))?200:Number(t)` @ **57,329** |
+| 附加响应扩展键 | 同上 | 364035 | `expendResponsesKey` @ **144,028** 生成 `x-apifox-additional-responses`（字面量 @ **144,065**）；数组项按 `statusCode` 再走 `processSingleResponse` |
+| Swagger 2 转换调用点 | 同上 | 364035 | 识别 `swagger:"2.0"` 后调 `p.convertObj(o,{appNameLower:…,warnOnly:!0,patch:!0})` @ **161,347** |
+| Swagger 2 → OpenAPI 3 转换 | `dist/renderer/77396.0094ec4c.async.js` | 203935 | `convertObj` @ **28,073**；`formData` 分支 @ **9,134**；默认 `application/x-www-form-urlencoded` @ **9,177**；`consumes` 含 multipart @ **9,229**；无 `consumes` 且有文件参数 → multipart @ **9,333 / 9,393** |
 | Mock 表格逐状态行 | `dist/renderer/79800.a2ab59eb.async.js` | 450620 | `${A3}ResponseId` @ **5,971**；默认行 @ **7,015**；来源列 @ **7,075** |
 | Mock 地址拼接 | 同上 | 502594 | 模块 @ **44,035**；`function d`（导出 `M`）@ **44,290** |
 | 常量（apifox / 4523） | `dist/renderer/index.0bd97205c9f6a349.js` | 169508 | `A="apifox"` @ **143,278**，`M=Number("4523")` @ **143,534** |
@@ -195,11 +257,15 @@ Number(code) >= 200 && < 300 -> green
 - JavaScript 对象的整数键按数值升序枚举，所以 `"200", "202", "400", "409", "423"`
   自然按数值排列；`"default"` 在文档页不生成标签。
 - 只有一个状态时也照常显示。
-- 导入到项目时走的是另一条路：`handleResponses` @ **60,087** 遍历**所有**键
-  （只排除 `x-apifox` 的响应扩展键），`processSingleResponse` @ **56,898**
+- 导入到项目时走的是另一条路：`handleResponses` @ **60,087** 遍历**所有**键，
+  但明确跳过 `x-apifox-additional-responses`（`expendResponsesKey` @ **144,028**
+  由 `"x-" + "apifox" + "-additional-responses"` 生成）；该键是一个数组，数组里
+  每个对象按自己的 `statusCode` 再走一遍 `processSingleResponse`。除此之外的键
+  （只排除这一个扩展键）由 `processSingleResponse` @ **56,898**
   把非数字键写成 `code: isNaN(Number(t)) ? 200 : Number(t)` @ **57,329**。
-  所以 `default`、`2XX` 这类键会变成一条 **200** 响应，而不是被丢掉；之后按
-  `code` 升序稳定排序（`a.sort(function(e,t){"code"in …` @ 60,517）。
+  所以 `default`、`2XX` 这类键会变成一条 **200** 响应，而不是被丢掉；附加数组里
+  的 423/202 则保留自己的状态码。之后按 `code` 升序稳定排序
+  （`a.sort(function(e,t){"code"in …` @ 60,517）。
 - 重建版的 `ResponseDefinition.status` 是 `u16`，本轮按导入路径把非数字键
   映射成 200（§3.4），因此 `default` 现在会作为 200 响应保留下来。
 
@@ -288,7 +354,7 @@ Number(code) >= 200 && < 300 -> green
 `{...oasExtensions, summary, description, value}` 的顺序一致。
 
 版本差异：旧版表单给 `name` 加了 `required`，新版 `q` 没有；重建版为了少一次
-输入，名称为空时自动用「示例 N」。这一点在 §3.5 记为已知差异。
+输入，名称为空时自动用「示例 N」。这一点在 §3.6 记为已知差异。
 
 ### 2.5 状态详情（`ep`）
 
@@ -360,7 +426,7 @@ if (h) p += `?${h}`;
    云端/自托管 Mock 只替换 base URL，路径规则相同。
 
 注意：`apifoxResponseId` 的值是响应在数据库里的 **id**，不是状态码。重建版没有
-持久响应 id，用状态码代替（同一接口内状态码唯一，见 §3.5）。
+持久响应 id，用状态码代替（同一接口内状态码唯一，见 §3.6）。
 
 ### 2.9 顶部环境切换器的回显（reference/picture-2.jpg）
 
@@ -389,6 +455,97 @@ if (h) p += `?${h}`;
    `RUSTAPI_PREVIEW=envswitched` 会在启动约 0.9 s 后切到下一个环境，截图可复核
    （`shots/env-switched-before-fix.png` 仍是「测试环境」，
    `shots/env-switched-after-fix.png` 已变成「开发环境」）。
+
+### 2.10 请求体：form-data 与 urlencoded（`handleRequestBody` / `schemaToBodyParameter`）
+
+原版把一个操作的 `requestBody.content` 交给 `handleRequestBody`（模块 364035 @
+**53,652**）决定请求体类型；内容键按媒体类型归类，而不是一律当 JSON：
+
+| 内容键 | 原版类型 | 处理函数/位置 |
+| --- | --- | --- |
+| `multipart/form-data` | `FormData` | 分支 @ **54,528**，`schemaToBodyParameter(..., "form-data", ...)` @ **51,497** |
+| `application/x-www-form-urlencoded` | `XWwwFormUrlencoded` | 分支 @ **54,813**，`schemaToBodyParameter(..., "", ...)` |
+| `application/json` / `application/xml` / `application/x-msgpack` | `Json` / `Xml` / `MsgPack` | `p.contentType` 映射 @ 54,9xx |
+| 没有 `content` 或只有 `raw` | `None` / `Raw` | @ 53,8xx |
+
+`schemaToBodyParameter` 逐条读取 `schema.properties`（`$ref` 先解析）：
+
+- **文件字段**：只有表单（`l === "form-data"`）且属性带 `format: "binary"` 时，
+  类型才取 `File`。判断在 **52,106**（`"form-data"===l`）、**52,123**（`"format"in c`）、
+  **52,138**（`"binary"===c.format`）、**52,159**（`s.hG.File`）。`type: "file"`
+  是 Swagger 2 的写法，重建成同样处理。
+- **对象/其他类型**：`$ref` 指向的对象取 `Object`；否则属性自己的 `type` 若在类型
+  枚举里就照用（`Integer` / `Number` / `Boolean` / `Array` / `String` / `Object`）。
+- **必填**：`required` 取顶层 `schema.required.includes(name)`（**52,847**），
+  不是“有没有值”。
+- **示例值**：依次取属性 `examples[0]`（**52,339**）、`example`（**52,418**）、
+  `default`（**52,464**）；标量转成字符串，数组/对象保留结构化示例；都没有就
+  留空。文件字段没有示例时也是空，等待用户点“选择文件”。
+
+这与“formData 参数解析错误”的现象直接对应：旧导入器把 `multipart/form-data`
+落进 `request_body_example`，用 JSON 采样生成 `{"file":"string"}` 并设成 JSON
+请求体，文件字段因此既没有文件类型也没有选择器。重建版现在把该内容键导入为
+`BodyMode::Multipart`，属性 `file` 成为类型 `file` 的行，`userId` 仍是 query 参数。
+
+**Swagger 2 的 formData 先经过转换器。** 原版不是直接读 `in: formData`：识别到
+`swagger: "2.0"` 后，`92801` 的转换函数在 **161,347** 调
+`p.convertObj(o,{appNameLower:…,warnOnly:!0,patch:!0})`，实现是
+`77396.0094ec4c.async.js` 的模块 **203935**（`convertObj` @ **28,073**）。它的
+`formData` 分支 @ **9,134** 这样选媒体类型：
+
+1. 先取 `application/x-www-form-urlencoded`（@ **9,177**）；
+2. 操作的 `consumes` 含 `multipart/form-data` 时改取 multipart（@ **9,229**）；
+3. 否则只有“完全没有 `consumes`，且同一操作里有 `type: file` 或
+   `type: string` + `format: binary` 参数”才改取 multipart
+   （参数判断 @ **9,333**，`consumes` 判断 @ **9,393**）。
+
+转换器把 `type: file` 写成 `type: string` + `format: binary`（@ **10,447** 的
+`("file"===a||"file"===e["x-s2o-originalType"])` 分支）；之后 `92801` 只对
+`form-data` 内容键把 `binary` 标成 File（@ **52,138 / 52,159**）。因此
+“有文件但 `consumes` 写了 `application/json`”在原版里仍落到 urlencoded，文件行
+按普通文本处理；重建版按同一顺序判断，不再一律当 multipart（§3.4、§4 的新测试）。
+
+
+
+### 2.11 请求体示例：`examples` 映射与“示例”标签（`handleRequestBody` / `handleOASExamples`）
+
+原版把请求体里的示例分成两条路：媒体类型带 `examples` 映射时，**只**走
+`handleOASExamples`（@ **55,500**）；没有映射时才走 `getRequestBodyExample`
+（@ **53,317**），读 `media.example || media.default`、再退回 `schema.$ref` 的
+示例。分支判断在 `if(D(I))` @ **55,342**，`I=k.examples` 在此前 @ **55,283**；
+有映射时 `media.example` 被忽略。
+
+`handleOASExamples` 的逐项规则（模块 364035，`92801.9aa60961.async.js`）：
+
+| 规则 | 值 | 字节地址 |
+| --- | --- | --- |
+| 遍历 | `Object.entries(examples)`，保持文档顺序 | **56,078** |
+| 先解析 | `resolveExample` 解析 `$ref`，取 `value/summary/description` | — |
+| 标签名 | `(summary || 映射键).slice(0, 100)`，按 UTF-16 单位截断 | **56,611** |
+| OAS key | 映射键本身，同样 `slice(0, 100)` | **56,626** |
+| 描述 | 示例对象的 `description` | — |
+| OAS 扩展 | 去掉 `value/summary/description` 后剩下的键，`JSON.stringify(..., null, 4)`；再并入 `{mediaType}` | **56,651** |
+| 存法 | `requestBody.examples` 为数组；`type` 为 JSON/XML/msgpack 等 | **55,583** |
+| 发送值 | 用例数据取 `examples[0].value`（打开的第一组） | **55,670** |
+
+注意这里与响应示例不同：响应示例在 `processSingleResponse` 里写的是
+`oasKey:n`（**57,618**，完整映射键，**不截断**），而请求体示例写的是
+`oasKey:y`，`y` 是 `a.slice(0,100)`（**56,626**）。重建版的响应路径保留完整
+键，请求体路径按 UTF-16 单位截到 100，两者分别由
+`collect_media_examples` 与 `collect_request_body_examples` 实现。
+
+参数（query/header/…）自己的示例顺序由 `getRequestBodyExample` 里的
+`getExampleValueAndSummary(e, t.example || t.default, t.examples)` 给出
+（`t.example||t.default` @ **53,403**）：先 `example`，再 `default`，然后
+`examples` 映射的第一项；重建版按同一顺序补上了参数级 `examples`。
+
+示例标签的界面值来自共享的 `RequestExampleTabs` 组件
+（`59065.5fd5e038.async.js`）：只有一组时标题用 `api.label.example`，多组时用
+`api.label.examples`，两者在中文语言包里都是 **“示例”**（@ **178,875**，组件
+@ **6,103 / 6,276**）；标签间距 **2px**（@ **5,963**）；示例体预览最高
+**400px**（@ **6,561**）；示例值为空时显示 **“内容为空”**（@ **6,694**）。
+`examples` 映射的键就是导出时的字段名，所以重建版保留 `oas_key` 并在导出时
+写回（§3.4）。
 
 ## 3. 重建版据此做的改动
 
@@ -436,6 +593,10 @@ if (h) p += `?${h}`;
   - `{id}` 等 path 模板替换成 `1`，因此模板化接口的 Mock 地址可以直接打开；
   - 不以 `/` 开头的 path 走 `/m2/<module-id>/<api.id>`（`d` @ 44,290 的 else
     分支 + `index` 的 idMode base @ 603,111），Mock 服务按接口 id 命中这条路由。
+    本轮删除了早期自己发明的 `mock_url_by_id`（返回 `/mock/<id>`）和 Mock 服务的
+    `/mock/` 路由：原版只有 `/m1/`（path mode）和 `/m2/`（id mode）两种地址，
+    `d` 的 else 分支不会再产生第三种前缀。两个旧测试也改为请求 `/m2/m/7` 和
+    `/m2/<module-id>/<api.id>`，不再把 `/mock/` 当作原版行为。
 - 新增 `mock::path_conflict` + `mock_url_with_conflict`：同一 workspace 内若有
   另一个接口的 **method + path** 与当前接口相同（对应原版 `hasPathConflict` +
   `methodAndPath` identity），地址先加 `?apifoxApiId=<api.id>`，再按原版顺序把
@@ -449,9 +610,22 @@ if (h) p += `?${h}`;
 
 ### 3.4 导入（`src/importer.rs`）
 
+- `requestBody.content` 先按媒体类型分流（§2.10）：`multipart/form-data` 进
+  `BodyMode::Multipart`、`application/x-www-form-urlencoded` 进
+  `BodyMode::FormUrlEncoded`，其余仍走 JSON/原始示例。表单行逐条读
+  `schema.properties`，`format: binary` / `type: file` 成类型 **file** 的行，
+  顶层 `required` 落到行的必填，示例按 `examples[0]` → `example` → `default`
+  取值，没有就留空。Swagger 2 的 `in: formData` 参数（`type: file` 或
+  `type: array` + `items`）走同一套行构造；媒体类型按 §2.10 的转换器顺序决定
+  （默认 urlencoded，`consumes` 含 multipart 或“无 consumes 且有文件参数”才
+  multipart），不再默认 multipart。
 - 导入所有状态键：数字键保留原值，`default`、`2XX` 等非数字键按原版
   `processSingleResponse` 的 `isNaN(Number(t)) ? 200 : Number(t)` @ 57,329
   写成 **200**，不再跳过（§2.3）。
+- `x-apifox-additional-responses` 不再被当成一个非数字键（否则会多出一条空的
+  200）。`handleResponses` @ 60,087 先跳过这个键，再把数组里每个对象的
+  `statusCode`（数字或数字字符串）作为状态码导入，数组项本身作为响应对象；
+  这与原版「先普通键、再附加数组、最后按 code 稳定排序」的顺序一致。
 - 状态按数值升序稳定排序，第一个 2xx 作为默认 Mock/断言状态。
 - 响应示例的展示名称取示例对象的 `summary`；没有 `summary`（或为空）时回退到
   `examples` 映射的键名，并截断到 **100** 个字符。原版渲染进程 bundle
@@ -471,13 +645,54 @@ if (h) p += `?${h}`;
   `oasExtensions` 文本），存成 JSON 字符串；导出时先展开扩展，再写
   `summary` / `description` / `value`，因此扩展不会覆盖这三个字段
   （`local-server-impl.js` `convertResponses` @ 55,987）。
+- 请求体也保留命名示例：`examples` 映射存在时逐个建 `ResponseExample`
+  （名称取 `summary`、回退映射键并截 UTF-16 100；`oas_key` 是映射键，按
+  `a.slice(0,100)` @ 56,626 同样截到 **100** 个 UTF-16 单位；响应示例的
+  `oasKey` 不截断。`description` 与 `x-` 扩展一并保存），`body_examples` 的
+  第一项同时成为 `body`，因此打开接口就能看到第一组示例，调试发送的也是它。
+  媒体类型带 `example`/`default` 而没有映射时，只作为普通 Body（无标签），
+  与原版存 `example` 而不是单元素数组一致。参数自己的 `examples`
+  映射取第一项填“示例值”，顺序是 `example` → `default` → `examples` → schema。
+  编辑 Body 时当前示例同步改写；切换“示例”标签先把编辑写回旧示例，再载入新
+  示例，不会丢改动；导出时 `examples` 映射写回 `summary/description/value`，
+  键用 `oas_key`（§2.11）。
 - 导出示例键按 `oas_key` → 示例名 → `example-N` 回退；只有一个示例且没有
   OAS key 时用 `example` 简写。原版 `convertResponses` 在没有 key 时直接用
   `String(序号)`，没有“示例名”这一级；重建版保留名称回退，是为了让人手写的
-  示例在文件里仍然可读，这是有意差异（§3.5）。
+  示例在文件里仍然可读，这是有意差异（§3.6）。
 
-### 3.5 已知差异与限制
+### 3.5 入参示例的可见性（本轮修复）
 
+Hermes 的 `/v1/responses` 文档在 `requestBody.content.application/json` 下带
+**14** 个 `examples` 映射项。导入本身是正确的：落盘后的 `body_examples` 为 14 项，
+名称取 `summary`（§2.11 的 `handleOASExamples` @ 55,500），第一项同时成为 `body`。
+用户仍反馈“没有解析入参示例”，复查界面后确认是两个**显示**问题：
+
+- 编辑页的“示例”条原来是单行 `flex_row`，外层没有滚动或换行。14 个标签
+  （每个约 150–380px）总宽超过正文区，窗口只能看到前 6 个，后面的示例没有
+  入口。原版 `RequestExampleTabs`（`59065.5fd5e038.async.js` @ 6,103 / 6,276）
+  是独立标签组件，间距 2px（@ 5,963），不会把标签裁掉。重建版改成
+  `flex_row().flex_wrap()`，并在左侧显示“示例 1/14”；示例描述（Hermes 的
+  `description` 是一整段 curl）移到标签下方，限定 2 行，避免挤占标签宽度。
+- 文档页的“请求体”只渲染 `api.body`，没有渲染 `body_examples`，所以导入 14 组
+  后文档里只看得到第一组。现在文档页的 JSON 请求体上方复用同一个示例条，
+  点标签切换 `select_body_example`，JSON 随选中项更新；请求体为空但有示例时
+  显示原版文案“内容为空”。
+- 导入预览的接口行新增“N 组入参示例”，导入完成后落在有内容的标签页
+  （有请求体 → Body，有请求头 → Headers，否则 Params），避免落在空的
+  Params 页让人以为没解析。
+
+这不是新的数据规则：示例数量、名称、OAS key、第一项成为 Body、发送取当前示例，
+全部沿用 §2.11；本轮只补齐了标签的换行、文档页入口和导入后的落点。
+
+### 3.6 已知差异与限制
+
+- 原版 `schemaToBodyParameter` 只遍历顶层属性：嵌套 `object` 属性是一行
+  `Object`，示例值放该行；重建版的模型支持 `children`，所以导入时把嵌套属性
+  展开成子行（对象按字段名、数组按元素）。发送时两种表示都会序列化成同一个
+  JSON 值，编辑体验不同。Swagger 2 的 `formData` 媒体类型这一轮已按原版
+  `swagger2openapi`（`77396` 模块 203935 @ **9,134–9,393**）逐字核对并改写，
+  §2.10 的三个分支都有字节地址；它不再是推断值。
 - 原版响应有数据库 id；重建版的 `ResponseDefinition` 没有持久 id，逐状态 Mock
   用**状态码**作为 `apifoxResponseId` 的值（同一接口内状态码唯一）。语义一致，
   值不同。
@@ -502,17 +717,78 @@ if (h) p += `?${h}`;
   都会保存，因此文案改成“确定删除这组示例？删除后无法恢复。”，不要求再点保存。
 - 旧版表单要求名称必填，新版没有；重建版在名称为空时自动用「示例 N」，不阻断
   保存。这是重建版的便利处理，不是原版规则。
+- 请求体的“示例”标签可以切换和直接编辑，但没有原版卡片右上角的“修改示例/
+  删除示例”弹框和“+ 添加示例”按钮：示例来自 OpenAPI 的 `examples` 映射，切换
+  后直接改 JSON 即可，新增/删除请改导入文件。响应示例仍有完整的弹框、确认删除
+  与 OAS key 校验（§2.7、§2.8）。
+- 原版“示例”标签只展示只读 JSON（编辑走弹框）；重建版把选中的示例直接放进
+  可编辑 Body 区，输入即写回该示例。这是为纯 Rust 单窗口工作流做的有意简化，
+  数据仍按 `examples[0..n]` 保存并原样导出。
+
+### 3.7 启动时的 stdio 保护（`src/main.rs`）
+
+原版 `entry` @ **0x1000005A8** 的第一件事是调用 `sub_100000608` @
+**0x100000608**：对 fd 0/1/2 依次 `fstat`，返回 `-1` 且 `errno == 9`
+（`EBADF`）时把该流重开到 `/dev/null`，stdin 用 `r`、stdout/stderr 用 `w`。
+macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的状态。重建版在
+`main()` 的第一行调用 `guard_closed_stdio()`，按同一规则逐个 `fstat`；`EBADF`
+时 `open("/dev/null")` 后 `dup2` 到原 fd（stdin 只读、stdout/stderr 只写）。
+原版用 `freopen` 操作 `__stdinp/__stdoutp/__stderrp`，重定向同一批描述符与它
+等价，且不需要访问 C 的 `FILE *`。这没有改动任何业务数值；正常从终端启动时
+`fstat` 成功，行为与之前一致。
 
 ## 4. 验证
 
-- `cargo build`：通过。
-- `cargo test`：**115** 项库测试 + 2 项集成测试通过。本轮新增/更新：
-  `status_tone_keeps_five_hundred_and_up_red`（§2.1 的 `>= 500` 无上限）、
-  `openapi_default_and_range_status_keys_become_200` 与
+- 截图核对：用保存了 Hermes 14 组示例的工作区**副本**运行 `--screenshot`，
+  OCR 确认编辑页和文档页都出现“示例 1/14”以及全部 14 个标签（换行成 3 行），
+  导入预览的接口行显示“14 组入参示例”。副本与截图含用户接口数据，核对后已删除。
+- 原生主程序复核：`core_target_open` 重开同一 SHA-256 的
+  `/Applications/Apifox.app/Contents/MacOS/Apifox`；`native_functions_list` 仍是
+  10 个函数，`native_strings_find` 对 `apifox|http|port|mock|status|setting|message|response|example|project|environment`
+  全部 0 条，`native_function_pseudocode` 对 10 个地址逐个返回（entry 与
+  sub_100000608 的具体分支见 §1.1）。结论与旧记录一致：业务数值在 `app.asar`
+  的 bundle 里。
+- `cargo build`：通过（本轮新增 `src/main.rs` 的 `guard_closed_stdio`，见 §3.7）。
+- stdio 保护实测：`sh -c 'exec 0<&- 1>&- 2>&-; ./target/debug/apifox-studio
+  --screenshot /tmp/stdio-guard.png'` 退出码 0，PNG 正常生成（485,487 字节），
+  说明三个描述符关闭时启动不会因写入而失败。
+- `cargo test`：**133** 项库测试 + 3 项集成测试通过。本轮新增/更新：
+  `openapi_request_body_keeps_every_named_example`（§2.11：给定文档的三组请求体
+  示例按 summary 命名、映射键成为 OAS key、第一组成 body，参数 `examples` 的
+  第一项进示例值列，200/400 的响应示例各自保留）、
+  `request_body_examples_with_the_same_value_keep_both_tabs`（同值不同键仍是两个
+  标签）、`request_body_examples_are_written_to_the_media_examples_map`（导出写回
+  `examples` 映射并往返导入）、`switching_request_body_examples_keeps_each_edit`
+  与 `switching_examples_without_any_is_a_no_op`（切标签先保存旧示例、再载入新示例，
+  越界选择收敛到最后一组）。原有测试：
+  `openapi_multipart_binary_becomes_a_file_form_row`（§2.10：给定文档导入为
+  form-data，`file` 行类型为 file、说明与必填正确）、
+  `openapi_multipart_mixes_text_and_file_rows`（文本/文件/对象混合、`examples[0]`
+  优先于 `example`、`multipart/form-data; boundary=…` 也识别）、
+  `openapi_urlencoded_body_becomes_form_rows`（urlencoded 走表单行，`format: binary`
+  不变成 file）、`swagger2_formdata_file_parameter_becomes_a_file_row`（Swagger 2
+  `in: formData` + `type: file` + `consumes: multipart/form-data`）、
+  `swagger2_formdata_without_consumes_and_without_file_is_urlencoded`（无
+  `consumes`、无文件 → urlencoded，对应转换器默认分支）、
+  `swagger2_formdata_without_consumes_but_with_file_is_multipart`（无 `consumes`
+  但有文件 → multipart，对应转换器的例外分支）、
+  `swagger2_formdata_with_non_multipart_consumes_stays_urlencoded`（`consumes`
+  只有 JSON 时仍 urlencoded，文件按文本行处理），以及
+  `tests/multipart_upload_live.rs`：真正起一个本地 HTTP 服务，把选中文件的字节
+  作为 `file` part 发出去并检查服务端收到的 multipart 正文与文件名。
+  `apifox_additional_responses_are_imported_not_mistaken_for_200`（§2.3 的
+  `x-apifox-additional-responses` 按键跳过、数组项按 `statusCode` 导入，200/202/423
+  三条响应顺序正确）、`status_tone_keeps_five_hundred_and_up_red`（§2.1 的
+  `>= 500` 无上限）、`openapi_default_and_range_status_keys_become_200` 与
   `default_and_range_status_keys_become_200_responses`（§2.3 的非数字键 → 200）、
   `a_relative_path_uses_the_id_mode_address` 改为 `/m2/m/7`，并新增
   `the_id_mode_address_is_served_by_interface_id` 真正启动 Mock 服务请求
   `/m2/m/7`。原有的 4 空格保存/自动生成、OAS key 唯一性、逐状态 Mock 测试继续通过。
+- 本轮重新反编译并复核了 §1.1.1 的 10 个原生函数和 6 组 bundle 字节地址；据此把
+  `serves_mock_responses_by_path_and_id` 与 `workspace_links_return_generated_json`
+  改为请求原版的 `/m2/...` 地址，删除了 `mock_url_by_id` 和 Mock 服务的 `/mock/`
+  路由（原版没有这两个前缀）。`mock_mechanics_live` 仍按 `/m2/` 与
+  `?apifoxResponseId=423` 实测通过。
 - 三张预览截图重新生成：`shots/final-edit-2.png`（42px 状态/示例卡片）、
   `shots/final-modal3.png`（720px 弹框）、`shots/response-docs-2.png`；
   OCR 读到的弹框标题、字段、说明位置与 §2.7 一致。
@@ -523,5 +799,11 @@ if (h) p += `?${h}`;
 - `tests/mock_mechanics_live.rs`：真正启动 `MockServer`，用 §2.6 生成的地址
   发请求，观察到默认地址返回 200、`?verbose=true&apifoxResponseId=423` 返回
   423 且带 `Retry-After: 1`；这是运行时测量，不只是源码字面值。
-- `rebuild_check`：构建、截图通过；mechanics 仍标记为“行为未逐项测量”，
-  运行时的 `mock_mechanics_live` 已补上 Mock 这一组。
+- `rebuild_check`（本轮）：构建、截图通过；`mechanics.json` **66** 条全部有来源、
+  **0** 条 estimated（Swagger 2 这条本轮按转换器字节补上）。仍标记“行为未逐项
+  测量”：源码字面值或自测不能证明构建逐项采用，运行时的
+  `mock_mechanics_live` 已覆盖 Mock 这一组，其余行为尚未逐项测量。
+- 本轮截图：`shots/bodyexamples.png`（3014×1974，2×，`RUSTAPI_PREVIEW=bodyexamples`）
+  在同一请求体面板里 OCR 到“请求体 / 示例 / 重命名文件 / 重命名文件夹 /
+  禁止重命名 SKILL.md / 第一组 JSON”；`shots/round-mechanics.png` 仍是默认文档页
+  的回归截图。换新构建后仍能启动、绘制并写出文件，截图模式可用。

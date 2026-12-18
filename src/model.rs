@@ -662,6 +662,15 @@ pub struct ApiDef {
     /// each with its own type.
     #[serde(default)]
     pub body_rows: Vec<KvRow>,
+    /// Named bodies imported from an OpenAPI media type's `examples` map,
+    /// shown as the “示例” tabs above the body editor. The selected entry is
+    /// the one the editor shows and a send uses; older interfaces have none.
+    #[serde(default)]
+    pub body_examples: Vec<ResponseExample>,
+    /// Which request-body example the editor has open. Persisted so reopening
+    /// the page keeps the selected sample.
+    #[serde(default)]
+    pub selected_body_example: usize,
     #[serde(default)]
     pub auth: Auth,
     #[serde(default)]
@@ -715,6 +724,32 @@ fn default_mock_status() -> u16 {
 }
 
 impl ApiDef {
+    /// Switch the open request-body example, first saving whatever is in the
+    /// editor into the example that was open. The original keeps one value
+    /// per examples-map entry, so switching tabs must not drop an edit.
+    pub fn select_body_example(&mut self, index: usize) {
+        if self.body_examples.is_empty() {
+            return;
+        }
+        let index = index.min(self.body_examples.len() - 1);
+        if let Some(current) = self.body_examples.get_mut(self.selected_body_example) {
+            current.body = self.body.clone();
+        }
+        if let Some(next) = self.body_examples.get(index) {
+            self.body = next.body.clone();
+        }
+        self.selected_body_example = index;
+    }
+
+    /// Replace the request body and keep the open example in step, so the
+    /// “示例” tab that is highlighted always shows what the editor holds.
+    pub fn set_body_text(&mut self, body: &str) {
+        self.body = body.to_string();
+        if let Some(example) = self.body_examples.get_mut(self.selected_body_example) {
+            example.body = self.body.clone();
+        }
+    }
+
     pub fn empty(id: Id, folder: Id, name: &str) -> Self {
         Self {
             id,
@@ -733,6 +768,8 @@ impl ApiDef {
             body_mode: BodyMode::None,
             body: String::new(),
             body_rows: Vec::new(),
+            body_examples: Vec::new(),
+            selected_body_example: 0,
             auth: Auth::default(),
             tests: vec![Assertion::new(AssertKind::StatusEquals, "", "200")],
             cases: Vec::new(),
@@ -2798,6 +2835,42 @@ mod tests {
         assert!(!params.iter().any(|row| row.is_blank()));
         assert_eq!(params.len(), 1);
         assert_eq!(params[0].key, "id");
+    }
+
+    #[test]
+    fn switching_request_body_examples_keeps_each_edit() {
+        let mut api = ApiDef::empty(1, 1, "rename");
+        api.body_examples = vec![
+            ResponseExample::new("重命名文件", "{\"from\":\"a\",\"to\":\"b\"}"),
+            ResponseExample::new("重命名文件夹", "{\"from\":\"refs\",\"to\":\"docs\"}"),
+        ];
+        api.body = api.body_examples[0].body.clone();
+        api.set_body_text("{\"from\":\"a\",\"to\":\"c\"}");
+        assert_eq!(api.body_examples[0].body, "{\"from\":\"a\",\"to\":\"c\"}");
+        api.select_body_example(1);
+        assert_eq!(api.selected_body_example, 1);
+        assert_eq!(api.body, api.body_examples[1].body);
+        assert_eq!(
+            api.body_examples[0].body, "{\"from\":\"a\",\"to\":\"c\"}",
+            "the first example keeps the edit"
+        );
+        api.set_body_text("{\"from\":\"refs\",\"to\":\"archive\"}");
+        assert_eq!(
+            api.body_examples[1].body,
+            "{\"from\":\"refs\",\"to\":\"archive\"}"
+        );
+        // Out-of-range selection clamps to the last existing example.
+        api.select_body_example(99);
+        assert_eq!(api.selected_body_example, 1);
+    }
+
+    #[test]
+    fn switching_examples_without_any_is_a_no_op() {
+        let mut api = ApiDef::empty(1, 1, "plain");
+        api.set_body_text("{\"a\":1}");
+        api.select_body_example(3);
+        assert_eq!(api.body, "{\"a\":1}");
+        assert!(api.body_examples.is_empty());
     }
 
     #[test]

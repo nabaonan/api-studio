@@ -366,10 +366,6 @@ fn normalize_path(path: &str) -> String {
 fn route_score(route: &MockRoute, method: &str, actual: &str) -> Option<i32> {
     let same_method = route.method.eq_ignore_ascii_case(method);
     let bonus = i32::from(route.saved_rank) * 5;
-    let id_path = format!("/mock/{}", route.api_id);
-    if actual == id_path || actual == format!("{id_path}/") {
-        return Some(120 + bonus);
-    }
     // The id-mode address is `/m2/<module-id>/<api-id>`: the interface is
     // chosen by its id, not by its path. The original calls this base
     // `idMode` (`index.0bd97205c9f6a349.js` @ 603,111).
@@ -1051,11 +1047,6 @@ pub fn mock_url_for_status(
     join_url(base, &parts)
 }
 
-/// The stable id address, handy when two interfaces share a path.
-pub fn mock_url_by_id(port: u16, api_id: u64) -> String {
-    format!("http://127.0.0.1:{}/mock/{}", port, api_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,7 +1073,7 @@ mod tests {
             0,
             vec![MockRoute {
                 api_id: 7,
-                mock_id: String::new(),
+                mock_id: "m".to_string(),
                 name: "用户详情".to_string(),
                 method: "GET".to_string(),
                 path: "/users/{id}".to_string(),
@@ -1099,7 +1090,7 @@ mod tests {
         let resp = reqwest::blocking::get(format!("{base}/users/7")).unwrap();
         assert_eq!(resp.status().as_u16(), 201);
         assert!(resp.text().unwrap().contains("\"ok\":true"));
-        let resp = reqwest::blocking::get(format!("{base}/mock/7")).unwrap();
+        let resp = reqwest::blocking::get(format!("{base}/m2/m/7")).unwrap();
         assert_eq!(resp.status().as_u16(), 201);
         assert!(resp.text().unwrap().contains("\"ok\":true"));
         assert_eq!(server.hits().len(), 2);
@@ -1257,7 +1248,11 @@ mod tests {
         let resp = reqwest::blocking::Client::new()
             .request(
                 reqwest::Method::from_bytes(generated.method.as_bytes()).unwrap(),
-                format!("{base}/mock/{}", generated.id),
+                format!(
+                    "{base}/m2/{}/{}",
+                    ws.api_mock_id(&generated),
+                    generated.id
+                ),
             )
             .send()
             .unwrap();
@@ -1326,7 +1321,6 @@ mod tests {
             mock_url_for_status(3666, &api, "7573896-7311617-8920703", None, 423, 5),
             "http://127.0.0.1:3666/m1/7573896-7311617-8920703/users?apifoxResponseId=423"
         );
-        assert_eq!(mock_url_by_id(3666, 7), "http://127.0.0.1:3666/mock/7");
     }
 
     #[test]

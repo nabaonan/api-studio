@@ -104,8 +104,8 @@
     {
       "name": "imported response keys",
       "group": "import",
-      "value": "numeric statuses only; default and 2XX are skipped",
-      "source": "app/src/importer.rs parse_responses; matches module 673976 filter"
+      "value": "every key except x-apifox-additional-responses is imported; numeric keys keep their code and non-numeric keys (default, 2XX) become 200, then rows sort by code",
+      "source": "dist/renderer/92801.9aa60961.async.js module 364035 handleResponses at byte 60087, processSingleResponse at byte 56898, isNaN(Number(t))?200:Number(t) at byte 57329"
     },
     {
       "name": "response example display name",
@@ -129,7 +129,7 @@
       "name": "native closed-stdio fallback",
       "group": "native",
       "value": "fstat(0/1/2); on EBADF (errno 9) freopen /dev/null with r for stdin, w for stdout/stderr",
-      "source": "Mach-O sub_100000608 0x100000608; mode bytes 0x1000007E3 (r) and 0x1000007E5 (w)"
+      "source": "Mach-O sub_100000608 0x100000608; mode bytes 0x1000007E3 (r) and 0x1000007E5 (w); rebuilt in src/main.rs guard_closed_stdio"
     },
     {
       "name": "Mock URL path templates",
@@ -146,8 +146,8 @@
     {
       "name": "Mock URL id mode",
       "group": "mock",
-      "value": "a path not starting with / uses /idMode/<api.id>",
-      "source": "dist/renderer/79800.a2ab59eb.async.js module 502594 function d (byte 44290); e.path.startsWith(\"/\") branch at byte 44518"
+      "value": "a path not starting with / uses /m2/{projectId}-{version}-{service}/<api.id>, not /idMode or /mock",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 502594 function d (byte 44290); e.path.startsWith(\"/\") branch at byte 44518; idMode base literals in index.0bd97205c9f6a349.js module 169508 at bytes 603051 and 603160"
     },
     {
       "name": "example name truncation unit",
@@ -300,6 +300,111 @@
       "group": "mock",
       "value": "http://127.0.0.1:{port}/m2/{projectId}-{version}-{service}/{api.id}",
       "source": "dist/renderer/index.0bd97205c9f6a349.js module 169508: S at byte 602982, idMode literal at 603051; T at 603111, literal at 603160; module 502594 function d at byte 44290 appends /<api.id> for paths not starting with /"
+    },
+    {
+      "name": "Apifox additional responses",
+      "group": "import",
+      "value": "x-apifox-additional-responses is skipped in the normal walk; each array item is imported with its own statusCode (number or numeric string), e.g. 423 Locked",
+      "source": "dist/renderer/92801.9aa60961.async.js module 364035 handleResponses at byte 60087 and expendResponsesKey at byte 144028 (\"x-\"+app+\"-additional-responses\")"
+    },
+    {
+      "name": "form-data request body import",
+      "group": "import",
+      "value": "a requestBody content key of multipart/form-data imports as the FormData body type instead of JSON",
+      "source": "dist/renderer/92801.9aa60961.async.js module 364035 handleRequestBody at byte 53652, form-data branch at byte 54528"
+    },
+    {
+      "name": "urlencoded request body import",
+      "group": "import",
+      "value": "application/x-www-form-urlencoded imports as the XWwwFormUrlencoded body type",
+      "source": "dist/renderer/92801.9aa60961.async.js handleRequestBody urlencoded branch at byte 54813"
+    },
+    {
+      "name": "form-data file parameter",
+      "group": "import",
+      "value": "a property with format binary under multipart/form-data gets the file type (type file is the Swagger 2 spelling); all other property types keep their schema type",
+      "source": "dist/renderer/92801.9aa60961.async.js schemaToBodyParameter at byte 51497; \"form-data\"===l at 52106; format/binary at 52123/52138; s.hG.File at 52159"
+    },
+    {
+      "name": "form-data parameter required",
+      "group": "import",
+      "value": "a row is required exactly when the schema's top-level required list contains its name",
+      "source": "dist/renderer/92801.9aa60961.async.js schemaToBodyParameter required:p.includes(e) at byte 52847"
+    },
+    {
+      "name": "form-data parameter example",
+      "group": "import",
+      "value": "the value is examples[0], then example, then default; with none declared the row is left empty (file rows always start empty for the picker)",
+      "source": "dist/renderer/92801.9aa60961.async.js schemaToBodyParameter examples at byte 52339, example at 52418, default at 52464"
+    },
+    {
+      "name": "Swagger 2 formData import",
+      "group": "import",
+      "value": "in: formData parameters use the swagger2openapi media type: urlencoded by default, multipart when consumes names it, and otherwise multipart only when there is no consumes at all and the operation has a type:file or string/binary parameter",
+      "source": "dist/renderer/77396.0094ec4c.async.js module 203935: convertObj at byte 28073 (called from 92801 at byte 161347 with warnOnly+patch); formData branch at 9134; default application/x-www-form-urlencoded at 9177; consumes multipart at 9229; file/binary predicate at 9333; no-consumes+file multipart at 9393; file->string/binary at 10447"
+    },
+    {
+      "name": "request body examples precedence",
+      "group": "import",
+      "value": "when a media type has an examples map, import it exclusively; media.example/default is ignored",
+      "source": "dist/renderer/92801.9aa60961.async.js module 364035: I=k.examples at byte 55283; if(D(I)) branch at 55342; handleOASExamples call at 55495"
+    },
+    {
+      "name": "request body example name",
+      "group": "import",
+      "value": "summary, falling back to the examples map key, cut at 100 UTF-16 units",
+      "source": "dist/renderer/92801.9aa60961.async.js handleOASExamples at byte 55500; slice(0,100) at 56611"
+    },
+    {
+      "name": "request body example OAS key",
+      "group": "import",
+      "value": "the examples map key, cut at 100 UTF-16 units",
+      "source": "dist/renderer/92801.9aa60961.async.js handleOASExamples at byte 55500; a.slice(0,100) at 56626; oasKey push at 56720"
+    },
+    {
+      "name": "request body example extensions indent",
+      "group": "import",
+      "value": 4,
+      "unit": "spaces",
+      "source": "dist/renderer/92801.9aa60961.async.js JSON.stringify(f,null,4) at byte 56651"
+    },
+    {
+      "name": "request body send example",
+      "group": "import",
+      "value": "examples[0].value",
+      "source": "dist/renderer/92801.9aa60961.async.js r.data=M[0].value at byte 55670"
+    },
+    {
+      "name": "parameter example order",
+      "group": "import",
+      "value": "example, then default, then the first examples entry, then schema example/default",
+      "source": "dist/renderer/92801.9aa60961.async.js t.example||t.default at byte 53403; getExampleValueAndSummary at 47001"
+    },
+    {
+      "name": "request body example tab label",
+      "group": "editor",
+      "value": "示例",
+      "source": "dist/renderer/locale.zh-CN.afbdd220bc0b489d.js api.label.example/api.label.examples at byte 178875; 59065.5fd5e038.async.js at 6103/6276"
+    },
+    {
+      "name": "request body example tab gap",
+      "group": "editor",
+      "value": 2,
+      "unit": "px",
+      "source": "dist/renderer/59065.5fd5e038.async.js tabBarGutter:2 at byte 5963"
+    },
+    {
+      "name": "request body example preview max height",
+      "group": "editor",
+      "value": 400,
+      "unit": "px",
+      "source": "dist/renderer/59065.5fd5e038.async.js maxHeight:\"400px\" at byte 6561"
+    },
+    {
+      "name": "empty request body example text",
+      "group": "editor",
+      "value": "内容为空",
+      "source": "dist/renderer/59065.5fd5e038.async.js responseExample.content.empty at byte 6694"
     }
   ]
 }

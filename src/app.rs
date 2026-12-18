@@ -288,6 +288,9 @@ pub struct ImportPreview {
     pub models: Vec<DataModel>,
     pub components: Vec<ComponentDef>,
     pub variables: Vec<(String, String)>,
+    /// When the file is an environment export, the environment to create or
+    /// update. The preview then shows variables instead of interfaces.
+    pub environment: Option<crate::importer::ImportedEnvironment>,
     pub warnings: Vec<String>,
     pub search: String,
     pub create_new_module: bool,
@@ -316,6 +319,13 @@ impl ImportPreview {
             .filter(|c| c.folder == folder)
             .collect();
         (rows.iter().filter(|c| c.selected).count(), rows.len())
+    }
+    /// Flip one row's tick. The import preview's checkbox rows call this, so
+    /// the same code is testable without a window.
+    pub fn toggle_candidate(&mut self, index: usize) {
+        if let Some(candidate) = self.candidates.get_mut(index) {
+            candidate.selected = !candidate.selected;
+        }
     }
     pub fn toggle_folder(&mut self, folder: u64) {
         let select = {
@@ -812,6 +822,55 @@ impl State {
                     self.api_mode = ApiMode::Edit;
                 }
             }
+            "bodyexamples" => {
+                // Screenshot state: the request-body 示例 tabs of the
+                // rename endpoint, with all three OpenAPI examples.
+                if let Some(api) = self
+                    .ws
+                    .apis
+                    .iter()
+                    .find(|a| a.body_mode == BodyMode::Json)
+                    .or_else(|| self.ws.apis.first())
+                {
+                    let id = api.id;
+                    if let Some(api) = self.ws.api_mut(id) {
+                        api.name = "Rename file or folder in draft".to_string();
+                        api.body_mode = BodyMode::Json;
+                        api.body_examples = vec![
+                            {
+                                let mut example = ResponseExample::new(
+                                    "重命名文件",
+                                    "{\n  \"from\": \"refs/notes.md\",\n  \"to\": \"refs/notes-renamed.md\"\n}",
+                                );
+                                example.oas_key = "22_rename_file".to_string();
+                                example
+                            },
+                            {
+                                let mut example = ResponseExample::new(
+                                    "重命名文件夹",
+                                    "{\n  \"from\": \"refs\",\n  \"to\": \"docs\"\n}",
+                                );
+                                example.oas_key = "23_rename_dir".to_string();
+                                example
+                            },
+                            {
+                                let mut example = ResponseExample::new(
+                                    "禁止重命名 SKILL.md",
+                                    "{\n  \"from\": \"SKILL.md\",\n  \"to\": \"SKILL.bak.md\"\n}",
+                                );
+                                example.oas_key = "24_rename_skill_md_400".to_string();
+                                example
+                            },
+                        ];
+                        api.selected_body_example = 0;
+                        api.body = api.body_examples[0].body.clone();
+                    }
+                    self.active = TabId::Api(id);
+                    self.tabs = vec![TabId::Api(id)];
+                    self.editor_tab = EditorTab::Body;
+                    self.api_mode = ApiMode::Edit;
+                }
+            }
             "bodytypes" => {
                 if let Some(id) = self.ws.apis.first().map(|a| a.id) {
                     if let Some(api) = self.ws.api_mut(id) {
@@ -1241,6 +1300,10 @@ impl ExpectDraft {
 pub struct Ctx {
     pub state: Stored<State>,
     pub rev: Signal<u64>,
+    /// Bumped only by the import preview's tick boxes. The preview's tree and
+    /// its 已选 count follow this instead of `rev`, so ticking a row does not
+    /// rebuild (and scroll back to the top of) a long interface list.
+    pub import_rev: Signal<u64>,
     pub active: Signal<TabId>,
     pub rail: Signal<Rail>,
     pub editor_tab: Signal<EditorTab>,
@@ -1543,6 +1606,7 @@ pub fn App() -> impl IntoElement {
 fn WorkspaceShell() -> impl IntoElement {
     let state = stored(State::load());
     let rev = signal(0_u64);
+    let import_rev = signal(0_u64);
     let preview = std::env::var("RUSTAPI_PREVIEW").unwrap_or_default();
     // Screenshot-only previews of the response editor and its example dialog.
     let response_preview =
@@ -1821,6 +1885,7 @@ fn WorkspaceShell() -> impl IntoElement {
     let ctx = Ctx {
         state,
         rev,
+        import_rev,
         active,
         rail: rail_sig,
         editor_tab,
@@ -8389,6 +8454,81 @@ fn request_body(ctx: Ctx, id: Id) -> AnyElement {
         .into_element()
 }
 
+/// The request body's “示例” strip: the OpenAPI `examples` map entries as
+/// tabs, the same label and order the original's RequestExampleTabs uses
+/// (`api.label.examples` @ 59065 byte 6,276). Choosing a tab saves the body
+/// being edited back into the example that was open and shows the chosen
+/// example; typing in the editor updates that example, so switching never
+/// loses an edit.
+fn request_body_examples_strip(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
+    let count = api.body_examples.len();
+    let selected = api.selected_body_example.min(count.saturating_sub(1));
+    // The tab row wraps instead of staying on one clipped line: a document
+    // such as the Hermes gateway ships 14 named examples, and a single row
+    // hid everything after the sixth one with no way to scroll to it.
+    let mut tabs = view().flex_row().flex_wrap().items_center().gap(px(2.0));
+    tabs = tabs.child(
+        view()
+            .pr(px(6.0))
+            .child(ui::caption(format!("示例 {}/{}", selected + 1, count))),
+    );
+    for (index, example) in api.body_examples.iter().enumerate() {
+        let active = index == selected;
+        let name = if example.name.trim().is_empty() {
+            format!("示例 {}", index + 1)
+        } else {
+            example.name.clone()
+        };
+        tabs = tabs.child(
+            view()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(ui::round(5.0)))
+                .bg(if active {
+                    ui::primary().opacity(0.12)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .hover(move |s| if !active { s.bg(ui::tok("muted")) } else { s })
+                .active(|s| s.opacity(0.65))
+                .on_press(move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.select_body_example(index);
+                            s.touch();
+                        }
+                    });
+                    ctx.bump();
+                })
+                .child(
+                    text(name)
+                        .number_of_lines(1)
+                        .text_size(px(ui::font(11.5)))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { ui::primary() } else { ui::muted() }),
+                ),
+        );
+    }
+    let mut strip = view().w_full().flex_col().gap(px(3.0)).child(tabs);
+    // A long description (the Hermes examples carry a full curl command) sits
+    // on its own line under the tabs, so it can never push the tabs away.
+    if let Some(example) = api.body_examples.get(selected) {
+        if !example.description.trim().is_empty() {
+            strip = strip.child(
+                text(example.description.clone())
+                    .number_of_lines(2)
+                    .text_size(px(ui::font(10.5)))
+                    .text_color(ui::muted()),
+            );
+        }
+    }
+    strip.into_element()
+}
+
 /// The request-parameter table: name, type, required, example value and
 /// description, matching the columns the original's editor and docs share.
 fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
@@ -9148,25 +9288,26 @@ fn body_raw_editor(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
             .on_change(move |text: &str| {
                 ctx.state.with(|s| {
                     if let Some(a) = s.ws.api_mut(id) {
-                        a.body = text.to_string();
+                        a.set_body_text(text);
                         s.touch();
                     }
                 });
             })
             .into_element()
     };
-    view()
-        .flex_col()
-        .gap(px(4.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(ui::caption("请求体"))
-                .child(view().flex_1())
-                .child(ui::hint(api.body_mode.content_type())),
-        )
+    let mut column = view().flex_col().gap(px(4.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(ui::caption("请求体"))
+            .child(view().flex_1())
+            .child(ui::hint(api.body_mode.content_type())),
+    );
+    if api.body_mode != BodyMode::None && !api.body_examples.is_empty() {
+        column = column.child(request_body_examples_strip(ctx, id, api));
+    }
+    column
         .child(var_field(ctx, id, VarField::Body, 6.0, false, content))
         .into_element()
 }
@@ -9190,7 +9331,7 @@ fn json_body_editor(ctx: Ctx, id: Id, body: String) -> AnyElement {
                 .on_change(move |text: &SharedString| {
                     ctx.state.with(|s| {
                         if let Some(a) = s.ws.api_mut(id) {
-                            a.body = text.to_string();
+                            a.set_body_text(text);
                             s.touch();
                         }
                     });
@@ -11603,16 +11744,29 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
             .border_color(ui::line())
             .child(table)
             .into_element()
-    } else if api.body.trim().is_empty() {
+    } else if api.body.trim().is_empty() && api.body_examples.is_empty() {
         ui::hint("请求体还是空的").into_element()
-    } else if serde_json::from_str::<serde_json::Value>(&api.body).is_ok() {
-        json_view(&api.body).into_element()
     } else {
-        text(api.body.clone())
-            .text_size(px(ui::font(12.0)))
-            .font_family(ui::mono())
-            .text_color(ui::ink())
-            .into_element()
+        // The document page keeps every named request example the OpenAPI
+        // file declares, the same tabs the editor shows. Without them the
+        // docs showed only examples[0] and looked like the import had thrown
+        // the other 13 away.
+        let mut content = view().flex_col().gap(px(8.0));
+        if !api.body_examples.is_empty() {
+            content = content.child(request_body_examples_strip(ctx, id, &api));
+        }
+        let body: AnyElement = if api.body.trim().is_empty() {
+            ui::hint("内容为空").into_element()
+        } else if serde_json::from_str::<serde_json::Value>(&api.body).is_ok() {
+            json_view(&api.body).into_element()
+        } else {
+            text(api.body.clone())
+                .text_size(px(ui::font(12.0)))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .into_element()
+        };
+        content.child(body).into_element()
     };
 
     col = col.child(
@@ -14277,6 +14431,105 @@ fn response_resizer(ctx: Ctx) -> impl IntoElement {
         )
 }
 
+/// What the response area shows before a request is sent: the saved examples
+/// of the selected status, with a chip per example. This is the "示例数据"
+/// the person expects to see without having to run the request.
+fn saved_example_view(ctx: Ctx, id: Id) -> AnyElement {
+    let saved = ctx.state.with(|s| {
+        s.ws.api(id).map(|api| {
+            let responses = effective_responses(api);
+            let index = api.selected_response.min(responses.len().saturating_sub(1));
+            let response = responses.get(index);
+            (
+                index,
+                response.map(|r| r.status).unwrap_or(200),
+                response.map(|r| r.examples.clone()).unwrap_or_default(),
+                response.map(|r| r.selected_example).unwrap_or(0),
+                api.responses.is_empty(),
+            )
+        })
+    });
+    let Some((index, status, examples, selected, derived)) = saved else {
+        return ui::hint("还没有响应。发送请求后这里会显示真实的返回结果。").into_element();
+    };
+    if examples.is_empty() {
+        return ui::hint(
+            "还没有响应，这份接口文档也没有为这个状态保存示例。发送请求后这里会显示真实的返回结果。",
+        )
+        .into_element();
+    }
+    let selected = selected.min(examples.len() - 1);
+    let mut header = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(ui::badge("示例数据", ui::primary()))
+        .child(
+            text(format!("HTTP {status} · 尚未发送，下面是保存的示例"))
+                .text_size(px(ui::font(11.0)))
+                .text_color(ui::muted()),
+        );
+    if !derived && examples.len() > 1 {
+        let mut chips = view().flex_row().flex_wrap().items_center().gap(px(3.0));
+        for (example_index, example) in examples.iter().enumerate() {
+            let active = example_index == selected;
+            let label = if example.name.trim().is_empty() {
+                format!("示例 {}", example_index + 1)
+            } else {
+                example.name.clone()
+            };
+            chips = chips.child(
+                view()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(ui::round(5.0)))
+                    .bg(if active {
+                        ui::primary().opacity(0.12)
+                    } else {
+                        ui::tok("muted")
+                    })
+                    .on_press(move || {
+                        ctx.state.with(|s| {
+                            if let Some(api) = s.ws.api_mut(id) {
+                                if let Some(response) = api.responses.get_mut(index) {
+                                    response.selected_example = example_index;
+                                    s.touch();
+                                }
+                            }
+                        });
+                        ctx.bump();
+                    })
+                    .child(
+                        text(label)
+                            .number_of_lines(1)
+                            .text_size(px(ui::font(10.5)))
+                            .text_color(if active { ui::primary() } else { ui::muted() }),
+                    ),
+            );
+        }
+        header = header.child(chips);
+    }
+    let body = &examples[selected].body;
+    let body_view: AnyElement = if body.trim().is_empty() {
+        ui::hint("这组示例还是空的。").into_element()
+    } else if serde_json::from_str::<serde_json::Value>(body).is_ok() {
+        json_view(body).into_element()
+    } else {
+        text(body.clone())
+            .text_size(px(ui::font(12.0)))
+            .font_family(ui::mono())
+            .text_color(ui::ink())
+            .into_element()
+    };
+    view()
+        .flex_col()
+        .gap(px(7.0))
+        .child(header)
+        .child(body_view)
+        .into_element()
+}
+
 fn response_body(
     ctx: Ctx,
     id: Id,
@@ -14327,6 +14580,11 @@ fn response_body(
                     .font_family(ui::mono())
                     .text_color(ui::ink())
                     .into_element(),
+                // Before the first send the original still has something to
+                // show: the examples saved on the interface's responses. Show
+                // them here instead of only saying "还没有响应", so the
+                // response area never looks empty for a documented API.
+                None if error.is_none() => saved_example_view(ctx, id),
                 None => text(
                     "还没有响应。\n\n发送请求后，这里会显示状态码、耗时、大小和格式化后的响应体。",
                 )
@@ -16914,6 +17172,7 @@ fn build_import_preview(
         models: outcome.models,
         components: outcome.components,
         variables: outcome.variables,
+        environment: outcome.environment,
         warnings: outcome.warnings,
         search: String::new(),
         create_new_module: chosen.is_none() && same_named.is_none(),
@@ -16974,12 +17233,10 @@ fn import_checkbox(checked: bool, partial: bool) -> View {
 fn toggle_import_candidate(ctx: Ctx, index: usize) {
     ctx.state.with(|s| {
         if let Some(preview) = s.import_preview.as_mut() {
-            if let Some(candidate) = preview.candidates.get_mut(index) {
-                candidate.selected = !candidate.selected;
-            }
+            preview.toggle_candidate(index);
         }
     });
-    ctx.bump();
+    ctx.import_rev.update(|v| *v = v.wrapping_add(1));
 }
 
 fn toggle_import_folder(ctx: Ctx, folder: u64) {
@@ -16988,7 +17245,7 @@ fn toggle_import_folder(ctx: Ctx, folder: u64) {
             preview.toggle_folder(folder);
         }
     });
-    ctx.bump();
+    ctx.import_rev.update(|v| *v = v.wrapping_add(1));
 }
 
 fn import_dialog(ctx: Ctx) -> AnyElement {
@@ -16996,6 +17253,9 @@ fn import_dialog(ctx: Ctx) -> AnyElement {
     let status = ctx.state.with(|s| s.import_status.clone());
     match preview {
         None => import_start_dialog(ctx, status),
+        Some(preview) if preview.environment.is_some() => {
+            import_environment_dialog(ctx, preview, status)
+        }
         Some(preview) => import_preview_dialog(ctx, preview, status),
     }
 }
@@ -17097,13 +17357,13 @@ fn import_start_dialog(ctx: Ctx, status: Option<(String, bool)>) -> AnyElement {
                     .bg(ui::tok("muted"))
                     .child(ui::icon(icons::Import, 30.0, ui::primary()))
                     .child(
-                        text("选择要导入的接口文件")
+                        text("选择要导入的文件")
                             .text_size(px(ui::font(14.0)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::ink()),
                     )
                     .child(ui::hint(
-                        "支持 OpenAPI / Swagger、Postman Collection、cURL 文本、Markdown",
+                        "支持 OpenAPI / Swagger、Postman Collection、cURL 文本，以及本应用导出的环境 JSON",
                     ))
                     .child(
                         view()
@@ -17187,7 +17447,7 @@ fn import_start_dialog(ctx: Ctx, status: Option<(String, bool)>) -> AnyElement {
             None => view().into_element(),
         })
         .child(ui::hint(
-            "文件只在这台电脑上读取。选择后会出现导入预览，可勾选接口并指定模块。",
+            "文件只在这台电脑上读取。选择后会出现导入预览：接口可勾选并指定模块，环境文件会显示变量后再导入。",
         ));
     card.child(body).into_element()
 }
@@ -17216,6 +17476,239 @@ fn import_status_banner(message: String, ok: bool) -> AnyElement {
 
 /// Step two: the "导入预览 & 配置" screen from the reference: a tickable API
 /// tree on the left, destination options on the right.
+/// Step two for an environment export: show its name and variables, then add
+/// it (or replace the variables of an existing environment with that name).
+fn import_environment_dialog(
+    ctx: Ctx,
+    preview: ImportPreview,
+    status: Option<(String, bool)>,
+) -> AnyElement {
+    let Some(environment) = preview.environment.clone() else {
+        return import_start_dialog(ctx, status);
+    };
+    let existing = ctx.state.with(|s| {
+        s.ws.environments
+            .iter()
+            .find(|env| env.name.trim() == environment.name.trim())
+            .map(|env| env.id)
+    });
+    let mut table = view()
+        .w_full()
+        .flex_col()
+        .rounded(px(ui::round(7.0)))
+        .border(px(1.0))
+        .border_color(ui::line());
+    table = table.child(
+        view()
+            .h(px(28.0))
+            .px(px(9.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .bg(ui::tok("muted"))
+            .child(view().w(px(160.0)).child(ui::caption("变量名")))
+            .child(view().flex_1().child(ui::caption("值")))
+            .child(view().w(px(170.0)).child(ui::caption("说明")))
+            .child(view().w(px(46.0)).child(ui::caption("启用"))),
+    );
+    for row in &environment.vars {
+        table = table.child(
+            view()
+                .px(px(9.0))
+                .py(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b(px(1.0))
+                .border_b_color(ui::line())
+                .child(
+                    view().w(px(160.0)).child(
+                        text(row.key.clone())
+                            .number_of_lines(1)
+                            .text_size(px(ui::font(11.5)))
+                            .font_family(ui::mono())
+                            .text_color(ui::ink()),
+                    ),
+                )
+                .child(
+                    view().flex_1().child(
+                        text(row.value.clone())
+                            .number_of_lines(1)
+                            .text_size(px(ui::font(11.5)))
+                            .font_family(ui::mono())
+                            .text_color(ui::muted()),
+                    ),
+                )
+                .child(
+                    view().w(px(170.0)).child(
+                        text(if row.desc.trim().is_empty() {
+                            "—".to_string()
+                        } else {
+                            row.desc.clone()
+                        })
+                        .number_of_lines(1)
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::muted()),
+                    ),
+                )
+                .child(
+                    view().w(px(46.0)).child(
+                        text(if row.enabled { "是" } else { "否" })
+                            .text_size(px(ui::font(11.0)))
+                            .text_color(ui::muted()),
+                    ),
+                ),
+        );
+    }
+    let count = environment.vars.len();
+    let name = environment.name.clone();
+    overlay_card(660.0)
+        .child(
+            view()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text("导入环境")
+                                        .text_size(px(ui::font(16.0)))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ui::ink()),
+                                )
+                                .child(
+                                    text(format!("{} · {} 个变量", preview.source_name, count))
+                                        .text_size(px(ui::font(11.0)))
+                                        .text_color(ui::muted()),
+                                ),
+                        )
+                        .child(ui::icon_button(icons::Close, "关闭", move || {
+                            ctx.state.with(|s| s.import_preview = None);
+                            ctx.dialog.set(Dialog::None);
+                            ctx.bump();
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(ui::badge("环境", ui::primary()))
+                        .child(
+                            text(name)
+                                .text_size(px(ui::font(12.5)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(view().flex_1())
+                        .child(ui::hint(if existing.is_some() {
+                            "导入后将更新同名环境的变量"
+                        } else {
+                            "导入后会成为当前环境"
+                        })),
+                )
+                .child(scroll().max_h(px(300.0)).child(table))
+                .child(match status {
+                    Some((message, ok)) => import_status_banner(message, ok),
+                    None => view().into_element(),
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::hint(
+                            "环境 JSON 只在这台电脑上读取，导入后可继续在「环境」里编辑。",
+                        ))
+                        .child(view().flex_1())
+                        .child(ui::outline_button("取消", move || {
+                            ctx.state.with(|s| s.import_preview = None);
+                            ctx.dialog.set(Dialog::None);
+                            ctx.bump();
+                        }))
+                        .child(ui::primary_button("确定导入", move || {
+                            apply_environment_import(ctx);
+                        })),
+                ),
+        )
+        .into_element()
+}
+
+/// Add the previewed environment, or update the one with the same name, and
+/// make it the active environment so its 前置 URL takes effect immediately.
+/// Add or update the imported environment. Returns its final name, its
+/// variable count and whether an existing environment was replaced.
+fn apply_environment_to_workspace(
+    ws: &mut Workspace,
+    environment: &crate::importer::ImportedEnvironment,
+) -> (String, usize, bool) {
+    let name = if environment.name.trim().is_empty() {
+        "导入的环境".to_string()
+    } else {
+        environment.name.trim().to_string()
+    };
+    let count = environment.vars.len();
+    let existing = ws
+        .environments
+        .iter()
+        .position(|env| env.name.trim() == name);
+    match existing {
+        Some(index) => {
+            let id = ws.environments[index].id;
+            ws.environments[index] = crate::model::Environment {
+                id,
+                name: name.clone(),
+                vars: environment.vars.clone(),
+            };
+            ws.active_env = Some(id);
+            (name, count, true)
+        }
+        None => {
+            let id = ws.alloc_id();
+            ws.environments.push(crate::model::Environment {
+                id,
+                name: name.clone(),
+                vars: environment.vars.clone(),
+            });
+            ws.active_env = Some(id);
+            (name, count, false)
+        }
+    }
+}
+
+fn apply_environment_import(ctx: Ctx) {
+    let environment = ctx.state.with(|s| {
+        s.import_preview
+            .as_ref()
+            .and_then(|preview| preview.environment.clone())
+    });
+    let Some(environment) = environment else {
+        return;
+    };
+    let (name, count, _) = ctx
+        .state
+        .with(|s| apply_environment_to_workspace(&mut s.ws, &environment));
+    ctx.state.with(|s| {
+        s.import_preview = None;
+        s.import_status = None;
+        s.dirty = true;
+        s.touch();
+    });
+    ctx.dialog.set(Dialog::None);
+    ctx.toast(
+        format!("已导入环境「{name}」（{count} 个变量）"),
+        ToastKind::Success,
+    );
+    ctx.bump();
+}
+
 fn import_preview_dialog(
     ctx: Ctx,
     preview: ImportPreview,
@@ -17230,12 +17723,19 @@ fn import_preview_dialog(
             .collect::<Vec<_>>()
     });
     let selected = preview.selected_count();
-    let total = preview.candidates.len();
 
     // -- left: preview tree ------------------------------------------------
-    let preview_rows = preview.clone();
+    // Read the preview from state on every revision. A snapshot captured here
+    // once would freeze the checkboxes and the folder counts: clicking a row
+    // would still import it, and the person would see the tick never change.
+    let preview_fallback = preview.clone();
     let tree_rows = dynamic(move || {
-        let preview = &preview_rows;
+        ctx.import_rev.get();
+        let preview = ctx
+            .state
+            .with(|s| s.import_preview.clone())
+            .unwrap_or_else(|| preview_fallback.clone());
+        let preview = &preview;
         let query = search.get().to_ascii_lowercase();
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut folders: Vec<(u64, String)> = Vec::new();
@@ -17328,6 +17828,20 @@ fn import_preview_dialog(
                                 .number_of_lines(1)
                                 .text_color(ui::muted()),
                         )
+                        .child({
+                            // Show that the request examples were understood
+                            // before the import commits, so a document with a
+                            // large examples map doesn't look unparsed.
+                            let examples = candidate.api.body_examples.len();
+                            if examples == 0 {
+                                view().into_element()
+                            } else {
+                                text(format!("{examples} 组入参示例"))
+                                    .text_size(px(ui::font(9.5)))
+                                    .text_color(ui::primary())
+                                    .into_element()
+                            }
+                        })
                         .into_element(),
                 );
             }
@@ -17648,7 +18162,17 @@ fn import_preview_dialog(
                                                 search.set(text.to_string())
                                             }),
                                     )
-                                    .child(ui::hint(format!("已选 {selected} / {total}"))),
+                                    .child(dynamic(move || {
+                                        ctx.import_rev.get();
+                                        let (chosen, all) = ctx.state.with(|s| {
+                                            s.import_preview
+                                                .as_ref()
+                                                .map(|p| (p.selected_count(), p.candidates.len()))
+                                                .unwrap_or((0, 0))
+                                        });
+                                        vec![ui::hint(format!("已选 {chosen} / {all}"))
+                                            .into_element()]
+                                    })),
                             )
                             .child(
                                 scroll()
@@ -17671,27 +18195,39 @@ fn import_preview_dialog(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(ui::hint(format!(
-                        "将把 {selected} 个接口{}导入到{}",
-                        if preview.models.is_empty() && preview.components.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "、{} 个数据模型、{} 个组件",
-                                preview.models.len(),
-                                preview.components.len()
-                            )
-                        },
-                        if preview.create_new_module {
-                            format!("新模块「{}」", preview.new_module_name)
-                        } else {
-                            modules
-                                .iter()
-                                .find(|m| m.id == preview.target_module)
-                                .map(|m| m.name.clone())
-                                .unwrap_or_else(|| "所选模块".to_string())
-                        }
-                    )))
+                    .child(dynamic(move || {
+                        // The count follows the ticks in place, so it never
+                        // disagrees with what 确定导入 will write.
+                        ctx.import_rev.get();
+                        let selected = ctx.state.with(|s| {
+                            s.import_preview
+                                .as_ref()
+                                .map(|p| p.selected_count())
+                                .unwrap_or(selected)
+                        });
+                        vec![ui::hint(format!(
+                            "将把 {selected} 个接口{}导入到{}",
+                            if preview.models.is_empty() && preview.components.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "、{} 个数据模型、{} 个组件",
+                                    preview.models.len(),
+                                    preview.components.len()
+                                )
+                            },
+                            if preview.create_new_module {
+                                format!("新模块「{}」", preview.new_module_name)
+                            } else {
+                                modules
+                                    .iter()
+                                    .find(|m| m.id == preview.target_module)
+                                    .map(|m| m.name.clone())
+                                    .unwrap_or_else(|| "所选模块".to_string())
+                            }
+                        ))
+                        .into_element()]
+                    }))
                     .child(view().flex_1())
                     .child(ui::outline_button("取消", move || {
                         ctx.state.with(|s| s.import_preview = None);
@@ -17904,6 +18440,48 @@ fn apply_import_to_workspace(
                 api.last_response = old.last_response.take();
                 api.last_error = old.last_error.take();
                 api.ws_messages = std::mem::take(&mut old.ws_messages);
+                // A re-import replaces the definition, but an older document
+                // often carries no examples at all. Replacing then silently
+                // erases the examples the person already had (and the Mock
+                // body that came from them). Keep them for a status the new
+                // document left empty.
+                for new_response in &mut api.responses {
+                    if !new_response.examples.is_empty() {
+                        continue;
+                    }
+                    if let Some(old_response) = old
+                        .responses
+                        .iter()
+                        .find(|r| r.status == new_response.status)
+                    {
+                        if !old_response.examples.is_empty() {
+                            new_response.examples = old_response.examples.clone();
+                            new_response.selected_example = old_response
+                                .selected_example
+                                .min(new_response.examples.len() - 1);
+                            if new_response.fields.is_empty() {
+                                new_response.fields = old_response.fields.clone();
+                            }
+                        }
+                    }
+                }
+                if api.responses.is_empty() && !old.responses.is_empty() {
+                    api.responses = old.responses.clone();
+                    api.selected_response = old.selected_response;
+                }
+                if api.response_example.trim().is_empty() && !old.response_example.trim().is_empty()
+                {
+                    api.response_example = old.response_example.clone();
+                }
+                if api.body_examples.is_empty()
+                    && !old.body_examples.is_empty()
+                    && api.body_mode != BodyMode::None
+                {
+                    api.body_examples = old.body_examples.clone();
+                    api.selected_body_example = old
+                        .selected_body_example
+                        .min(api.body_examples.len().saturating_sub(1));
+                }
             }
             ws.apis[index] = api;
             if !duplicate_ids.is_empty() {
@@ -18014,6 +18592,10 @@ fn apply_import_to_workspace(
 fn apply_import_preview(ctx: Ctx) {
     let preview = ctx.state.with(|s| s.import_preview.clone());
     let Some(preview) = preview else { return };
+    if preview.environment.is_some() {
+        apply_environment_import(ctx);
+        return;
+    }
     if preview.selected_count() == 0 {
         ctx.toast("请至少勾选一个接口", ToastKind::Info);
         return;
@@ -18060,7 +18642,22 @@ fn apply_import_preview(ctx: Ctx) {
         s.touch();
         if let Some(id) = first_api {
             s.active = TabId::Api(id);
-            s.editor_tab = EditorTab::Params;
+            // Land on the part the document actually filled. A spec whose
+            // request parameters live in headers or named body examples
+            // otherwise opens on an empty Params tab and looks unparsed.
+            s.editor_tab = s
+                .ws
+                .api(id)
+                .map(|a| {
+                    if a.body_mode != BodyMode::None {
+                        EditorTab::Body
+                    } else if a.headers.iter().any(|row| !row.key.trim().is_empty()) {
+                        EditorTab::Headers
+                    } else {
+                        EditorTab::Params
+                    }
+                })
+                .unwrap_or(EditorTab::Params);
             s.rail = Rail::Apis;
             if !s.tabs.contains(&TabId::Api(id)) {
                 s.tabs.push(TabId::Api(id));
@@ -18068,8 +18665,9 @@ fn apply_import_preview(ctx: Ctx) {
         }
     });
     let active = ctx.state.with(|s| s.active);
+    let editor_tab = ctx.state.with(|s| s.editor_tab);
     ctx.active.set(active);
-    ctx.editor_tab.set(EditorTab::Params);
+    ctx.editor_tab.set(editor_tab);
     ctx.rail.set(Rail::Apis);
     ctx.dialog.set(Dialog::None);
     ctx.toast(
@@ -23392,5 +23990,139 @@ mod tests {
         // Starting from a stored height taller than the window shows is
         // pulled back to what fits before the first drag.
         assert_eq!(response_height_for(760.0, 0.0, 600.0), 360.0);
+    }
+
+    #[test]
+    fn an_exported_environment_imports_as_an_environment_not_an_interface() {
+        let doc = r##"{
+  "format": "rustapi-environment",
+  "version": 1,
+  "name": "测试环境",
+  "variables": [
+    {"key": "baseUrl", "value": "https://api.example.com", "description": "接口根地址", "enabled": true},
+    {"key": "token", "value": "abc", "description": "登录令牌", "enabled": false}
+  ]
+}"##;
+        let outcome = crate::importer::import_text(doc).expect("environment parses");
+        assert!(outcome.apis.is_empty());
+        let environment = outcome.environment.expect("environment payload");
+        assert_eq!(environment.name, "测试环境");
+        assert_eq!(environment.vars.len(), 2);
+        assert_eq!(environment.vars[0].key, "baseUrl");
+        assert!(environment.vars[0].enabled);
+        assert!(!environment.vars[1].enabled);
+
+        let mut ws = seed::demo_workspace();
+        let before = ws.environments.len();
+        let (name, count, replaced) = apply_environment_to_workspace(&mut ws, &environment);
+        assert_eq!((name.as_str(), count, replaced), ("测试环境", 2, false));
+        assert_eq!(ws.environments.len(), before + 1);
+        let active = ws.active_environment().expect("the import is active");
+        assert_eq!(active.name, "测试环境");
+        assert_eq!(active.base_url(), "https://api.example.com");
+        let id = active.id;
+
+        // Importing the same environment again updates it in place instead of
+        // adding a second one with the same name.
+        let (_, _, replaced) = apply_environment_to_workspace(&mut ws, &environment);
+        assert!(replaced);
+        assert_eq!(
+            ws.environments
+                .iter()
+                .filter(|e| e.name == "测试环境")
+                .count(),
+            1
+        );
+        assert_eq!(
+            ws.environments
+                .iter()
+                .find(|e| e.name == "测试环境")
+                .map(|e| e.id),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn a_reimport_without_examples_keeps_the_examples_the_person_had() {
+        let mut ws = seed::demo_workspace();
+        let first_id = ws.apis.first().expect("seeded api").id;
+        {
+            let api = ws.api_mut(first_id).expect("api");
+            api.method = "GET".to_string();
+            api.url = "{{baseUrl}}/kept".to_string();
+            let mut response = ResponseDefinition::new(200, "成功");
+            response
+                .examples
+                .push(ResponseExample::new("原来的示例", "{\n  \"ok\": true\n}"));
+            api.responses = vec![response];
+        }
+        // A newer document describes the same endpoint but carries no example.
+        let doc = r#"{
+  "openapi": "3.0.1",
+  "info": { "title": "Demo API", "version": "1" },
+  "paths": { "/kept": { "get": { "summary": "kept", "responses": { "200": { "description": "ok" } } } } }
+}"#;
+        let outcome = crate::importer::import_text(doc).expect("parse");
+        let mut preview = build_import_preview(&mut ws, outcome, "demo.json".to_string(), None);
+        preview.create_new_module = false;
+        preview.target_module = ws
+            .folders
+            .iter()
+            .find(|f| f.id == ws.api(first_id).unwrap().folder)
+            .map(|f| f.module)
+            .unwrap_or_else(|| ws.modules.first().unwrap().id);
+        let (_, _, updated, _) = apply_import_to_workspace(&mut ws, &preview);
+        assert!(updated >= 1);
+        let api = ws.api(first_id).expect("same interface");
+        let response = api
+            .responses
+            .iter()
+            .find(|r| r.status == 200)
+            .expect("200 response");
+        assert_eq!(response.examples.len(), 1);
+        assert_eq!(response.examples[0].name, "原来的示例");
+        assert_eq!(response.selected_body(), "{\n  \"ok\": true\n}");
+    }
+
+    #[test]
+    fn the_preview_checkbox_flips_exactly_one_interface() {
+        let mut ws = seed::demo_workspace();
+        let outcome = crate::importer::import_text(DOC).expect("parse openapi");
+        let mut preview = build_import_preview(&mut ws, outcome, "demo.json".to_string(), None);
+        assert_eq!(preview.selected_count(), 2);
+        // The checkbox handler the preview rows use.
+        preview.toggle_candidate(1);
+        assert_eq!(preview.selected_count(), 1);
+        assert!(!preview.candidates[1].selected);
+        assert!(preview.candidates[0].selected);
+        // Ticking it again puts it back, and the folder header shows 2/2.
+        preview.toggle_candidate(1);
+        assert_eq!(preview.selected_count(), 2);
+        let folder = preview.candidates[0].folder;
+        assert_eq!(preview.folder_selected(folder), (2, 2));
+        // The folder header unticks every row under it in one press.
+        preview.toggle_folder(folder);
+        assert_eq!(preview.selected_count(), 0);
+        assert_eq!(preview.folder_selected(folder), (0, 2));
+    }
+
+    #[test]
+    fn unticked_import_candidates_are_not_written_to_the_workspace() {
+        let mut ws = seed::demo_workspace();
+        let outcome = crate::importer::import_text(DOC).expect("parse openapi");
+        let mut preview = build_import_preview(&mut ws, outcome, "demo.json".to_string(), None);
+        preview.create_new_module = true;
+        preview.new_module_name = "只导入一个".to_string();
+        // Two interfaces in the document; the person unticked the second one.
+        assert_eq!(preview.candidates.len(), 2);
+        preview.candidates[1].selected = false;
+        let (_, created, updated, _) = apply_import_to_workspace(&mut ws, &preview);
+        assert_eq!((created, updated), (1, 0));
+        let module = ws
+            .modules
+            .iter()
+            .find(|m| m.name == "只导入一个")
+            .expect("module for the ticked interface");
+        assert_eq!(ws.module_api_count(module.id), 1);
     }
 }

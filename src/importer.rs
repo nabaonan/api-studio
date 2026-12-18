@@ -10,6 +10,17 @@ use crate::model::{
     ResponseField, ResponseHeader,
 };
 
+/// A single environment exported by this app ("导出环境").
+///
+/// The document is deliberately small: a name and a list of variables. It is
+/// not an API document, so it takes its own import path instead of becoming
+/// an interface with an empty path.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedEnvironment {
+    pub name: String,
+    pub vars: Vec<KvRow>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ImportOutcome {
     pub source: String,
@@ -24,6 +35,9 @@ pub struct ImportOutcome {
     /// `components.securitySchemes`, shown under the module's 组件库.
     pub components: Vec<ComponentDef>,
     pub variables: Vec<(String, String)>,
+    /// When the file was an environment export, the environment it carries.
+    /// Such an import creates or updates an environment and no interfaces.
+    pub environment: Option<ImportedEnvironment>,
     pub warnings: Vec<String>,
 }
 
@@ -75,6 +89,15 @@ pub fn import_text(text: &str) -> Result<ImportOutcome, String> {
         .or_else(|_| serde_yaml::from_str::<Value>(trimmed))
         .map_err(|e| format!("无法解析 JSON / YAML：{e}"))?;
 
+    let format = value
+        .get("format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if format == "rustapi-environment" || format == "apifox-environment" {
+        return import_environment(&value);
+    }
+
     if value.get("openapi").is_some() || value.get("swagger").is_some() {
         import_openapi(&value)
     } else if value.get("info").is_some() && value.get("item").is_some() {
@@ -82,8 +105,62 @@ pub fn import_text(text: &str) -> Result<ImportOutcome, String> {
     } else if value.get("requests").is_some() {
         Err("暂不支持该导出格式，请使用 Postman Collection v2 或 OpenAPI 3".to_string())
     } else {
-        Err("无法识别格式：支持 cURL、OpenAPI/Swagger、Postman Collection".to_string())
+        Err(
+            "无法识别格式：支持 cURL、OpenAPI/Swagger、Postman Collection，以及本应用导出的环境 JSON"
+                .to_string(),
+        )
     }
+}
+
+/// Read an environment export written by "导出环境". The shape is
+/// `{format, version, name, variables:[{key,value,description,enabled}]}`;
+/// older or hand-written files may leave `description`/`enabled` out, so both
+/// are optional.
+fn import_environment(value: &Value) -> Result<ImportOutcome, String> {
+    let name = value
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("导入的环境")
+        .to_string();
+    let mut vars = Vec::new();
+    if let Some(list) = value.get("variables").and_then(|v| v.as_array()) {
+        for row in list {
+            let key = row
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let value_text = match row.get("value") {
+                Some(Value::String(text)) => text.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            let description = row
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let enabled = row.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut variable = KvRow::new(&key, &value_text, &description);
+            variable.enabled = enabled;
+            vars.push(variable);
+        }
+    }
+    if vars.is_empty() {
+        return Err("这个环境文件里没有可导入的变量".to_string());
+    }
+    Ok(ImportOutcome {
+        source: name.clone(),
+        environment: Some(ImportedEnvironment { name, vars }),
+        ..Default::default()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -415,9 +492,21 @@ fn import_openapi(root: &Value) -> Result<ImportOutcome, String> {
                 let example = obj
                     .get("example")
                     .or_else(|| obj.get("default"))
-                    .or_else(|| obj.get("schema").and_then(|s| s.get("example")))
-                    .or_else(|| obj.get("schema").and_then(|s| s.get("default")))
                     .map(value_to_string)
+                    // OpenAPI lets a parameter carry an `examples` map instead
+                    // of one `example`; the first entry is the value the
+                    // original's getExampleValueAndSummary uses.
+                    .or_else(|| first_named_example(root, p).map(|value| value_to_string(&value)))
+                    .or_else(|| {
+                        obj.get("schema")
+                            .and_then(|s| s.get("example"))
+                            .map(value_to_string)
+                    })
+                    .or_else(|| {
+                        obj.get("schema")
+                            .and_then(|s| s.get("default"))
+                            .map(value_to_string)
+                    })
                     .unwrap_or_else(|| placeholder_for_param(root, obj, pname));
                 match location {
                     "header" => headers.push(KvRow::new(pname, &example, desc)),
@@ -437,10 +526,7 @@ fn import_openapi(root: &Value) -> Result<ImportOutcome, String> {
             api.headers = headers;
             api.cookies = cookies;
 
-            if let Some(body) = request_body_example(root, op) {
-                api.body_mode = BodyMode::Json;
-                api.body = body;
-            }
+            apply_request_body(root, op, &mut api);
 
             // Every status in the document becomes its own response
             // definition, each with the document's description, headers,
@@ -762,6 +848,441 @@ fn placeholder_for_param(root: &Value, param: &Map<String, Value>, name: &str) -
     }
 }
 
+/// Whether a media-type key (which may carry parameters such as
+/// `; charset=utf-8` or `; boundary=…`) is the given type.
+fn is_media_type(key: &str, wanted: &str) -> bool {
+    key.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case(wanted)
+}
+
+fn is_form_media_type(key: &str) -> bool {
+    is_media_type(key, "multipart/form-data")
+        || is_media_type(key, "application/x-www-form-urlencoded")
+}
+
+/// Read one property's declared value: the first of `examples`, then
+/// `example`, then `default`. The original's `schemaToBodyParameter`
+/// (92801.9aa60961.async.js @ 51,497) checks them in that order (@ 52,339 /
+/// 52,418 / 52,464) and leaves the value empty when none is declared.
+fn schema_example_value(schema: &Value) -> Option<Value> {
+    schema
+        .get("examples")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .cloned()
+        .or_else(|| schema.get("example").cloned())
+        .or_else(|| schema.get("default").cloned())
+}
+
+/// Collect the object properties of a schema, resolving `$ref` and merging
+/// `allOf` parts. Depth and reference guards keep a recursive schema finite.
+fn collect_form_properties(
+    root: &Value,
+    schema: &Value,
+    out: &mut Vec<(String, Value)>,
+    depth: usize,
+    seen: &mut Vec<String>,
+) {
+    if depth > 5 {
+        return;
+    }
+    if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
+        if seen.iter().any(|r| r == reference) {
+            return;
+        }
+        seen.push(reference.to_string());
+        collect_form_properties(root, resolve_ref(root, schema), out, depth + 1, seen);
+        seen.pop();
+        return;
+    }
+    if let Some(parts) = schema.get("allOf").and_then(|v| v.as_array()) {
+        for part in parts {
+            collect_form_properties(root, part, out, depth + 1, seen);
+        }
+    }
+    if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+        for (name, prop) in props {
+            out.push((name.clone(), prop.clone()));
+        }
+    }
+}
+
+fn collect_form_required(
+    root: &Value,
+    schema: &Value,
+    out: &mut Vec<String>,
+    depth: usize,
+    seen: &mut Vec<String>,
+) {
+    if depth > 5 {
+        return;
+    }
+    if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
+        if seen.iter().any(|r| r == reference) {
+            return;
+        }
+        seen.push(reference.to_string());
+        collect_form_required(root, resolve_ref(root, schema), out, depth + 1, seen);
+        seen.pop();
+        return;
+    }
+    if let Some(parts) = schema.get("allOf").and_then(|v| v.as_array()) {
+        for part in parts {
+            collect_form_required(root, part, out, depth + 1, seen);
+        }
+    }
+    if let Some(list) = schema.get("required").and_then(|v| v.as_array()) {
+        for name in list.iter().filter_map(|v| v.as_str()) {
+            if !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+}
+
+/// The body-row type a schema maps to. The original
+/// `schemaToBodyParameter` (92801.9aa60961.async.js @ 51,497) turns
+/// `format: binary` into a file only for form-data (byte 52,123–52,159),
+/// a referenced object into an object, and otherwise keeps the schema type.
+fn form_row_kind(root: &Value, schema: &Value, form_data: bool) -> String {
+    let resolved = resolve_ref(root, schema);
+    let format = resolved.get("format").and_then(|v| v.as_str());
+    let ty = resolved.get("type").and_then(|v| v.as_str());
+    if form_data && (ty == Some("file") || format == Some("binary")) {
+        return "file".to_string();
+    }
+    if ty == Some("object") || resolved.get("properties").is_some() {
+        return "object".to_string();
+    }
+    schema_kind(resolved)
+}
+
+fn form_row_value(schema: &Value, kind: &str) -> String {
+    if kind == "file" || kind == "object" || kind == "array" {
+        return String::new();
+    }
+    schema_example_value(schema)
+        .map(|v| value_to_string(&v))
+        .unwrap_or_default()
+}
+
+/// The single sample element of an array property. Its own type decides how
+/// the nested editor renders it (a file element gets a file picker).
+fn form_array_element(
+    root: &Value,
+    items: &Value,
+    form_data: bool,
+    depth: usize,
+    seen: &mut Vec<String>,
+) -> KvRow {
+    let kind = form_row_kind(root, items, form_data);
+    let resolved = resolve_ref(root, items);
+    let mut child = KvRow::empty();
+    child.kind = kind.clone();
+    child.required = false;
+    if kind == "object" {
+        child.children = form_rows_from_schema(root, resolved, form_data, depth + 1, seen);
+    } else if kind == "array" {
+        if let Some(next) = resolved.get("items") {
+            child.children = vec![form_array_element(root, next, form_data, depth + 1, seen)];
+        }
+    } else {
+        child.value = form_row_value(resolved, &kind);
+    }
+    child
+}
+
+fn build_form_row(
+    root: &Value,
+    name: &str,
+    schema: &Value,
+    required: bool,
+    form_data: bool,
+    depth: usize,
+    seen: &mut Vec<String>,
+) -> KvRow {
+    let resolved = resolve_ref(root, schema);
+    let kind = form_row_kind(root, resolved, form_data);
+    let description = resolved
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut row = KvRow::new(name, "", description);
+    row.kind = kind.clone();
+    row.required = required;
+    row.enabled = true;
+    match kind.as_str() {
+        "object" => {
+            row.children = form_rows_from_schema(root, resolved, form_data, depth + 1, seen);
+        }
+        "array" => {
+            if let Some(items) = resolved.get("items") {
+                row.children = vec![form_array_element(root, items, form_data, depth + 1, seen)];
+            }
+        }
+        _ => {
+            row.value = form_row_value(resolved, &kind);
+        }
+    }
+    row
+}
+
+fn form_rows_from_schema(
+    root: &Value,
+    schema: &Value,
+    form_data: bool,
+    depth: usize,
+    seen: &mut Vec<String>,
+) -> Vec<KvRow> {
+    if depth > 5 || schema.is_null() {
+        return Vec::new();
+    }
+    let mut properties = Vec::new();
+    collect_form_properties(root, schema, &mut properties, depth, seen);
+    let mut required = Vec::new();
+    collect_form_required(root, schema, &mut required, depth, seen);
+    properties
+        .into_iter()
+        .map(|(name, property)| {
+            let is_required = required.iter().any(|n| n == &name);
+            build_form_row(root, &name, &property, is_required, form_data, depth, seen)
+        })
+        .collect()
+}
+
+fn form_rows_from_media(root: &Value, media: &Value, form_data: bool) -> Vec<KvRow> {
+    let Some(schema) = media.get("schema") else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    form_rows_from_schema(root, schema, form_data, 0, &mut seen)
+}
+
+fn form_rows_preview(rows: &[KvRow]) -> String {
+    rows.iter()
+        .map(|row| {
+            if row.kind == "file" {
+                format!("{}=<文件>", row.key)
+            } else {
+                format!("{}={}", row.key, row.value)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Choose the body representation the document declares. This follows the
+/// original's `handleRequestBody` (92801.9aa60961.async.js @ 53,652):
+/// `multipart/form-data` becomes a form-data body (branch @ 54,528) with its
+/// schema properties as rows, `application/x-www-form-urlencoded` becomes an
+/// x-www-form-urlencoded body (@ 54,813), and everything else keeps the JSON
+/// / raw example path.
+fn apply_request_body(root: &Value, op: &Value, api: &mut ApiDef) {
+    if let Some(body) = op.get("requestBody") {
+        let body = resolve_ref(root, body);
+        if let Some(content) = body.get("content").and_then(|v| v.as_object()) {
+            if let Some((_, media)) = content
+                .iter()
+                .find(|(key, _)| is_media_type(key, "multipart/form-data"))
+            {
+                api.body_mode = BodyMode::Multipart;
+                api.body_rows = form_rows_from_media(root, media, true);
+                api.body = form_rows_preview(&api.body_rows);
+                return;
+            }
+            if let Some((_, media)) = content
+                .iter()
+                .find(|(key, _)| is_media_type(key, "application/x-www-form-urlencoded"))
+            {
+                api.body_mode = BodyMode::FormUrlEncoded;
+                api.body_rows = form_rows_from_media(root, media, false);
+                api.body = form_rows_preview(&api.body_rows);
+                return;
+            }
+        }
+    }
+
+    // Swagger 2 declares form fields as ordinary parameters with
+    // `in: formData`. The original converts a Swagger 2 document with
+    // swagger2openapi before importing it (`77396.0094ec4c.async.js`, module
+    // 203935, `convertObj` @ byte 28,073, called from 92801 @ 161,347 with
+    // `warnOnly` + `patch`), and that converter decides the media type:
+    // `application/x-www-form-urlencoded` by default (@ 9,177),
+    // `multipart/form-data` when `consumes` names it (@ 9,229), and otherwise
+    // multipart only when there is no `consumes` at all and the operation has
+    // a `type: file` or `string`/`binary` parameter (@ 9,333 / 9,393).
+    if let Some(params) = op.get("parameters").and_then(|v| v.as_array()) {
+        let mut consumes: Vec<String> = Vec::new();
+        for holder in [Some(op), Some(root)] {
+            if let Some(list) = holder
+                .and_then(|h| h.get("consumes"))
+                .and_then(|v| v.as_array())
+            {
+                for item in list.iter().filter_map(|v| v.as_str()) {
+                    consumes.push(item.to_ascii_lowercase());
+                }
+            }
+        }
+        let multipart_declared = consumes.iter().any(|c| c.contains("multipart/form-data"));
+        let has_file_param = params.iter().any(|param| {
+            let param = resolve_ref(root, param);
+            if param.get("in").and_then(|v| v.as_str()) != Some("formData") {
+                return false;
+            }
+            let ty = param.get("type").and_then(|v| v.as_str());
+            let format = param.get("format").and_then(|v| v.as_str());
+            ty == Some("file") || (ty == Some("string") && format == Some("binary"))
+        });
+        let urlencoded = !(multipart_declared || (consumes.is_empty() && has_file_param));
+        let mut rows: Vec<KvRow> = Vec::new();
+        for param in params {
+            let param = resolve_ref(root, param);
+            if param.get("in").and_then(|v| v.as_str()) != Some("formData") {
+                continue;
+            }
+            let name = param.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let required = param
+                .get("required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut seen = Vec::new();
+            rows.push(build_form_row(
+                root,
+                name,
+                param,
+                required,
+                !urlencoded,
+                0,
+                &mut seen,
+            ));
+        }
+        if !rows.is_empty() {
+            api.body_mode = if urlencoded {
+                BodyMode::FormUrlEncoded
+            } else {
+                BodyMode::Multipart
+            };
+            api.body_rows = rows;
+            api.body = form_rows_preview(&api.body_rows);
+            return;
+        }
+    }
+
+    // A JSON/raw media type keeps every named example. The first one becomes
+    // the body the editor opens and a send uses, so switching the “示例” tab
+    // is all the person has to do (the original stores examples[0].value as
+    // the case data at 92801 byte 55,670).
+    if let Some((_, media)) = request_body_media(root, op) {
+        collect_request_body_examples(root, media, &mut api.body_examples);
+        if !api.body_examples.is_empty() {
+            api.body_mode = BodyMode::Json;
+            api.selected_body_example = 0;
+            api.body = api.body_examples[0].body.clone();
+            return;
+        }
+    }
+
+    if let Some(body) = request_body_example(root, op) {
+        api.body_mode = BodyMode::Json;
+        api.body = body;
+    }
+}
+
+/// The media type a request body declares, preferring JSON exactly like the
+/// rest of the importer: `application/json`, then any `*json*`, then the
+/// first non-form media type, then anything.
+fn request_body_media<'a>(root: &'a Value, op: &'a Value) -> Option<(&'a str, &'a Value)> {
+    let body = resolve_ref(root, op.get("requestBody")?);
+    let content = body.get("content")?.as_object()?;
+    let (key, media) = content
+        .get_key_value("application/json")
+        .or_else(|| {
+            content
+                .iter()
+                .find(|(key, _)| key.as_str().contains("json"))
+        })
+        .or_else(|| content.iter().find(|(key, _)| !is_form_media_type(key)))
+        .or_else(|| content.iter().next())?;
+    Some((key.as_str(), media))
+}
+
+/// The first value of an `examples` map, with `$ref`s resolved. Used for
+/// parameters that declare several examples instead of one.
+fn first_named_example(root: &Value, obj: &Value) -> Option<Value> {
+    let examples = obj.get("examples")?.as_object()?;
+    let (_, example) = examples.iter().next()?;
+    let example = resolve_ref(root, example);
+    Some(
+        example
+            .get("value")
+            .cloned()
+            .unwrap_or_else(|| example.clone()),
+    )
+}
+
+/// The named examples of a request-body media type. Unlike a response, two
+/// entries with the same body are still two tabs: each OpenAPI key is a
+/// separate example (handleOASExamples @ 55,500 pushes every entry).
+fn collect_request_body_examples(root: &Value, media: &Value, out: &mut Vec<ResponseExample>) {
+    if let Some(examples) = media.get("examples").and_then(|v| v.as_object()) {
+        for (key, example) in examples {
+            let example = resolve_ref(root, example);
+            let value = example.get("value").unwrap_or(example);
+            let name = example
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|summary| !summary.is_empty())
+                .unwrap_or(key);
+            let name = utf16_prefix(name, 100);
+            let description = example
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            // `handleOASExamples` cuts the map key too: `y = a.slice(0,100)`
+            // is stored as `oasKey` (92801.9aa60961.async.js, byte 56,626).
+            // Response examples keep the full key (`oasKey:n`), but a request
+            // body example does not, so the two paths differ here.
+            push_named_example(
+                out,
+                &name,
+                &pretty_json(&value.to_string()),
+                &utf16_prefix(key, 100),
+                description,
+                &example_extensions(example),
+            );
+        }
+        return;
+    }
+    // A media type with only one `example` (no `examples` map) stays a plain
+    // body: the original stores it as `example`, not as a one-entry examples
+    // array, so there is no tab strip. request_body_example reads it.
+}
+
+/// Push one request-body example without de-duplicating equal bodies: the
+/// OpenAPI map key, not the body, is what names the tab.
+fn push_named_example(
+    out: &mut Vec<ResponseExample>,
+    name: &str,
+    body: &str,
+    oas_key: &str,
+    description: &str,
+    oas_extensions: &str,
+) {
+    let mut example = ResponseExample::new(name, body);
+    example.oas_key = oas_key.trim().to_string();
+    example.description = description.trim().to_string();
+    example.oas_extensions = oas_extensions.trim().to_string();
+    out.push(example);
+}
+
 fn request_body_example(root: &Value, op: &Value) -> Option<String> {
     if let Some(body) = op.get("requestBody") {
         let body = resolve_ref(root, body);
@@ -774,8 +1295,23 @@ fn request_body_example(root: &Value, op: &Value) -> Option<String> {
                     .find(|(k, _)| k.contains("json"))
                     .map(|(_, v)| v)
             })
+            .or_else(|| {
+                content
+                    .iter()
+                    .find(|(key, _)| !is_form_media_type(key))
+                    .map(|(_, v)| v)
+            })
             .or_else(|| content.values().next());
         let media = media?;
+        if let Some((_, example)) = media
+            .get("examples")
+            .and_then(|v| v.as_object())
+            .and_then(|examples| examples.iter().next())
+        {
+            let example = resolve_ref(root, example);
+            let value = example.get("value").unwrap_or(example);
+            return Some(pretty_json(&value.to_string()));
+        }
         if let Some(example) = media.get("example") {
             return Some(pretty_json(&example.to_string()));
         }
@@ -811,20 +1347,47 @@ fn parse_responses(root: &Value, op: &Value) -> Vec<ResponseDefinition> {
     let Some(map) = op.get("responses").and_then(|v| v.as_object()) else {
         return Vec::new();
     };
+    // Apifox keeps extra statuses in `x-apifox-additional-responses`, an
+    // array of response objects each carrying its own `statusCode`. The
+    // original's `handleResponses` (module 364035, byte 60,087) skips exactly
+    // this key in the normal walk and then processes its array entries through
+    // the same `processSingleResponse`; the key itself is built as
+    // `"x-" + app + "-additional-responses"` by `expendResponsesKey`
+    // (byte 144,028). Without this, the array would look like one more
+    // non-numeric key and become a bogus 200 response.
+    const ADDITIONAL_RESPONSES_KEY: &str = "x-apifox-additional-responses";
     let mut ordered: Vec<(u16, &Value)> = map
         .iter()
+        .filter(|(code, _)| code.as_str() != ADDITIONAL_RESPONSES_KEY)
         .map(|(code, response)| {
-            // The original imports every response key: `handleResponses`
-            // (module 364035, byte 60,087) walks `Object.keys(responses)`
-            // without filtering, and `processSingleResponse` (byte 56,898)
-            // stores `code: isNaN(Number(t)) ? 200 : Number(t)` (byte
-            // 57,329). So `default` and a range key such as `2XX` become a
-            // 200 response instead of being dropped; numeric keys keep their
+            // The original imports every other response key: `handleResponses`
+            // walks `Object.keys(responses)` and `processSingleResponse`
+            // (byte 56,898) stores `code: isNaN(Number(t)) ? 200 : Number(t)`
+            // (byte 57,329). So `default` and a range key such as `2XX` become
+            // a 200 response instead of being dropped; numeric keys keep their
             // value, and the rows are stably sorted by code afterwards.
             let status = code.parse::<u16>().unwrap_or(200);
             (status, resolve_ref(root, response))
         })
         .collect();
+    if let Some(extra) = map
+        .get(ADDITIONAL_RESPONSES_KEY)
+        .and_then(|value| value.as_array())
+    {
+        for response in extra {
+            if let Some(status) = response
+                .get("statusCode")
+                .and_then(|value| match value {
+                    Value::Number(number) => number.as_u64(),
+                    Value::String(text) => text.parse::<u64>().ok(),
+                    _ => None,
+                })
+                .and_then(|status| u16::try_from(status).ok())
+            {
+                ordered.push((status, resolve_ref(root, response)));
+            }
+        }
+    }
     ordered.sort_by_key(|(status, _)| *status);
     ordered
         .into_iter()
@@ -2030,5 +2593,486 @@ mod gateway_tests {
             .map(|r| r.description.as_str())
             .collect();
         assert_eq!(labels, vec!["ok", "fallback", "range"]);
+    }
+
+    #[test]
+    fn apifox_additional_responses_are_imported_not_mistaken_for_200() {
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Additional responses" },
+  "paths": {
+    "/v1/session": {
+      "post": {
+        "summary": "Lock",
+        "responses": {
+          "200": { "description": "Ok" },
+          "x-apifox-additional-responses": [
+            { "statusCode": 423, "description": "Locked (SESSION_BUSY)" },
+            { "statusCode": "202", "description": "Accepted" }
+          ]
+        }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let api = &out.apis[0];
+        // `handleResponses` @ 60,087 skips exactly this key in the normal walk
+        // and then feeds each array entry (with its own `statusCode`) through
+        // the same response parser; it is not an extra 200 response.
+        let statuses: Vec<u16> = api.responses.iter().map(|r| r.status).collect();
+        assert_eq!(statuses, vec![200, 202, 423]);
+        let labels: Vec<&str> = api
+            .responses
+            .iter()
+            .map(|r| r.description.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Ok", "Accepted", "Locked (SESSION_BUSY)"]);
+    }
+
+    #[test]
+    fn openapi_request_body_keeps_every_named_example() {
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Rename" },
+  "paths": {
+    "/api/hermes/skills/{category}/{skill}/files/rename": {
+      "post": {
+        "summary": "Rename file or folder in draft(草稿内重命名)",
+        "parameters": [
+          { "$ref": "#/components/parameters/SkillCategory" },
+          { "name": "source", "in": "query", "examples": { "s1": { "value": "draft" }, "s2": { "value": "published" } } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                  "from": { "type": "string", "example": "scripts/a.py" },
+                  "to": { "type": "string", "example": "scripts/b.py" }
+                }
+              },
+              "examples": {
+                "22_rename_file": {
+                  "summary": "重命名文件",
+                  "value": { "from": "refs/notes.md", "to": "refs/notes-renamed.md" }
+                },
+                "23_rename_dir": {
+                  "summary": "重命名文件夹",
+                  "value": { "from": "refs", "to": "docs" }
+                },
+                "24_rename_skill_md_400": {
+                  "summary": "禁止重命名 SKILL.md",
+                  "value": { "from": "SKILL.md", "to": "SKILL.bak.md" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Renamed",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" },
+                "examples": {
+                  "22_rename_file": {
+                    "summary": "重命名文件成功",
+                    "value": { "success": true, "path": "refs/notes-renamed.md", "from": "refs/notes.md" }
+                  },
+                  "23_rename_dir": {
+                    "summary": "重命名文件夹成功",
+                    "value": { "success": true, "path": "docs", "from": "refs" }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path / protected SKILL.md",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" },
+                "examples": {
+                  "24_rename_skill_md_400": {
+                    "summary": "protected_skill_md",
+                    "value": { "error": "Cannot rename SKILL.md", "code": "protected_skill_md" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "SkillCategory": { "name": "category", "in": "path", "required": true, "schema": { "type": "string" } }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_mode, BodyMode::Json);
+        // Every examples-map entry becomes a tab, in document order, named by
+        // summary and keeping the key (handleOASExamples @ 55,500).
+        let names: Vec<&str> = api
+            .body_examples
+            .iter()
+            .map(|example| example.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["重命名文件", "重命名文件夹", "禁止重命名 SKILL.md"]
+        );
+        let keys: Vec<&str> = api
+            .body_examples
+            .iter()
+            .map(|example| example.oas_key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["22_rename_file", "23_rename_dir", "24_rename_skill_md_400"]
+        );
+        assert_eq!(api.selected_body_example, 0);
+        assert_eq!(api.body, api.body_examples[0].body);
+        assert!(api.body.contains("\"refs/notes.md\""));
+        assert!(api.body.contains("\"refs/notes-renamed.md\""));
+        // Parameter-level `examples` also feed the 示例 value column.
+        let source = api.params.iter().find(|row| row.key == "source").unwrap();
+        assert_eq!(source.value, "draft");
+        // The response examples still come from their own maps.
+        assert_eq!(api.responses[0].examples.len(), 2);
+        assert_eq!(api.responses[0].examples[0].name, "重命名文件成功");
+        assert_eq!(api.responses[1].status, 400);
+        assert_eq!(api.responses[1].examples.len(), 1);
+        assert_eq!(api.responses[1].examples[0].name, "protected_skill_md");
+    }
+
+    #[test]
+    fn request_body_examples_with_the_same_value_keep_both_tabs() {
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Same body" },
+  "paths": {
+    "/same": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "examples": {
+                "a": { "summary": "A", "value": { "x": 1 } },
+                "b": { "summary": "B", "value": { "x": 1 } }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "ok" } }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_examples.len(), 2);
+        assert_eq!(api.body_examples[0].oas_key, "a");
+        assert_eq!(api.body_examples[1].oas_key, "b");
+    }
+
+    #[test]
+    fn request_body_example_oas_key_is_cut_at_100_utf16_units() {
+        // `handleOASExamples` stores `oasKey` as the map key sliced to 100
+        // UTF-16 units (`y = a.slice(0,100)` @ byte 56,626); a response
+        // example instead keeps the full key (`oasKey:n` @ 57,618).
+        let long_key = "k".repeat(120);
+        let doc = format!(
+            r##"{{
+  "openapi": "3.0.3",
+  "info": {{ "title": "Long key" }},
+  "paths": {{
+    "/long": {{
+      "post": {{
+        "requestBody": {{
+          "content": {{
+            "application/json": {{
+              "examples": {{
+                "{long_key}": {{ "summary": "Long", "value": {{ "x": 1 }} }}
+              }}
+            }}
+          }}
+        }},
+        "responses": {{
+          "200": {{
+            "description": "ok",
+            "content": {{
+              "application/json": {{
+                "schema": {{ "type": "object" }},
+                "examples": {{
+                  "{long_key}": {{ "summary": "Long", "value": {{ "ok": true }} }}
+                }}
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}
+}}"##
+        );
+        let out = import_text(&doc).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_examples.len(), 1);
+        assert_eq!(api.body_examples[0].oas_key, "k".repeat(100));
+        // The response-example path keeps the full key.
+        assert_eq!(api.responses[0].examples[0].oas_key, "k".repeat(120));
+    }
+
+    #[test]
+    fn openapi_multipart_binary_becomes_a_file_form_row() {
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Files" },
+  "paths": {
+    "/third/v1/upload": {
+      "post": {
+        "tags": ["Files"],
+        "summary": "[三方/ApiKey] Upload file(上传)",
+        "parameters": [
+          { "name": "userId", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "上传文件字段（可多 part）。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "成功" } }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let api = &out.apis[0];
+        // `handleRequestBody` @ 53,652 sends multipart/form-data down
+        // `schemaToBodyParameter` (@ 51,497), where `format: binary` is the
+        // file type (@ 52,123–52,159); the row keeps the property's
+        // description and required flag (@ 52,847).
+        assert_eq!(api.body_mode, BodyMode::Multipart);
+        assert_eq!(api.body_rows.len(), 1, "{:?}", api.body_rows);
+        assert_eq!(api.body_rows[0].key, "file");
+        assert_eq!(api.body_rows[0].kind, "file");
+        assert!(api.body_rows[0].value.is_empty());
+        assert_eq!(api.body_rows[0].desc, "上传文件字段（可多 part）。");
+        assert!(api.body_rows[0].enabled);
+    }
+
+    #[test]
+    fn openapi_multipart_mixes_text_and_file_rows() {
+        let doc = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Upload", "version": "1"},
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "multipart/form-data; boundary=xyz": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["file"],
+                                        "properties": {
+                                            "name": {"type": "string", "example": "second", "examples": ["first"], "description": "姓名"},
+                                            "file": {"type": "string", "format": "binary"},
+                                            "meta": {
+                                                "type": "object",
+                                                "properties": {"note": {"type": "string", "example": "hi"}}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "responses": {"200": {"description": "ok"}}
+                    }
+                }
+            }
+        });
+        let out = import_text(&doc.to_string()).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_mode, BodyMode::Multipart);
+        assert_eq!(api.body_rows.len(), 3);
+        assert_eq!(api.body_rows[0].key, "name");
+        assert_eq!(api.body_rows[0].value, "first");
+        let file = &api.body_rows[1];
+        assert_eq!(file.key, "file");
+        assert_eq!(file.kind, "file");
+        assert!(file.required);
+        let meta = &api.body_rows[2];
+        assert_eq!(meta.kind, "object");
+        assert_eq!(meta.children.len(), 1);
+        assert_eq!(meta.children[0].key, "note");
+        assert_eq!(meta.children[0].value, "hi");
+    }
+
+    #[test]
+    fn openapi_urlencoded_body_becomes_form_rows() {
+        let doc = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Form", "version": "1"},
+            "paths": {
+                "/login": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/x-www-form-urlencoded": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "user": {"type": "string", "example": "ada"},
+                                            "avatar": {"type": "string", "format": "binary"},
+                                            "remember": {"type": "boolean", "default": true}
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "responses": {"200": {"description": "ok"}}
+                    }
+                }
+            }
+        });
+        let out = import_text(&doc.to_string()).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_mode, BodyMode::FormUrlEncoded);
+        assert_eq!(api.body_rows.len(), 3);
+        assert_eq!(api.body_rows[0].value, "ada");
+        // `format: binary` is a file only under form-data; urlencoded keeps
+        // the schema's string type (the original passes an empty media type).
+        assert_eq!(api.body_rows[1].kind, "string");
+        assert_eq!(api.body_rows[2].kind, "boolean");
+        assert_eq!(api.body_rows[2].value, "true");
+    }
+
+    #[test]
+    fn swagger2_formdata_file_parameter_becomes_a_file_row() {
+        let doc = serde_json::json!({
+            "swagger": "2.0",
+            "info": {"title": "Upload", "version": "1"},
+            "consumes": ["multipart/form-data"],
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "parameters": [
+                            {"name": "note", "in": "formData", "type": "string", "description": "备注"},
+                            {"name": "file", "in": "formData", "type": "file", "required": true, "description": "文件"}
+                        ],
+                        "responses": {"200": {"description": "ok"}}
+                    }
+                }
+            }
+        });
+        let out = import_text(&doc.to_string()).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_mode, BodyMode::Multipart);
+        assert_eq!(api.body_rows.len(), 2);
+        assert_eq!(api.body_rows[0].key, "note");
+        assert_eq!(api.body_rows[0].kind, "string");
+        assert_eq!(api.body_rows[1].key, "file");
+        assert_eq!(api.body_rows[1].kind, "file");
+        assert!(api.body_rows[1].required);
+    }
+
+    #[test]
+    fn swagger2_formdata_without_consumes_and_without_file_is_urlencoded() {
+        // swagger2openapi starts at application/x-www-form-urlencoded (@ 9,177)
+        // and only picks multipart for a file parameter when `consumes` is
+        // absent (@ 9,333 / 9,393).
+        let doc = serde_json::json!({
+            "swagger": "2.0",
+            "info": {"title": "Login", "version": "1"},
+            "paths": {
+                "/login": {
+                    "post": {
+                        "parameters": [
+                            {"name": "user", "in": "formData", "type": "string"},
+                            {"name": "remember", "in": "formData", "type": "boolean"}
+                        ],
+                        "responses": {"200": {"description": "ok"}}
+                    }
+                }
+            }
+        });
+        let out = import_text(&doc.to_string()).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_mode, BodyMode::FormUrlEncoded);
+        assert_eq!(api.body_rows.len(), 2);
+        assert_eq!(api.body_rows[0].key, "user");
+        assert_eq!(api.body_rows[1].kind, "boolean");
+    }
+
+    #[test]
+    fn swagger2_formdata_without_consumes_but_with_file_is_multipart() {
+        let doc = serde_json::json!({
+            "swagger": "2.0",
+            "info": {"title": "Upload", "version": "1"},
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "parameters": [
+                            {"name": "note", "in": "formData", "type": "string"},
+                            {"name": "file", "in": "formData", "type": "file", "required": true}
+                        ],
+                        "responses": {"200": {"description": "ok"}}
+                    }
+                }
+            }
+        });
+        let out = import_text(&doc.to_string()).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_mode, BodyMode::Multipart);
+        assert_eq!(api.body_rows[1].kind, "file");
+    }
+
+    #[test]
+    fn swagger2_formdata_with_non_multipart_consumes_stays_urlencoded() {
+        // A non-empty `consumes` keeps the urlencoded default even with a
+        // file parameter; the converter turns the file into string/binary, so
+        // the urlencoded importer renders it as a text row (92801 only marks
+        // File under `form-data`).
+        let doc = serde_json::json!({
+            "swagger": "2.0",
+            "info": {"title": "Upload", "version": "1"},
+            "consumes": ["application/json"],
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "parameters": [
+                            {"name": "file", "in": "formData", "type": "file"},
+                            {"name": "note", "in": "formData", "type": "string"}
+                        ],
+                        "responses": {"200": {"description": "ok"}}
+                    }
+                }
+            }
+        });
+        let out = import_text(&doc.to_string()).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_mode, BodyMode::FormUrlEncoded);
+        assert_eq!(api.body_rows[0].kind, "string");
     }
 }

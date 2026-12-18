@@ -176,17 +176,48 @@ pub fn to_openapi(ws: &Workspace) -> Value {
             "responses": responses
         });
 
-        if api.body_mode == BodyMode::Json && !api.body.trim().is_empty() {
-            if let Ok(example) = serde_json::from_str::<Value>(&api.body) {
-                op["requestBody"] = json!({
-                    "content": {
-                        "application/json": {
-                            "schema": {"type": "object"},
-                            "example": example
+        if api.body_mode == BodyMode::Json
+            && (!api.body.trim().is_empty() || !api.body_examples.is_empty())
+        {
+            let body_value = serde_json::from_str::<Value>(&api.body).ok();
+            let mut media = Map::new();
+            media.insert("schema".to_string(), json!({"type": "object"}));
+            if !api.body_examples.is_empty() {
+                // The examples map is what the original writes back for a
+                // request body (`handleOASExamples` in reverse): the OAS key
+                // names the entry, and summary / description / value sit
+                // beside it. A tab the person typed in keeps its own value.
+                let mut examples = Map::new();
+                for (index, example) in api.body_examples.iter().enumerate() {
+                    let value = if example.body.trim().is_empty() {
+                        match body_value.clone() {
+                            Some(value) => value,
+                            None => Value::String(example.body.clone()),
                         }
+                    } else {
+                        serde_json::from_str::<Value>(&example.body)
+                            .unwrap_or_else(|_| Value::String(example.body.clone()))
+                    };
+                    let mut item = example_extensions(example);
+                    if !example.name.trim().is_empty() {
+                        item.insert("summary".to_string(), json!(example.name.trim()));
                     }
-                });
+                    if !example.description.trim().is_empty() {
+                        item.insert("description".to_string(), json!(example.description.trim()));
+                    }
+                    item.insert("value".to_string(), value);
+                    let key = example_key(example, index, &examples);
+                    examples.insert(key, Value::Object(item));
+                }
+                media.insert("examples".to_string(), Value::Object(examples));
+            } else if let Some(example) = body_value {
+                media.insert("example".to_string(), example);
             }
+            op["requestBody"] = json!({
+                "content": {
+                    "application/json": Value::Object(media)
+                }
+            });
         }
         let example = if !api.mock_body.trim().is_empty() {
             serde_json::from_str::<Value>(&api.mock_body).ok()
@@ -428,6 +459,48 @@ mod tests {
         assert_eq!(example.name, "续聊");
         assert_eq!(example.description, "继续上一次的对话");
         assert_eq!(example.oas_extensions, r#"{"x-code":"A"}"#);
+    }
+
+    #[test]
+    fn request_body_examples_are_written_to_the_media_examples_map() {
+        let mut ws = seed::demo_workspace();
+        let api = ws.apis.first_mut().expect("seed has an interface");
+        api.method = "POST".to_string();
+        api.url = "/api/hermes/skills/{category}/{skill}/files/rename".to_string();
+        api.body_mode = BodyMode::Json;
+        let mut first = ResponseExample::new(
+            "重命名文件",
+            r#"{"from":"refs/notes.md","to":"refs/notes-renamed.md"}"#,
+        );
+        first.oas_key = "22_rename_file".to_string();
+        let mut second = ResponseExample::new("重命名文件夹", r#"{"from":"refs","to":"docs"}"#);
+        second.oas_key = "23_rename_dir".to_string();
+        api.body = first.body.clone();
+        api.body_examples = vec![first, second];
+        api.selected_body_example = 0;
+
+        let document = to_openapi(&ws);
+        let media = &document["paths"]["/api/hermes/skills/{category}/{skill}/files/rename"]
+            ["post"]["requestBody"]["content"]["application/json"];
+        assert_eq!(media["examples"]["22_rename_file"]["summary"], "重命名文件");
+        assert_eq!(
+            media["examples"]["22_rename_file"]["value"]["to"],
+            "refs/notes-renamed.md"
+        );
+        assert_eq!(
+            media["examples"]["23_rename_dir"]["summary"],
+            "重命名文件夹"
+        );
+        assert!(media.get("example").is_none(), "named examples use the map");
+
+        let text = serde_json::to_string(&document).unwrap();
+        let out = crate::importer::import_text(&text).unwrap();
+        let api = &out.apis[0];
+        assert_eq!(api.body_examples.len(), 2);
+        assert_eq!(api.body_examples[0].name, "重命名文件");
+        assert_eq!(api.body_examples[0].oas_key, "22_rename_file");
+        assert_eq!(api.body_examples[1].oas_key, "23_rename_dir");
+        assert_eq!(api.body, api.body_examples[0].body);
     }
 
     #[test]
