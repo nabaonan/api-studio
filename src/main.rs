@@ -11,8 +11,45 @@ use nsh_platform_macos as platform;
 #[cfg(target_os = "windows")]
 use nsh_platform_windows as platform;
 
+/// The original launcher's closed-stdio guard, decompiled from
+/// `sub_100000608` @ `0x100000608`: `fstat(0)`, `fstat(1)`, `fstat(2)`; when a
+/// call fails with `EBADF` (errno 9) the stream is reopened on `/dev/null`,
+/// with `r` for stdin and `w` for stdout/stderr. macOS starts a Finder-launched
+/// app without a terminal, so those descriptors can be closed; the guard keeps
+/// the first log write from failing. The original uses `freopen` on the stdio
+/// streams; redirecting the same descriptors is equivalent and needs no
+/// `FILE *` access.
+#[cfg(target_os = "macos")]
+fn guard_closed_stdio() {
+    use std::mem::MaybeUninit;
+    unsafe {
+        for fd in 0..=2 {
+            let mut stat = MaybeUninit::<libc::stat>::uninit();
+            if libc::fstat(fd, stat.as_mut_ptr()) == 0 {
+                continue;
+            }
+            if *libc::__error() != libc::EBADF {
+                continue;
+            }
+            let flags = if fd == 0 { libc::O_RDONLY } else { libc::O_WRONLY };
+            let dev_null = libc::open(c"/dev/null".as_ptr(), flags);
+            if dev_null >= 0 {
+                libc::dup2(dev_null, fd);
+                if dev_null != fd {
+                    libc::close(dev_null);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
+    // Before anything can write to stdout or stderr (entry @ 0x1000005A8 calls
+    // the guard first as well).
+    #[cfg(target_os = "macos")]
+    guard_closed_stdio();
+
     let shot = screenshot_arg();
     #[cfg(target_os = "macos")]
     if let Some(path) = shot.clone() {
