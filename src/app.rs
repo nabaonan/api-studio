@@ -15698,6 +15698,31 @@ fn render_env(ctx: Ctx) -> AnyElement {
                             });
                         }),
                 )
+                .child(when(
+                    move || {
+                        ctx.rev.get();
+                        ctx.state.with(|s| {
+                            s.ws.env(env.id)
+                                .and_then(|e| base_url_warning(e.base_url()))
+                                .is_some()
+                        })
+                    },
+                    move || {
+                        vec![text(move || {
+                            ctx.rev.get();
+                            ctx.state
+                                .with(|s| {
+                                    s.ws.env(env.id)
+                                        .and_then(|e| base_url_warning(e.base_url()))
+                                        .unwrap_or_default()
+                                })
+                                .to_string()
+                        })
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::tok("warning"))
+                        .into_element()]
+                    },
+                ))
                 .child(ui::hint(
                     "所有接口的地址都拼在它后面。这里改完立即生效，接口页只显示、不能修改它。",
                 )),
@@ -19655,6 +19680,31 @@ fn env_edit_pane(ctx: Ctx) -> AnyElement {
                             });
                         }),
                 )
+                .child(when(
+                    move || {
+                        ctx.rev.get();
+                        ctx.state.with(|s| {
+                            s.ws.env(env.id)
+                                .and_then(|e| base_url_warning(e.base_url()))
+                                .is_some()
+                        })
+                    },
+                    move || {
+                        vec![text(move || {
+                            ctx.rev.get();
+                            ctx.state
+                                .with(|s| {
+                                    s.ws.env(env.id)
+                                        .and_then(|e| base_url_warning(e.base_url()))
+                                        .unwrap_or_default()
+                                })
+                                .to_string()
+                        })
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::tok("warning"))
+                        .into_element()]
+                    },
+                ))
                 .child(ui::hint("所有接口的地址都拼在它后面")),
         )
         .child(ui::caption("环境变量"))

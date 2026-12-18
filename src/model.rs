@@ -1092,6 +1092,36 @@ pub fn is_base_url_key(key: &str) -> bool {
     )
 }
 
+/// The warning the original shows under a 前置 URL field.
+///
+/// Decompiled from `tz` in `dist/renderer/11113.d597642f.async.js` at byte
+/// 46,883: a value ending in `/` gets the slash tip, and a host ending in
+/// `.your-api-server.com` (the product's placeholder) gets the "use your own
+/// server" tip. The texts are the original's locale strings
+/// (`preFixFormat.error.endWidthSlash` @ 178,442 and
+/// `preFixFormat.error.baseUrl` @ 178,565 in
+/// `dist/renderer/locale.zh-CN.afbdd220bc0b489d.js`). The rebuild's own
+/// placeholder host (`api.example.com`) is warned about too.
+pub fn base_url_warning(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.ends_with('/') {
+        return Some("建议前置 URL 不要斜杠（/）结尾；建议接口路径以斜杠（/）起始");
+    }
+    let host = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+        .and_then(|rest| rest.split('/').next());
+    if let Some(host) = host {
+        if host.ends_with(".your-api-server.com") || host == "api.example.com" {
+            return Some("请更换为您自己的服务器地址");
+        }
+    }
+    None
+}
+
 /// An interface's URL split into the environment prefix (shown read-only)
 /// and the path the person edits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2661,6 +2691,25 @@ mod tests {
         assert_eq!(env.base_url(), "http://b.test");
         assert_eq!(env.vars.len(), 2, "editing does not add a second base URL");
         assert!(!is_base_url_key("token"));
+    }
+
+    #[test]
+    fn base_url_warning_follows_the_original_tz() {
+        // "建议前置 URL 不要斜杠（/）结尾；建议接口路径以斜杠（/）起始"
+        assert!(base_url_warning("https://api.test/")
+            .unwrap()
+            .contains("不要斜杠"));
+        // The product placeholder host, and the rebuild's own placeholder.
+        assert_eq!(
+            base_url_warning("https://api.your-api-server.com"),
+            Some("请更换为您自己的服务器地址")
+        );
+        assert_eq!(
+            base_url_warning("https://api.example.com"),
+            Some("请更换为您自己的服务器地址")
+        );
+        assert_eq!(base_url_warning("https://api.test"), None);
+        assert_eq!(base_url_warning("   "), None);
     }
 
     #[test]

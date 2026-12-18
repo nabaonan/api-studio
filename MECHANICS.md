@@ -658,6 +658,16 @@ if (h) p += `?${h}`;
 `default`。这条链由同模块的 `checkInheritParent` 函数 `s` @ **410** 与
 `checkExist` 函数 `i` @ **358** 判定。
 
+本轮按原始字节重新量过：函数 `l` 的 `let l=` 在字节 **996**，判断
+`if(!l||u&&(u.startsWith("{{")||…))` 在 **1,103**，`baseUrls:c` 在
+**1,198**，`c[e]` 在 **1,218**、`return c[e]` 在 **1,223**，末尾的
+`(s(e,d)&&(f=o(…)),i(f,d))?c[f]||"":c.default||""` 覆盖
+**1,249–1,344**。`s(e,t)` 的含义是“serverId 为空**或**不在 `servers` 列表
+里”，只有这种情况才向上找目录；`i(f,d)` 再判断最终 id 是否为有效服务。
+因此“有效 serverId、但该服务没有 URL”返回空字符串，**不会**回退到
+`default`；只有拿不到有效服务 id 时才用 `default`。重建版没有多服务模型，
+只有环境级 `baseUrl`，这条多服务分支未实现（§3.6）。
+
 因此“环境中已经配置了前缀、但发送时仍报地址必须以 `http://` 开头”只可能是
 调用方没有把 `getRequestBaseUrl` 的返回值拼到路径前。原版函数的返回值只有
 环境前缀，**路径本身不包含在返回值里**；调用方得到前缀后才与接口路径组成
@@ -671,6 +681,22 @@ if (h) p += `?${h}`;
 重建版此前把“前缀 + 路径”只用于显示（`resolve_prefixed_url`），发送走
 `prepare_with` 时直接读接口的存储路径，所以带有前缀的界面上仍会把
 `/third/v1/upload` 这样的相对路径交给 HTTP 客户端并报错。
+
+### 2.13 前置 URL 的输入提示（`tz`）
+
+环境设置里的“前置 URL”输入框会在两种情况下给出提示，函数 `tz` 在
+`dist/renderer/11113.d597642f.async.js` 字节 **46,883**：
+
+| 条件 | 提示 |
+| --- | --- |
+| 以 `/` 结尾（`e.endsWith("/")` @ **46,907**） | `preFixFormat.error.endWidthSlash`（locale 字节 **178,442**）：“建议前置 URL 不要斜杠（/）结尾；建议接口路径以斜杠（/）起始” |
+| 主机名以 `.your-api-server.com` 结尾（正则 @ **46,954**；前缀常量 `.your-api-server.com` 在 `78203.e1fea0ed.async.js` @ **270,035**） | `preFixFormat.error.baseUrl`（locale 字节 **178,565**）：“请更换为您自己的服务器地址” |
+
+`tz` 对“以 `/` 结尾”返回空字符串、对占位域名返回 `"warning"`，界面据此显示
+对应的提示图标。它**不**校验协议；协议提示来自
+`preFixFormat.error` / `preFixFormat.error.detail.http`（locale 字节
+**178,115** / **178,187**）。“以 `/` 结尾会多一个斜杠”的前提正是 §2.12 的
+纯字符串拼接，所以提示与拼接规则是一套。
 
 ## 3. 重建版据此做的改动
 
@@ -895,6 +921,19 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 没有前置 URL 时仍返回原相对路径并由原有校验报错（`rejects_relative_urls`），
 这样不会把拼错的地址悄悄发出去；原版同样由调用方在得不到前缀时保留路径。
 
+### 3.9 变量开头的路径与前置 URL 提示（本轮）
+
+- `resolve_request_url` 现在先看**存储的原始路径**是否以 `{{`、`http://`、
+  `https://` 开头（原版 `getRequestBaseUrl` 在变量替换之前判断，字节
+  **1,103**）。以 `{{` 开头的路径不再因为变量恰好解析成相对片段而被悄悄拼上
+  前缀；变量解析成绝对地址时结果不变（`{{baseUrl}}/users` 仍得到
+  `https://…/users`）。新增 `http::tests::a_variable_path_is_never_prefixed`。
+- 新增 `model::base_url_warning`，按 §2.13 的 `tz` 返回原版提示文本；环境页和
+  设置里的“前置 URL”字段在末尾有 `/`、或仍是占位域名
+  （`api.your-api-server.com` / `api.example.com`）时，用警告色显示。拼接仍按
+  §3.8 去掉前缀末尾的 `/`、给缺省路径补 `/`，所以这条提示是建议，不改变发送
+  结果。新增 `model::tests::base_url_warning_follows_the_original_tz`。
+
 ## 4. 验证
 
 - 截图核对：用保存了 Hermes 14 组示例的工作区**副本**运行 `--screenshot`，
@@ -1006,3 +1045,25 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 - 本轮 `rebuild_check`：构建通过，3014×1974 截图通过（与
   `reference/picture-3.jpg` 约 68% 相似）；`mechanics.json` **70** 条全部有来源、
   **0** 条 estimated，但行为逐项测量仍标记为未完成（工具限制）。
+- 本轮按任务要求重新反编译主程序：`core_target_open` 重开同一 SHA-256 的
+  `/Applications/Apifox.app/Contents/MacOS/Apifox`；`native_functions_list`
+  仍是 10 个函数；`native_strings_find` 对 `apifox|setting|message|environment|baseUrl|http`
+  全部 0 条；`native_function_pseudocode` 对 10 个地址逐个等齐（`entry`
+  0x1000005A8 与 `sub_100000608` 0x100000608 是仅有的两个真实函数体，其余 7 个
+  导入桩 + `__mh_execute_header`）。原生层没有“前置 URL”实现，按引用跟进
+  `app.asar` 才拿到 §2.12/§2.13。
+- 本轮重新从 ASAR 取出原始 bundle 复核字节：`18375.66daf0bc.async.js`
+  （2,280 字节）里 `let l=` @ **996**、`if(!l||u` @ **1,103**、`baseUrls:c` @
+  **1,198**、`return c[e]` @ **1,223**、末尾三目 @ **1,249–1,344**；
+  `3498.js`（22,588 字节）里 `i=` @ **16,126**；`11113.d597642f.async.js` 里
+  `function tz(` @ **46,883**、`endsWith("/")` @ **46,907**、占位域正则 @
+  **46,954**；locale 的 `endWidthSlash` @ **178,442**、`baseUrl` @ **178,565**。
+- 构建改动：`resolve_request_url` 增加原版“先看原始路径”的判断（`{{` 开头的
+  路径不再被变量解析后的相对片段带去前缀），`model::base_url_warning` 按 `tz`
+  在环境页和设置里显示原版提示文本；两处都有单元测试，见 §3.9。
+- `cargo build`：通过。`cargo test`：**141** 项库测试 + **1** 项 bin 测试 +
+  **5** 项集成测试全部通过（含新增的 `a_variable_path_is_never_prefixed` 与
+  `base_url_warning_follows_the_original_tz`）。
+- 本轮 `rebuild_check`：构建通过，3014×1974 截图通过（与
+  `reference/picture-3.jpg` 约 68% 相似）；`mechanics.json` 现有 **72** 条、
+  **72** 条有来源、**0** 条 estimated；行为逐项测量仍标为未完成（工具限制）。

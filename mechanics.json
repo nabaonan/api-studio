@@ -429,6 +429,18 @@
       "group": "request",
       "value": "plain string concatenation: prefix + path; no slash de-duplication; fallback joins baseUrls.default only when the path starts with /",
       "source": "dist/offline/main/3498.js request builder at byte 16126 (`i=`${r||\"\"}${b}``) and the else-if branch requiring b.startsWith(\"/\")"
+    },
+    {
+      "name": "request base URL path predicate",
+      "group": "request",
+      "value": "the stored path is checked before variable substitution: a path starting with {{, http:// or https:// is never prefixed",
+      "source": "dist/renderer/18375.66daf0bc.async.js function l (getRequestBaseUrl) at byte 996; predicate at 1,103"
+    },
+    {
+      "name": "base URL input warning",
+      "group": "environment",
+      "value": "trailing / -> slash advice; host ending .your-api-server.com (or the rebuild placeholder api.example.com) -> replace placeholder; no scheme check",
+      "source": "dist/renderer/11113.d597642f.async.js function tz (tz) at byte 46,883; locale zh-CN 178,442 / 178,565"
     }
   ]
 }

@@ -200,9 +200,17 @@ pub fn prepare(api: &ApiDef, env: Option<&Environment>) -> Result<PreparedReques
 /// function so the debug send, the automated test runner and the WebSocket
 /// handshake all agree.
 pub fn resolve_request_url(raw: &str, env: Option<&Environment>) -> String {
-    let url = resolve_vars(raw.trim(), env);
+    let raw = raw.trim();
+    let url = resolve_vars(raw, env);
+    // `getRequestBaseUrl` tests the stored path before variables are
+    // substituted (byte 996: `if(!l||u&&(u.startsWith("{{")||…))return""`), so
+    // a path that starts with `{{` never gets the prefix, even when the
+    // variable later resolves to a relative segment.
+    let literal_path = raw.starts_with("{{")
+        || raw.starts_with("http://")
+        || raw.starts_with("https://");
     if url.is_empty()
-        || url.starts_with("{{")
+        || literal_path
         || url.starts_with("http://")
         || url.starts_with("https://")
         || url.starts_with("ws://")
@@ -1234,6 +1242,26 @@ mod tests {
         api.url = "posts?limit=5".to_string();
         let req = prepare(&api, Some(&env)).unwrap();
         assert_eq!(req.url, "https://api.test/v1/posts?limit=5");
+    }
+
+    #[test]
+    fn a_variable_path_is_never_prefixed() {
+        // The original checks the stored path before substitution: any path
+        // starting with `{{` gets no environment prefix. A variable that
+        // resolves to a relative segment therefore stays unprefixed (and the
+        // normal address check reports it), instead of silently becoming a
+        // different URL.
+        let env = Environment {
+            vars: vec![
+                KvRow::new("baseUrl", "https://api.test", "前置 URL"),
+                KvRow::new("version", "v1", ""),
+            ],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "variable path");
+        api.url = "{{version}}/users".to_string();
+        let error = prepare(&api, Some(&env)).expect_err("relative after substitution");
+        assert!(error.contains("v1/users"), "{error}");
     }
 
     #[test]
