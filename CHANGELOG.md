@@ -4,6 +4,22 @@
 
 <!-- releases -->
 
+## [v1.0.13] - 2026-12-19
+
+### 新功能
+
+- verify the installer, follow the prerelease channel and check hourly（`e1bc9df`）
+- check GitHub releases and download in-app with progress（`fc2fa89`）
+
+### 修复
+
+- match the original base-URL path predicate and field tips（`43d2034`）
+
+### 其他
+
+- v1.0.12 [skip release]（`a7cabe8`）
+
+
 ## [v1.0.12] - 2026-12-18
 
 ### 修复
