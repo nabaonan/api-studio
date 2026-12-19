@@ -1992,7 +1992,9 @@ fn WorkspaceShell() -> impl IntoElement {
         }
         if next != update_ctx.update_view.get_untracked() {
             update_ctx.update_view.set(next);
-            update_ctx.bump();
+            if update_ctx.dialog.get_untracked() == Dialog::Settings {
+                update_ctx.bump();
+            }
         }
         if finished {
             update_ctx.state.with(|s| s.update_job = None);
@@ -2006,11 +2008,33 @@ fn WorkspaceShell() -> impl IntoElement {
             ctx.update_view.set(state);
         }
     }
-    // A development hook for an end-to-end check of the real GitHub call.
-    if std::env::var("RUSTAPI_UPDATE_AUTOCHECK").is_ok() {
+    // The original checks on launch and then once an hour with
+    // `explicit: false` (`autoUpdateDuration: 1` in its updater payload, and
+    // the log shows a check at 21:07:47 and again at 22:07:47). Keep that
+    // rhythm, but never in a preview or screenshot run. `RUSTAPI_UPDATE_AUTOCHECK=0`
+    // turns it off; `=1` keeps the old immediate development check.
+    let auto_check = std::env::var("RUSTAPI_UPDATE_AUTOCHECK").unwrap_or_default();
+    let screenshot =
+        std::env::args().any(|arg| arg == "--screenshot" || arg.starts_with("--screenshot="));
+    if auto_check == "1" {
         let check_ctx = ctx;
         set_timeout(Duration::from_millis(350), move || {
             start_update_check(check_ctx)
+        });
+    } else if auto_check != "0" && preview.is_empty() && !screenshot {
+        let check_ctx = ctx;
+        set_timeout(Duration::from_secs(3), move || {
+            start_update_check(check_ctx)
+        });
+        let hourly = ctx;
+        set_interval(Duration::from_secs(60 * 60), move || {
+            if matches!(
+                hourly.update_view.get_untracked().phase,
+                crate::update::Phase::Downloading | crate::update::Phase::Downloaded
+            ) {
+                return;
+            }
+            start_update_check(hourly);
         });
     }
 
@@ -2039,21 +2063,24 @@ fn WorkspaceShell() -> impl IntoElement {
         }
     }
 
-    // Keep the local Mock service alive and its routes in step with edits.
+    // Start the local Mock service before the first frame, so its address is
+    // ready straight away and the 2 s upkeep below never has to rebuild the
+    // page (a rebuild would replace the input the person is typing in).
+    ctx.state.with(|s| {
+        if s.mock.is_none() {
+            s.start_mock();
+        }
+    });
+    // Keep its routes in step with edits; retry a port that was busy, quietly.
     let mock_ctx = ctx;
     set_interval(Duration::from_secs(2), move || {
-        let started = mock_ctx.state.with(|s| {
+        mock_ctx.state.with(|s| {
             if s.mock.is_none() {
                 s.start_mock();
-                s.mock.is_some()
             } else {
                 s.sync_mock();
-                false
             }
         });
-        if started {
-            mock_ctx.bump();
-        }
     });
 
     // Never wait forever for a request task that stopped reporting: after
@@ -2079,8 +2106,11 @@ fn WorkspaceShell() -> impl IntoElement {
     set_interval(Duration::from_secs(5), move || {
         let dirty = save_ctx.state.with(|s| s.dirty);
         if dirty {
+            // Saving must not rebuild the page: a rev bump replaces the
+            // focused input and the person's typing stops mid-word. The
+            // workspace file is what matters; the page updates on the next
+            // real interaction.
             save_ctx.save();
-            save_ctx.bump();
         }
     });
 
@@ -13967,9 +13997,15 @@ fn render_api_mock(ctx: Ctx, id: Id) -> AnyElement {
         )
     });
     let responses = effective_responses(&api);
+    // The original hides the first default response when an enabled
+    // expectation has no conditions: that expectation always answers first.
+    // Module 450620 in `79800.a2ab59eb.async.js` @ 6,448 sets `t = true` and
+    // @ 6,910 skips `l === 0`; later responses are still listed.
+    let catch_all = mock::has_catch_all_expectation(&api.mock_expectations);
     let mock_rows: Vec<(u16, String, String)> = responses
         .iter()
         .enumerate()
+        .filter(|(index, _)| mock::mock_row_is_listed(*index, catch_all))
         .map(|(index, response)| {
             let short = status_short_name(response.status);
             let name = if !short.is_empty() {
@@ -16931,11 +16967,15 @@ fn general_settings(ctx: Ctx, prefs: &ThemePrefs) -> AnyElement {
                                 ctx.toast("OpenAPI 文档已复制", ToastKind::Success);
                             }
                         }))
-                        .child(ui::primary_button("完成", move || {
-                            ctx.settings_popup.set(None);
-                            ctx.dialog.set(Dialog::None);
-                            ctx.bump();
-                        })),
+                        .child(
+                            ui::primary_button("完成", move || {
+                                // 完成 closes this popup only; 设置 stays open
+                                // underneath so the person can keep browsing.
+                                ctx.settings_popup.set(None);
+                                ctx.bump();
+                            })
+                            .accessibility_label("完成通用设置"),
+                        ),
                 ),
         )
         .into_element()
@@ -17007,11 +17047,15 @@ fn about_settings(ctx: Ctx) -> AnyElement {
                 .items_center()
                 .gap(px(6.0))
                 .child(view().flex_1())
-                .child(ui::primary_button("完成", move || {
-                    ctx.settings_popup.set(None);
-                    ctx.dialog.set(Dialog::None);
-                    ctx.bump();
-                })),
+                .child(
+                    ui::primary_button("完成", move || {
+                        // Like the X, 完成 only dismisses this popup and
+                        // returns to 设置.
+                        ctx.settings_popup.set(None);
+                        ctx.bump();
+                    })
+                    .accessibility_label("完成关于设置"),
+                ),
         );
     overlay_card(640.0).child(content).into_element()
 }
@@ -17270,7 +17314,12 @@ fn start_update_check(ctx: Ctx) {
         ..Default::default()
     };
     ctx.update_view.set(checking);
-    ctx.bump();
+    // The launch/hourly check runs while the person may be typing in the
+    // editor. Only the settings window shows this state, so only rebuild
+    // when it is open; otherwise the signal change alone is invisible.
+    if ctx.dialog.get_untracked() == Dialog::Settings {
+        ctx.bump();
+    }
     let repo = crate::update::repo();
     Owner::detached().run(move || {
         spawn(async move {
@@ -17327,11 +17376,20 @@ fn start_update_download(ctx: Ctx) {
     ctx.bump();
 
     let url = ctx.update_view.get_untracked().asset_url;
+    let sha256 = ctx.update_view.get_untracked().asset_sha256;
     Owner::detached().run(move || {
         spawn(async move {
             let worker = job.clone();
             let path = dest.clone();
-            let result = blocking(move || crate::update::download(&worker, &url, &path)).await;
+            let expected = if sha256.trim().is_empty() {
+                None
+            } else {
+                Some(sha256)
+            };
+            let result = blocking(move || {
+                crate::update::download(&worker, &url, &path, expected.as_deref())
+            })
+            .await;
             if let Err(error) = result {
                 job.fail(format!("下载任务失败：{error}"));
             }
@@ -17483,24 +17541,27 @@ fn dialog_title(title: &'static str, subtitle: &'static str, ctx: Ctx) -> View {
 /// is not a `Dialog`, so it must clear `var_pick` rather than `dialog`; using
 /// the ordinary heading made its X appear to do nothing.
 fn dialog_title_with(title: &'static str, subtitle: &'static str, close: AnyElement) -> View {
+    // The close button shares the title row, so its top and right gaps are
+    // both the card's padding (the same inset on every side). It used to sit
+    // at the end of the subtitle row, which put it visibly too low.
     view()
         .flex_col()
         .gap(px(3.0))
         .child(
-            text(title)
-                .text_size(px(ui::font(16.0)))
-                .font_weight(FontWeight::BOLD)
-                .text_color(ui::ink()),
-        )
-        .child(
             view()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap(px(8.0))
-                .child(ui::hint(subtitle))
-                .child(view().flex_1())
+                .child(
+                    text(title)
+                        .flex_1()
+                        .text_size(px(ui::font(16.0)))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::ink()),
+                )
                 .child(close),
         )
+        .child(ui::hint(subtitle))
 }
 
 /// Show the import prompt. `destination` preselects a module/directory when
@@ -21709,7 +21770,7 @@ fn response_example_dialog(
     let show_extensions = signal(draft.show_extensions);
     // The newer dialog rejects a duplicate OAS key inside the same response
     // (`Duplicate OAS key` validator, 2527.4ac45ab4.async.js at byte 16,308).
-    let duplicate_key = {
+    let duplicate_key = move || {
         let key = oas_key.get().trim().to_string();
         if key.is_empty() {
             false
@@ -21736,7 +21797,7 @@ fn response_example_dialog(
     // The extensions field is a JSON object; the original parses it and
     // spreads it into the example (`...oasExtensions`, 56,618). A malformed
     // value blocks saving instead of silently dropping it.
-    let extensions_invalid = {
+    let extensions_invalid = move || {
         let raw = oas_extensions.get().trim().to_string();
         !raw.is_empty()
             && !matches!(
@@ -21896,18 +21957,25 @@ fn response_example_dialog(
                     .placeholder("导出 OpenAPI 时用作示例的键名，可留空")
                     .value(move || oas_key.get())
                     .on_change(move |text: &str| {
+                        // The warning below is reactive; rebuilding the
+                        // dialog here would replace this input on every
+                        // character (and end an IME composition).
                         oas_key.set(text.to_string());
                         sync();
-                        ctx.bump();
                     }),
             )
-            .when(duplicate_key, |v| {
-                v.child(
-                    text("Duplicate OAS key")
-                        .text_size(px(ui::font(11.0)))
-                        .text_color(ui::tok("status-danger")),
-                )
-            })
+            .child(dynamic(move || {
+                if duplicate_key() {
+                    vec![
+                        text("Duplicate OAS key")
+                            .text_size(px(ui::font(11.0)))
+                            .text_color(ui::tok("status-danger"))
+                            .into_element(),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }))
             .child(
                 view()
                     .flex_row()
@@ -21988,10 +22056,12 @@ fn response_example_dialog(
                         .rounded(px(ui::round(6.0)))
                         .bg(ui::card())
                         .border(px(1.0))
-                        .border_color(if extensions_invalid {
-                            ui::tok("status-danger")
-                        } else {
-                            ui::line()
+                        .border_color(move || {
+                            if extensions_invalid() {
+                                ui::tok("status-danger")
+                            } else {
+                                ui::line()
+                            }
                         })
                         .text_size(px(ui::font(12.0)))
                         .font_family(ui::mono())
@@ -22001,17 +22071,21 @@ fn response_example_dialog(
                         .on_change(move |text: &str| {
                             oas_extensions.set(text.to_string());
                             sync();
-                            ctx.bump();
                         }),
                 )
             })
-            .when(extensions_invalid, |v| {
-                v.child(
-                    text("OAS 扩展必须是 JSON 对象")
-                        .text_size(px(ui::font(11.0)))
-                        .text_color(ui::tok("status-danger")),
-                )
-            })
+            .child(dynamic(move || {
+                if extensions_invalid() {
+                    vec![
+                        text("OAS 扩展必须是 JSON 对象")
+                            .text_size(px(ui::font(11.0)))
+                            .text_color(ui::tok("status-danger"))
+                            .into_element(),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }))
             .child(
                 view()
                     .flex_row()

@@ -457,8 +457,8 @@
     {
       "name": "version comparison",
       "group": "update",
-      "value": "dot-separated numbers, leading v stripped, shorter side padded with 0, a pre-release suffix ignored",
-      "source": "src/update.rs version_numbers/is_newer (equivalent to the original's semver compare in the About component)"
+      "value": "semver precedence: optional v, 1-3 numeric parts, -prerelease (numeric < text, shorter list lower), +build ignored; a release outranks its prereleases (1.0.12 > 1.0.12-beta.1)",
+      "source": "electron-updater AppUpdater.isUpdateAvailable @ dist/main/vendors.js byte 19409574 (semver.eq/gt/lt, byte 19409847); allowPrerelease=_(i) @ 19406669, _ @ 19414895; src/update.rs parse_semver/compare_semver/is_newer"
     },
     {
       "name": "running version",
@@ -476,8 +476,8 @@
     {
       "name": "update check timing",
       "group": "update",
-      "value": "on demand only (检查更新 / retry), never at startup",
-      "source": "src/app.rs start_update_check and update_check_button"
+      "value": "on launch (3 s) and every 3600 s with explicit=false, skipped while downloading/downloaded and in preview/screenshot runs; manual 检查更新 too",
+      "source": "Apifox runtime log ~/Library/Application Support/Apifox/logs/all.log: autoUpdateDuration=1 and explicit:false checks at 21:07:47 and 22:07:47; main.jsc autoUpdateDuration @ byte 371661; src/app.rs hourly interval"
     },
     {
       "name": "update download timeout",
@@ -503,7 +503,7 @@
       "name": "download progress percent",
       "group": "update",
       "value": "round(received/total*100), where total falls back to the asset's size",
-      "source": "src/update.rs UpdateView::fraction/percent"
+      "source": "electron-updater ProgressDifferentialDownloadCallbackTransform @ vendors.js 19439771: percent=transferred/grandTotal*100, bytesPerSecond=Math.round(transferred/((now-start)/1000)); src/update.rs UpdateView::fraction/percent and Download::speed"
     },
     {
       "name": "download folder",
@@ -529,6 +529,48 @@
       "group": "update",
       "value": "您现在使用的版本为最新版本（{appVersion}），无需更新; 发现新版本（{latestVersion}），正在下载中，请稍候...; 去下载; 已取消更新; 检查更新出错，请手动下载新版本",
       "source": "app.asar locale zh-CN at 105,486,000+ (alreadyNewestVersion @0x10fc, updateCancelled @0x1147, goDownload, downloadingTipWithVersion, useManualDownload)"
+    },
+    {
+      "name": "update digest verification",
+      "group": "update",
+      "value": "SHA-256 of the downloaded asset is checked against GitHub asset digest before .part is renamed; 1 MiB chunks; mismatch deletes the file and fails",
+      "source": "electron-updater DigestTransform(sha512) @ dist/main/vendors.js byte 19435653 and resolveFiles checksum requirement @ 19460547; GitHub release API asset digest sha256:<hex>; src/update.rs sha256_file/download"
+    },
+    {
+      "name": "original update manifest",
+      "group": "update",
+      "value": "generic provider, base https://api.apifox.cn/api/v1/configs/client-updates/2.8.58/mac-arm64/, channel file latest-mac.yml, cache dir apifox-updater",
+      "source": "/Applications/Apifox.app/Contents/Resources/app-update.yml (129 bytes); electron-updater GenericProvider @ vendors.js 19450106 and getChannelFilename @ 19461307"
+    },
+    {
+      "name": "original update package",
+      "group": "update",
+      "value": "macOS downloads the .zip (fallback pkg/dmg excluded) and installs with Squirrel.Mac; .dmg is also listed but not chosen",
+      "source": "electron-updater MacUpdater findFile(t,\"zip\",[\"pkg\",\"dmg\"]) @ dist/main/vendors.js byte 19422162; Apifox log update files list .zip then .dmg"
+    },
+    {
+      "name": "original auto-update interval",
+      "group": "update",
+      "value": "1 hour (autoUpdateDuration: 1), checked at startup and hourly with explicit: false",
+      "source": "Apifox log 2026-12-13 21:07:47 and 22:07:47 AppUpdater/onStateChanged CHECKING FOR UPDATES; main.jsc autoUpdateDuration @ 371661"
+    },
+    {
+      "name": "original updater IPC",
+      "group": "update",
+      "value": "checkForUpdates, Update.DownloadUpdate, Update.UpdateQuitAndInstall, Update.UpdateCheck(explicit), Update.SetAutoInstallOnAppQuit, setUpdateUrl(generic)",
+      "source": "dist/main/main.jsc byte offsets 378827, 379407, 379935, 380546, 381183, 381961/382002/382022"
+    },
+    {
+      "name": "native main program updater role",
+      "group": "launcher",
+      "value": "none: 10 functions, only entry 0x1000005A8 and sub_100000608 0x100000608 have bodies; 0 string hits for update/version/release/download/github",
+      "source": "core_target_open /Applications/Apifox.app/Contents/MacOS/Apifox (sha256 4fe2b060...54faa); native_functions_list/native_strings_find/native_function_pseudocode"
+    },
+    {
+      "name": "Mock table rows and the first default response",
+      "group": "mock",
+      "value": "An enabled expectation with no conditions (empty, or every key blank) is a catch-all; the table then omits response row 0. Rows after the first, and component-sourced responses, carry apifoxResponseId=<response id> as a query condition.",
+      "source": "dist/renderer/79800.a2ab59eb.async.js module 450620: mockConditions:n.conditions @6356, t=!0 @6448, else if(!t||0!==l) @6910, apifoxResponseId condition @6938"
     }
   ]
 }

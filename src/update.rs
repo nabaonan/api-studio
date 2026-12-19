@@ -33,6 +33,14 @@ pub fn releases_url(repo: &str) -> String {
 }
 
 pub fn api_url(repo: &str) -> String {
+    api_url_for(repo, has_prerelease(VERSION))
+}
+
+/// The release endpoint, chosen the way electron-updater chooses it: a build
+/// that is itself a prerelease asks for the release list (which includes
+/// prereleases), everything else asks for `releases/latest` (which excludes
+/// them).
+pub fn api_url_for(repo: &str, allow_prerelease: bool) -> String {
     // A development mirror or a GitHub-compatible endpoint can replace the
     // public API without rebuilding.
     if let Ok(url) = std::env::var("RUSTAPI_UPDATE_API") {
@@ -40,7 +48,12 @@ pub fn api_url(repo: &str) -> String {
             return url;
         }
     }
-    format!("https://api.github.com/repos/{repo}/releases/latest")
+    let base = format!("https://api.github.com/repos/{repo}");
+    if allow_prerelease {
+        format!("{base}/releases?per_page=1")
+    } else {
+        format!("{base}/releases/latest")
+    }
 }
 
 fn user_agent() -> String {
@@ -56,6 +69,11 @@ pub struct Asset {
     pub name: String,
     pub url: String,
     pub size: u64,
+    /// The SHA-256 GitHub publishes for the asset (`digest: "sha256:…"`).
+    /// electron-updater verifies the `sha512` in `latest-*.yml` the same way;
+    /// this is the same check against the digest our release actually
+    /// publishes.
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +161,17 @@ pub fn pick_asset(assets: &[Asset], platform: Platform) -> Option<Asset> {
 pub fn parse_release(body: &str, platform: Platform) -> Result<(Release, Option<Asset>), String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|error| format!("无法解析 GitHub 的返回：{error}"))?;
+    // A prerelease build asks for `/releases?per_page=1`, which answers with
+    // an array; take its first entry, exactly like electron-updater's
+    // prerelease channel does.
+    let value = if value.is_array() {
+        match value.as_array().and_then(|rows| rows.first()) {
+            Some(first) => first.clone(),
+            None => return Err("GitHub 上还没有发布版本".to_string()),
+        }
+    } else {
+        value
+    };
     let Some(tag) = value.get("tag_name").and_then(|v| v.as_str()) else {
         let message = value
             .get("message")
@@ -166,7 +195,21 @@ pub fn parse_release(body: &str, platform: Platform) -> Result<(Release, Option<
                     let name = row.get("name")?.as_str()?.to_string();
                     let url = row.get("browser_download_url")?.as_str()?.to_string();
                     let size = row.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                    Some(Asset { name, url, size })
+                    // GitHub's release API publishes `digest: "sha256:<hex>"`.
+                    // Older/custom mirrors may omit it, so verification is
+                    // skipped only when there is no digest to check against.
+                    let sha256 = row
+                        .get("digest")
+                        .and_then(|v| v.as_str())
+                        .and_then(|digest| digest.strip_prefix("sha256:"))
+                        .map(|hex| hex.trim().to_ascii_lowercase())
+                        .filter(|hex| !hex.is_empty());
+                    Some(Asset {
+                        name,
+                        url,
+                        size,
+                        sha256,
+                    })
                 })
                 .collect()
         })
@@ -244,9 +287,115 @@ fn version_numbers(version: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Is `latest` a newer numeric version than `current`? Compares dot-separated
-/// numbers, padding the shorter side with zeroes (`1.0` == `1.0.0`).
+/// One dot-separated identifier of a semver prerelease (`beta` in
+/// `1.0.13-beta.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreId {
+    Numeric(u64),
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Semver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PreId>,
+}
+
+/// Parse the semver grammar electron-updater uses (`semver.parse`): an
+/// optional `v`, one to three dot-separated numbers, an optional `-prerelease`
+/// and build metadata after `+` that never takes part in precedence.
+fn parse_semver(version: &str) -> Option<Semver> {
+    let text = version.trim().trim_start_matches(['v', 'V']);
+    let text = text.split('+').next().unwrap_or("");
+    let (core, prerelease) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut numbers = [0_u64; 3];
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        numbers[index] = part.parse().ok()?;
+    }
+    let mut identifiers = Vec::new();
+    if let Some(pre) = prerelease {
+        if pre.is_empty() {
+            return None;
+        }
+        for part in pre.split('.') {
+            if part.is_empty() {
+                return None;
+            }
+            if part.bytes().all(|byte| byte.is_ascii_digit()) {
+                identifiers.push(PreId::Numeric(part.parse().unwrap_or(u64::MAX)));
+            } else {
+                // semver compares alphanumeric identifiers as written
+                // (`Beta` sorts before `alpha`), so keep the case.
+                identifiers.push(PreId::Text(part.to_string()));
+            }
+        }
+    }
+    Some(Semver {
+        major: numbers[0],
+        minor: numbers[1],
+        patch: numbers[2],
+        prerelease: identifiers,
+    })
+}
+
+/// semver precedence: a release is greater than any prerelease, numeric
+/// identifiers compare numerically and sort before text, and a shorter
+/// prerelease sorts first when all shared identifiers are equal.
+fn compare_semver(left: &Semver, right: &Semver) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left.major, left.minor, left.patch).cmp(&(right.major, right.minor, right.patch)) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    match (left.prerelease.is_empty(), right.prerelease.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    for (left, right) in left.prerelease.iter().zip(&right.prerelease) {
+        let ordering = match (left, right) {
+            (PreId::Numeric(left), PreId::Numeric(right)) => left.cmp(right),
+            (PreId::Text(left), PreId::Text(right)) => left.cmp(right),
+            (PreId::Numeric(_), PreId::Text(_)) => Ordering::Less,
+            (PreId::Text(_), PreId::Numeric(_)) => Ordering::Greater,
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.prerelease.len().cmp(&right.prerelease.len())
+}
+
+/// electron-updater's `allowPrerelease` is `prerelease(currentVersion).length
+/// > 0`; a prerelease build follows the prerelease channel.
+pub fn has_prerelease(version: &str) -> bool {
+    parse_semver(version).is_some_and(|version| !version.prerelease.is_empty())
+}
+
+/// Is `latest` a newer semver than `current`? This is electron-updater's
+/// `isUpdateAvailable` comparison (`semver.eq` → no update, `semver.gt` →
+/// update, `semver.lt` → only with downgrades allowed, which this rebuild
+/// does not allow). Build metadata is ignored; a release outranks its own
+/// prereleases (`1.0.12 > 1.0.12-beta.1`).
 pub fn is_newer(latest: &str, current: &str) -> bool {
+    if let (Some(latest), Some(current)) = (parse_semver(latest), parse_semver(current)) {
+        return compare_semver(&latest, &current) == std::cmp::Ordering::Greater;
+    }
+    // A tag the semver grammar rejects still compares by numbers, which is
+    // better than silently calling an update "latest".
     let latest = version_numbers(latest);
     let current = version_numbers(current);
     for index in 0..latest.len().max(current.len()) {
@@ -328,14 +477,16 @@ impl Download {
         }
     }
 
-    /// Bytes per second so far, or 0 before the first byte.
+    /// Bytes per second so far, or 0 before the first byte. electron-updater
+    /// reports `Math.round(transferred / ((now - start) / 1000))`, an average
+    /// since the transfer started, so keep the same formula.
     pub fn speed(&self) -> u64 {
         let received = self.inner.received.load(Ordering::Relaxed);
         let elapsed = self.inner.started.elapsed().as_secs_f64();
         if received == 0 || elapsed <= 0.0 {
             0
         } else {
-            (received as f64 / elapsed) as u64
+            (received as f64 / elapsed).round() as u64
         }
     }
 
@@ -422,10 +573,18 @@ pub fn safe_file_name(asset_name: &str, url: &str) -> String {
 
 /// Stream `url` into `dest`, reporting progress into `job`. Returns the
 /// written path. A partial file is kept as `<name>.part` until the size checks
-/// out, so a failed or cancelled download never looks complete.
-pub fn download(job: &Download, url: &str, dest: &Path) -> Result<PathBuf, String> {
+/// out, so a failed or cancelled download never looks complete. When
+/// `expected_sha256` is given the finished file is hashed before it is
+/// renamed, the same integrity gate electron-updater applies with the
+/// `sha512` from `latest-*.yml`.
+pub fn download(
+    job: &Download,
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
     job.set_state(DownloadState::Running);
-    let result = download_inner(job, url, dest);
+    let result = download_inner(job, url, dest, expected_sha256);
     match &result {
         Ok(path) => job.finished(path.clone()),
         Err(error) if error == CANCELLED => job.cancelled(),
@@ -436,7 +595,12 @@ pub fn download(job: &Download, url: &str, dest: &Path) -> Result<PathBuf, Strin
 
 const CANCELLED: &str = "已取消更新";
 
-fn download_inner(job: &Download, url: &str, dest: &Path) -> Result<PathBuf, String> {
+fn download_inner(
+    job: &Download,
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("无法创建下载目录 {}：{error}", parent.display()))?;
@@ -504,9 +668,48 @@ fn download_inner(job: &Download, url: &str, dest: &Path) -> Result<PathBuf, Str
             )));
         }
     }
+    if let Some(expected) = expected_sha256.map(str::trim).filter(|hex| !hex.is_empty()) {
+        let actual = match sha256_file(&part) {
+            Ok(actual) => actual,
+            Err(error) => return Err(cleanup(error)),
+        };
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(cleanup(format!(
+                "更新包校验失败：SHA-256 应为 {expected}，实际为 {actual}"
+            )));
+        }
+    }
     std::fs::rename(&part, dest)
         .map_err(|error| format!("无法保存下载文件 {}：{error}", dest.display()))?;
     Ok(dest.to_path_buf())
+}
+
+/// SHA-256 of a file, read in 1 MiB chunks (electron-updater hashes the
+/// download with the same high-water mark).
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::BufReader;
+
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("无法读取下载文件 {}：{error}", path.display()))?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 1024 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("读取下载文件失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -604,6 +807,8 @@ pub struct UpdateView {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
+    /// The release asset's published SHA-256, empty when the API gave none.
+    pub asset_sha256: String,
     pub received: u64,
     pub total: u64,
     pub speed: u64,
@@ -664,6 +869,10 @@ pub fn view_for(release: Release, asset: Option<Asset>, current: &str) -> Update
             asset_name: asset.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
             asset_url: asset.as_ref().map(|a| a.url.clone()).unwrap_or_default(),
             asset_size: asset.as_ref().map(|a| a.size).unwrap_or(0),
+            asset_sha256: asset
+                .as_ref()
+                .and_then(|a| a.sha256.clone())
+                .unwrap_or_default(),
             checked_at,
             ..Default::default()
         }
@@ -781,9 +990,9 @@ mod tests {
       "html_url": "https://github.com/nabaonan/api-studio/releases/tag/v1.0.13",
       "published_at": "2026-12-19T00:00:00Z",
       "assets": [
-        {"name": "RustAPI-Studio-1.0.13-linux-x86_64.tar.gz", "browser_download_url": "https://example.test/l", "size": 100},
-        {"name": "RustAPI-Studio-1.0.13-macOS-universal.dmg", "browser_download_url": "https://example.test/m", "size": 200},
-        {"name": "RustAPI-Studio-1.0.13-windows-x86_64.zip", "browser_download_url": "https://example.test/w", "size": 300},
+        {"name": "RustAPI-Studio-1.0.13-linux-x86_64.tar.gz", "browser_download_url": "https://example.test/l", "size": 100, "digest": "sha256:aa11"},
+        {"name": "RustAPI-Studio-1.0.13-macOS-universal.dmg", "browser_download_url": "https://example.test/m", "size": 200, "digest": "sha256:BB22"},
+        {"name": "RustAPI-Studio-1.0.13-windows-x86_64.zip", "browser_download_url": "https://example.test/w", "size": 300, "digest": null},
         {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.test/s", "size": 10}
       ]
     }"#####;
@@ -794,14 +1003,27 @@ mod tests {
         assert_eq!(release.tag, "v1.0.13");
         assert_eq!(release.version(), "1.0.13");
         assert_eq!(release.assets.len(), 4);
-        assert_eq!(
-            asset.unwrap().name,
-            "RustAPI-Studio-1.0.13-macOS-universal.dmg"
-        );
+        let macos = asset.unwrap();
+        assert_eq!(macos.name, "RustAPI-Studio-1.0.13-macOS-universal.dmg");
+        assert_eq!(macos.sha256.as_deref(), Some("bb22"));
         let (_, windows) = parse_release(RELEASE, Platform::Windows).unwrap();
-        assert_eq!(windows.unwrap().size, 300);
+        let windows = windows.unwrap();
+        assert_eq!(windows.size, 300);
+        assert_eq!(windows.sha256, None);
         let (_, linux) = parse_release(RELEASE, Platform::Linux).unwrap();
         assert!(linux.unwrap().name.ends_with(".tar.gz"));
+    }
+
+    #[test]
+    fn a_prerelease_build_accepts_the_release_list_answer() {
+        let array = format!("[{RELEASE}]");
+        let (release, asset) = parse_release(&array, Platform::Macos).unwrap();
+        assert_eq!(release.tag, "v1.0.13");
+        assert!(asset.is_some());
+        assert!(api_url_for("owner/repo", false).ends_with("/releases/latest"));
+        assert!(api_url_for("owner/repo", true).ends_with("/releases?per_page=1"));
+        assert!(has_prerelease("1.0.13-beta.1"));
+        assert!(!has_prerelease("1.0.13"));
     }
 
     #[test]
@@ -817,7 +1039,20 @@ mod tests {
         assert!(!is_newer("1.0.12", "1.0.12"));
         assert!(!is_newer("1.0", "1.0.0"));
         assert!(is_newer("1.0.0", "0.9.9"));
-        assert!(!is_newer("1.0.12", "1.0.12-beta.1"));
+    }
+
+    #[test]
+    fn semver_prerelease_precedence_matches_the_original() {
+        // `semver.gt`, as electron-updater uses it.
+        assert!(is_newer("1.0.13-beta.1", "1.0.12"));
+        assert!(is_newer("1.0.12", "1.0.12-beta.1"));
+        assert!(is_newer("1.0.12-beta.2", "1.0.12-beta.1"));
+        assert!(is_newer("1.0.12-beta.10", "1.0.12-beta.2"));
+        assert!(is_newer("1.0.12-rc.1", "1.0.12-beta.9"));
+        assert!(!is_newer("1.0.12+build.7", "1.0.12"));
+        assert!(!is_newer("1.0.12", "1.0.12+build.7"));
+        assert!(is_newer("1.0.12-beta.1", "1.0.12-alpha.9"));
+        assert!(!is_newer("1.0.12-beta", "1.0.12-beta.1"));
     }
 
     #[test]
@@ -903,6 +1138,7 @@ mod tests {
                 &worker,
                 &format!("http://127.0.0.1:{port}/file"),
                 &dest_for_task,
+                None,
             )
         });
 
@@ -962,11 +1198,105 @@ mod tests {
             &worker,
             &format!("http://127.0.0.1:{port}/file"),
             &dest_for_task,
+            None,
         );
         handle.join().unwrap();
         assert!(result.is_err());
         assert!(!dest.exists());
         assert!(matches!(job.snapshot().state, DownloadState::Cancelled));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_file_matches_the_published_vector() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustapi-sha-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("abc.bin");
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn one_shot_server(bytes: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let size = bytes.len();
+        let handle = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            let response = tiny_http::Response::new(
+                tiny_http::StatusCode(200),
+                Vec::new(),
+                std::io::Cursor::new(bytes),
+                Some(size),
+                None,
+            );
+            let _ = request.respond(response);
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn download_accepts_the_published_digest() {
+        let (port, handle) = one_shot_server(b"hello".to_vec());
+        let dir = std::env::temp_dir().join(format!(
+            "rustapi-digest-ok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dest = dir.join("App.dmg");
+        let job = Download::new(5);
+        let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let result = download(
+            &job,
+            &format!("http://127.0.0.1:{port}/file"),
+            &dest,
+            Some(expected),
+        );
+        handle.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_rejects_a_digest_mismatch_and_keeps_no_file() {
+        let (port, handle) = one_shot_server(b"hello".to_vec());
+        let dir = std::env::temp_dir().join(format!(
+            "rustapi-digest-bad-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dest = dir.join("App.dmg");
+        let job = Download::new(5);
+        let wrong = "0".repeat(64);
+        let result = download(
+            &job,
+            &format!("http://127.0.0.1:{port}/file"),
+            &dest,
+            Some(&wrong),
+        );
+        handle.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("SHA-256"), "{error}");
+        assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+        assert!(matches!(job.snapshot().state, DownloadState::Failed(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

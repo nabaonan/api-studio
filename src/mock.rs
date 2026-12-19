@@ -904,6 +904,30 @@ pub fn path_conflict(apis: &[ApiDef], api: &ApiDef) -> bool {
     })
 }
 
+/// Whether an enabled Mock expectation is a catch-all: it has no condition
+/// rows, or every row's key is blank. The original's Mock table builder sets
+/// `t = true` for such an expectation and then skips the first default
+/// response row (`else if (!t || 0 !== l)`), because the catch-all expectation
+/// always answers before that response. See module 450620 in
+/// `79800.a2ab59eb.async.js` at bytes 6,448 and 6,910.
+pub fn has_catch_all_expectation(expectations: &[MockExpectation]) -> bool {
+    expectations.iter().any(|expectation| {
+        expectation.enabled
+            && (expectation.conditions.is_empty()
+                || expectation
+                    .conditions
+                    .iter()
+                    .all(|condition| condition.key.trim().is_empty()))
+    })
+}
+
+/// Whether the Mock table lists the response at `index`. With a catch-all
+/// expectation the original omits the first (`index == 0`) default response,
+/// and every later response keeps its `apifoxResponseId` selector.
+pub fn mock_row_is_listed(index: usize, catch_all: bool) -> bool {
+    !(catch_all && index == 0)
+}
+
 /// Split an interface URL into its path (as written, so a relative path is
 /// still relative) and its query string. `{{baseUrl}}/users/{id}?a=1` gives
 /// (`/users/{id}`, `a=1`).
@@ -1348,6 +1372,26 @@ mod tests {
             mock_url_for_status(3666, &api, "m", Some(7), 409, 3),
             "http://127.0.0.1:3666/m1/m/users/1?apifoxApiId=7&verbose=true&apifoxResponseId=409"
         );
+    }
+
+    #[test]
+    fn an_unconditional_expectation_hides_the_first_default_response() {
+        let mut catch_all = MockExpectation::empty(1);
+        // `MockExpectation::empty` starts with one blank condition row. The
+        // original checks `0 !== conditions.length`; a blank row has the same
+        // effect (the Mock server ignores a condition with an empty key), so
+        // the rebuild treats it as no condition too.
+        assert!(has_catch_all_expectation(&[catch_all.clone()]));
+        assert!(!mock_row_is_listed(0, true));
+        assert!(mock_row_is_listed(1, true));
+
+        catch_all.conditions[0].key = "limit".to_string();
+        assert!(!has_catch_all_expectation(&[catch_all.clone()]));
+        assert!(mock_row_is_listed(0, false));
+
+        catch_all.enabled = false;
+        catch_all.conditions[0].key.clear();
+        assert!(!has_catch_all_expectation(&[catch_all]));
     }
 
     #[test]

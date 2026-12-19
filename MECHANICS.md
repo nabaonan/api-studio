@@ -226,6 +226,19 @@ fd 0 返回 `__stdinp` + `r`，fd 1 返回 `__stdoutp` + `w`，fd 2 返回
 设置或消息逻辑，所以原生层能落进构建的规则仅此一条；其余数值仍按 §2 的
 渲染/主进程 bundle 地址。
 
+本轮（第 54 轮）又用 `core_target_open` 重开 SHA-256 `4fe2b060…54faa` 的
+`/Applications/Apifox.app/Contents/MacOS/Apifox`，`native_functions_list` 仍是
+10 个函数，`native_strings_find` 对 `setting` / `message` / `mock` / `status` /
+`port` / `response` / `apifox` 全部 **0** 条；10 个地址的
+`native_function_pseudocode` 都逐个等到结果：只有 `entry` @ **0x1000005A8**
+（`sub_100000608()` → `IsRunAsNodeEnabled()` → `getenv("ELECTRON_RUN_AS_NODE")`
+选 `ElectronMain` @ **0x10000071C** / `ElectronInitializeICUandStartNode` @
+**0x100000704**）和 `sub_100000608` @ **0x100000608**（`fstat(0/1/2)`，`errno==9`
+时 `freopen("/dev/null","r"/"w")`）有真实函数体，其余 7 个是 12 字节导入桩，
+`__mh_execute_header` @ **0x100000000** 是头部符号。原生层没有新的业务值；
+本轮新增的规则来自 Mock 表组件（§2.6.1），并已落进 `src/mock.rs` 与
+`src/app.rs`。
+
 ### 1.2 业务函数（渲染进程 bundle）
 
 以下偏移都按 `app.asar` 里解出的原始字节重新量过（文件开头的 `-*/` 也算在内；
@@ -518,6 +531,37 @@ if (h) p += `?${h}`;
 注意：`apifoxResponseId` 的值是响应在数据库里的 **id**，不是状态码。重建版没有
 持久响应 id，用状态码代替（同一接口内状态码唯一，见 §3.6）。
 
+#### 2.6.1 Mock 表的行：无条件期望会隐藏第一条默认响应
+
+生成这张表的组件在 `dist/renderer/79800.a2ab59eb.async.js` 的模块 **450620**，
+它把「保存的 Mock 期望」和「接口响应」拼成同一张表：
+
+- 每条期望行用**自己的条件**生成地址：
+  `url:(0,h.M)({httpApi:a,mockConditions:n.conditions,…})` @ **6,356**；
+  只要有一条期望的 `conditions` 为空，就置 `t = true`：
+  `n.conditions&&0!==n.conditions.length||(t=!0)` @ **6,448**。
+- 接口响应行在 `else if(!t||0!==l)` @ **6,910** 才加入：`l` 是响应序号，
+  所以存在无条件期望时，**第 0 条默认响应整行不显示**（它永远轮不到）；
+  第 1 条及以后仍显示。
+- 第 1 条及以后的响应行、以及组件来源的响应行，都会带一条
+  `location: Query, name: \`${A3}ResponseId\`, value: <response.id>`
+  （@ **5,969** 拼出参数名，@ **6,938** 生成条件），再交给 `d` 放到最后；
+  只有默认的第 0 条没有这个参数。
+
+重建版对应在 `src/mock.rs`：
+
+- `has_catch_all_expectation`：启用的期望里只要有一条没有条件行、或所有条件行的
+  key 为空，就返回 true（重建版的“新建期望”默认留一行空条件，服务端匹配时
+  空 key 本来就被忽略，效果等同原版的空数组）；
+- `mock_row_is_listed(index, catch_all)`：`catch_all && index == 0` 时返回
+  false；
+- `src/app.rs` 的 `render_api_mock` 用这两个函数过滤 `mock_rows`，序号仍在过滤
+  前 `enumerate`，所以被隐藏的是原第 0 条，后面的 `apifoxResponseId` 序号不变。
+
+单元测试 `an_unconditional_expectation_hides_the_first_default_response` 钉住
+这组分支。仍然的差异：重建版的期望表没有单独一列显示“期望自己的 Mock 地址”，
+只影响显示；服务端选择期望响应的规则不变。
+
 ### 2.9 顶部环境切换器的回显（reference/picture-2.jpg）
 
 原版把当前环境放在标签栏最右端：一个椭圆按钮，从左到右是地球图标、**当前环境
@@ -739,9 +783,91 @@ About 组件，`checkingForUpdate` @ **97,596,120**、`AVAILABLE FOR DOWNLOAD` @
 
 原版的更新源是 electron-updater 的 generic provider
 （`Contents/Resources/app-update.yml`：`provider: generic`，URL 指向
-`https://api.apifox.cn/api/v1/configs/client-updates/2.8.58/mac-arm64/`）。
+`https://api.apifox.cn/api/v1/configs/client-updates/2.8.58/mac-arm64/`，
+`updaterCacheDirName: apifox-updater`）。
 本任务明确要求改成 **GitHub 的 Release**，所以重建版保留上表的版本区布局、
 状态文案和百分比进度，数据源换成 GitHub。
+
+### 2.14.1 原版更新器的真实实现（本轮按地址反编译）
+
+本轮重新 `core_target_open` 主程序（SHA-256 **4fe2b060…54faa**，69,200 字节），
+`native_functions_list` 仍是 **10** 个函数。`native_strings_find` 对
+`update`、`version`、`release`、`download`、`github` 全部 **0** 条；全文件仍只有
+`ELECTRON_RUN_AS_NODE` @ **0x1000007C4**、`/dev/null` @ **0x1000007D9**。
+逐地址读完 10 个函数后仍然是同样的结论：
+
+| 地址 | 函数 | 真实内容 |
+| --- | --- | --- |
+| **0x1000005A8** | `entry` | 先调 `sub_100000608`，再按 `IsRunAsNodeEnabled` + 非空 `ELECTRON_RUN_AS_NODE` 选 `ElectronMain` @ **0x10000071C** / `ElectronInitializeICUandStartNode` @ **0x100000704** |
+| **0x100000608** | `sub_100000608` | `fstat(0/1/2)`；返回负且 `errno==9` 时 `freopen("/dev/null", "r"/"w")`，调用点 **0x100000694/6C8/6FC** |
+| 其余 7 个 | 导入桩 | 12 字节 tail-call，无业务 |
+
+**更新器不在原生层**：它在 `dist/main/vendors.js`（electron-updater + semver）和
+`dist/main/main.jsc`（V8 字节码里的 IPC/菜单）中。逐字节读到的函数与值：
+
+| 位置 | 字节偏移 | 规则 / 值 |
+| --- | --- | --- |
+| `vendors.js` `AppUpdater`（模块 **979387**） | **19,405,297** | `autoDownload=true`、`autoInstallOnAppQuit=true`、`allowPrerelease=false`、`allowDowngrade=false` 的默认值 |
+| `isUpdateAvailable` | **19,409,574** | 最新版本必须能按 semver 解析；`semver.eq` → 无更新；`semver.gt` → 有更新；`semver.lt` 只在 `allowDowngrade` 时算更新 |
+| 同函数里的等值判断 | **19,409,847** | `p.eq(t,a)||!await this.isStagingMatch(e)`：相等直接返回 false |
+| `allowPrerelease=_(i)` | **19,406,669** | 当前版本的 `prerelease` 非空时自动允许预发布 |
+| `_` 的定义 | **19,414,895** | `prerelease(e)` 非空且 `length>0` |
+| 下载进度 `_transform` | **19,439,292** | `percent = transferred / grandTotal * 100`；`bytesPerSecond = Math.round(transferred / ((now-start)/1000))`；`nextUpdate = now + 1000`，即最多每秒发一次 |
+| `DigestTransform(sha512)` | **19,435,653** | 下载流边写边算 SHA-512，`finish` 时 `validate()`，不匹配即失败 |
+| `resolveFiles` 校验和检查 | **19,460,547** | 更新信息既无 `sha2` 也无 `sha512` 时报 `Update info doesn't contain nor sha256 neither sha512 checksum` |
+| `GenericProvider`（模块 **994722**） | **19,450,106** | `getLatestVersion()` 读 `${baseUrl}/<channel>.yml`，404 → `ERR_UPDATER_CHANNEL_FILE_NOT_FOUND` |
+| `getChannelFilePrefix` / `getChannelFilename` | **19,458,810 / 19,461,307** | 平台前缀 `-mac`（darwin）/ `-linux[-arch]` / 空（win32）；文件名 `${channel}.yml`，默认 channel 是 `latest` → macOS 上 **`latest-mac.yml`** |
+| `MacUpdater` 的选包 | **19,422,162** | `findFile(t,"zip",["pkg","dmg"])`：macOS 更新包是 **.zip**，用 Squirrel.Mac 安装，不是 dmg |
+| `main.jsc` `checkForUpdates` | **378,827** | 更新 IPC 的入口名 |
+| `main.jsc` `Update.DownloadUpdate` | **379,407** | 下载 IPC |
+| `main.jsc` `Update.UpdateQuitAndInstall` | **379,935** | 安装并重启 IPC |
+| `main.jsc` `Update.UpdateCheck` | **380,546** | 检查 IPC（带 `explicit` 参数） |
+| `main.jsc` `Update.SetAutoInstallOnAppQuit` | **381,183** | 退出时自动安装开关 |
+| `main.jsc` `setUpdateUrl` / `provider` / `generic` | **381,961 / 382,002 / 382,022** | 运行时把更新源设为 generic provider |
+| `main.jsc` `autoUpdateDuration` | **371,661 / 371,708** | 自动检查间隔字段（运行时值见下） |
+| `main.jsc` `AutoDownload` / `AutoInstallOnAppQuit` | **370,545 / 370,125** | 更新器属性名 |
+| `main.jsc` 菜单 `checkUpdate` / `currentVersionWithValue` | **259,533 / 259,457** | 菜单“检查更新”与 `Current Version : {version}` |
+| `main.jsc` `isDisabledCheckUpdate` | **206,883** | 禁用自动检查的开关名 |
+| `main.jsc` `APP_DEBUG_AUTO_UPDATER_FEED_URL` | **209,786** | 调试用更新源环境变量 |
+
+原版运行日志（`~/Library/Application Support/Apifox/logs/all.log`）把运行时值也
+钉死了：
+
+- 更新对象带 `files`（`.zip` 在前、`.dmg` 在后，各自有 `sha512` 和 `size`）、
+  `path` 指向 zip、`forceAutoUpdateVersion: "100.0.0"`、`autoUpdateDuration: 1`、
+  `meta.severity: "high"`；事件是 `onUpdateAvailable` / `onStateChanged`。
+- 自动检查是 `explicit: false`，**21:07:47 检查一次、22:07:47 再检查一次**，
+  之后每小时一次；`autoUpdateDuration: 1` 就是 1 小时。启动后也会检查一次。
+- 检查失败/无更新时状态回到 `IDLE` 且 `isUpdateNotAvailable: true`，界面只在
+  用户打开关于页时显示“已是最新”。
+
+### 2.14.2 重建版据此改了什么（本轮）
+
+- **版本比较**：`src/update.rs` 的 `is_newer` 从“只比数字”改为完整的 semver
+  优先级（可选 `v`、1–3 段数字、`-prerelease`、`+build` 忽略、数字标识符小于
+  文本标识符、预发布短列表小于长列表）。这对应 `isUpdateAvailable` @
+  **19,409,574** 的 `semver.eq/gt/lt`：`1.0.12` 现在大于 `1.0.12-beta.1`。
+- **预发布通道**：`has_prerelease` 对应 `allowPrerelease=_(i)`；当前版本本身是
+  预发布时，`api_url_for` 改请求 `/releases?per_page=1`（列表包含预发布），
+  `parse_release` 也接受数组形式，其他情况仍请求 `/releases/latest`。
+- **下载校验**：GitHub Release API 给每个 asset 公布
+  `digest: "sha256:<hex>"`。`parse_release` 读它，`download(..., Some(sha256))`
+  在 `.part` 文件收完后按 **1 MiB** 块算 SHA-256，匹配才改名；不匹配删除
+  `.part` 并显示“更新包校验失败…”。这对应 `DigestTransform(sha512)` @
+  **19,435,653** 与 `resolveFiles` @ **19,460,547** 的校验和要求（原版用 sha512，
+  GitHub Release 只公布 sha256，所以算法换成 sha256）。
+- **进度速度**：`Download::speed` 改成 `round(received / 已用秒数)`，与
+  `bytesPerSecond` @ **19,439,292** 同一公式；百分比仍是
+  `round(received/total*100)`。
+- **自动检查**：`src/app.rs` 在普通启动后 3 秒检查一次，之后每 **60 分钟** 一次，
+  跳过预览/截图运行；`RUSTAPI_UPDATE_AUTOCHECK=0` 关闭，`=1` 保留原来的
+  350 ms 开发用检查。这对应日志里的每小时 `explicit:false` 检查与
+  `autoUpdateDuration: 1`。
+- **保留的差异**：数据源仍是 `api.github.com` 的 Release，而不是原版的
+  `latest-mac.yml` generic 源；macOS 仍下载 **.dmg**（本仓库的 Release 没有
+  zip，重建版也不做自动安装），原版下载 **.zip** 交给 Squirrel.Mac；原版的
+  `forceAutoUpdateVersion` / `meta.severity` 强制更新字段没有实现。
+
 
 ## 3. 重建版据此做的改动
 
@@ -797,6 +923,10 @@ About 组件，`checkingForUpdate` @ **97,596,120**、`AVAILABLE FOR DOWNLOAD` @
   另一个接口的 **method + path** 与当前接口相同（对应原版 `hasPathConflict` +
   `methodAndPath` identity），地址先加 `?apifoxApiId=<api.id>`，再按原版顺序把
   `apifoxResponseId` 放在最后（模块 502594 的规则，见 §2.6）。
+- 新增 `has_catch_all_expectation` / `mock_row_is_listed`：启用且没有有效条件的
+  期望会遮住第 0 条默认响应（§2.6.1，模块 450620 @ 6,448 / 6,910）。
+  `render_api_mock` 在 `enumerate` 之后按原序号过滤，后面的
+  `apifoxResponseId` 不受影响。
 - 默认端口取 `mock::DEFAULT_PORT = 4523`（§2.6 的原版常量）。4523 被占用时
   `start_with_fallback` 改绑随机空闲端口，界面显示实际端口，不会卡在绑定失败。
 - 逐状态示例优先用该状态自己的示例；只有说明时用
@@ -987,8 +1117,11 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
   `body`、`html_url` 和 `assets`；`pick_asset` 先按平台词（macos/windows/linux）
   加扩展名（.dmg/.zip/.tar.gz）选包，找不到再退回同扩展名的第一个。
   403/429 与 404 分别给出“频率限制”和“还没有发布版本”的中文提示。
-- 版本比较 `is_newer`：去掉前缀 `v`，按点分数字逐段比较，短的一侧补 0，
-  预发布后缀不参与；`1.0` 与 `1.0.0` 相等。当前版本来自 `build.rs`：
+- 版本比较 `is_newer`：完整 semver（§2.14.1）——可选 `v`、1–3 段数字、
+  `-prerelease`（数字标识符按数值、文本按字典序、数字 < 文本）、`+build` 忽略；
+  `1.0.12 > 1.0.12-beta.1`，`1.0.12-beta.10 > 1.0.12-beta.2`，`1.0 == 1.0.0`。
+  当前版本本身是预发布时 `api_url_for` 改请求 `/releases?per_page=1`（含预发布）
+  并解析数组，对应原版的 `allowPrerelease`。当前版本来自 `build.rs`：
   发布工作流把 `RUSTAPI_VERSION=<tag 版本>` 传进三个平台的构建，本地构建回退到
   `Cargo.toml` 的 `1.0.12`。GitHub 上最新是 `v1.0.12`，所以本机构建检查后显示
   “最新版本”，不会误报。
@@ -1000,21 +1133,90 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 - 下载在 `reqwest` 的阻塞线程里进行，按 64 KiB 读、写 `.part` 临时文件，
   收到字节数写进 `Arc` 计数器；UI 每 120 ms 取一次快照，所以进度条不阻塞绘制。
   收到的字节数与 Release 给出的 `size` 不一致时不改名，并报“下载不完整”。
-  下载目录是应用数据目录下的 `updates/`，可用 `RUSTAPI_UPDATE_DOWNLOAD_DIR`
-  覆盖（测试用）。完成后只打开安装包，不自动替换正在运行的程序（见 §4 的限制）。
+  Release API 给了 `digest: "sha256:<hex>"` 时，收完后按 1 MiB 块重算 SHA-256，
+  不匹配就删除 `.part` 并报“更新包校验失败”，对应 §2.14.1 的
+  `DigestTransform`。下载目录是应用数据目录下的 `updates/`，可用
+  `RUSTAPI_UPDATE_DOWNLOAD_DIR` 覆盖（测试用）。完成后只打开安装包，不自动
+  替换正在运行的程序（见 §4 的限制）。
+- 自动检查：普通启动 3 秒后检查一次，之后每 60 分钟一次（原版日志的
+  `autoUpdateDuration: 1` + 每小时 `explicit:false`）；下载中/已下载时跳过，
+  预览与 `--screenshot` 运行不检查。检查状态只在设置窗口打开时重绘页面
+  （§3.11），避免在编辑区打字时被重建打断。`RUSTAPI_UPDATE_AUTOCHECK=0` 关闭自动检查，
+  `=1` 保留原来的 350 ms 开发用检查。
 - 开发/核对用的环境变量（不设置时完全不影响用户）：
   `RUSTAPI_UPDATE_PREVIEW=checking|uptodate|available|downloading|downloaded|error`
-  直接摆出对应界面；`RUSTAPI_UPDATE_AUTOCHECK=1` 启动后真检查一次；
+  直接摆出对应界面；`RUSTAPI_UPDATE_AUTOCHECK=1` 启动后真检查一次（`=0` 关闭）；
   `RUSTAPI_UPDATE_AUTODOWNLOAD=1` 检查到新版本后自动开始下载；
   `RUSTAPI_UPDATE_API` 可指向本地假 GitHub 接口；`RUSTAPI_SHOT_DELAY_MS`
   调整截图前的等待时间。
 - 与原版的差异：原版用 electron-updater 下载完可以“安装并重启”；本重建版
-  只把安装包下载好并提供打开/定位，不自动安装。原版进度只有百分比，这里额外
-  显示已下载/总计与速度。更新源按任务要求改为 GitHub，而不是 Apifox 自己的
-  更新服务。
+  只把安装包下载好并提供打开/定位，不自动安装。原版校验 `latest-mac.yml` 的
+  **sha512** 并下载 **.zip** 交给 Squirrel.Mac；本仓库的 Release 只公布
+  **sha256** digest、只构建 **.dmg**，所以校验算法与包型随发布方式调整。
+  原版进度只有百分比，这里额外显示已下载/总计与速度。更新源按任务要求改为
+  GitHub，而不是 Apifox 自己的更新服务。
+
+### 3.11 输入框连续输入被自动保存打断（本轮修复）
+
+- 人反馈：在输入框里连续打字，输入几个字符后不再进入。原版主程序没有这条
+  逻辑（§1.1），所以只能从重建版自身查。
+- 复现方法（全部在 app/ 内，临时探针已删除）：把原版工作区复制一份，用
+  `RUSTAPI_WORKSPACE` 指向它，在 App 内用 `ElementRef` 聚焦“请求头”第一行的
+  值输入框，按 120–300 ms 间隔调用 `insert_text`，同时打印模型值和
+  `ElementRef::node()`。
+- 实测：键盘焦点丢失与 **`ctx.bump()` 重建** 同时发生。自动保存计时器每 5 秒
+  在 `dirty` 时调用 `save()` 后 `bump()`；重建把正在编辑的输入节点换成新节点
+  （探针里 NodeId 2909 → 3147），新节点没有继承键盘焦点。探针继续
+  `insert_text` 时平台端 `editor.editing()` 已为空，字符不再进入；由于旧节点
+  被移除而不是失焦，`on_blur` 也不会触发。把自动保存的 `bump()` 去掉后，同一
+  探针连续 15 次输入全部落进模型，节点号保持不变。
+- 其他会重建编辑器、可能打断输入的来源一并处理：
+  - Mock 服务原来在启动 2 秒后的定时器里首次 `start_mock()`，成功时
+    `bump()`；现在在首帧之前启动，之后每 2 秒只同步路由，不再重建。
+  - 启动 3 秒后的自动检查更新原来无条件 `bump()`；现在只有设置窗口打开时
+    才重建，因为只有“关于”页显示这个状态。120 ms 的进度轮询同理。
+  - 示例弹框的 OAS key / OAS 扩展输入框原来每敲一个字符 `bump()`，
+    重复 key 与 JSON 错误提示依赖这次重建；现在提示改为
+    `dynamic` 内的响应式读取，输入本身不再重建。
+- 结论：自动保存照常每 5 秒写盘，只是不再重绘页面；“已保存”时间等下次真实
+  交互时刷新。这不是原版行为，而是重建版对 NSH 重建模型的处理（§4 记录）。
 
 ## 4. 验证
 
+- 本轮更新器反编译：`core_target_open` 重开 SHA-256 **4fe2b060…54faa** 的
+  `/Applications/Apifox.app/Contents/MacOS/Apifox`；`native_functions_list`
+  仍为 **10** 个函数，`native_strings_find` 对 `update`、`version`、`release`、
+  `download`、`github` 全部 **0** 条，`native_function_pseudocode` 对 10 个地址
+  逐个返回（`entry` @ **0x1000005A8**、`sub_100000608` @ **0x100000608** 有真实
+  函数体，其余 7 个是 12 字节导入桩）。Deep mode 已开但本机没装 Ghidra，
+  伪代码由内置 lifter 给出；这两个函数只有几十条指令，结论已与
+  `native_function_instructions_list` 对照。更新器实际在
+  `dist/main/vendors.js` 与 `dist/main/main.jsc`，地址与值见 §2.14.1。
+  更新器代码的 `native_bytes_find` 证据：`async isUpdateAvailable` @
+  **19,409,574**、进度公式 @ **19,439,771 / 19,440,330**、校验和错误 @
+  **19,460,547**、`getChannelFilename` @ **19,449,531** 等；主程序 IPC
+  `Update.DownloadUpdate` @ **379,407**、`autoUpdateDuration` @ **371,661**。
+  原版日志（`.../Apifox/logs/all.log`）显示 `autoUpdateDuration: 1`、
+  `explicit: false`，21:07:47 与 22:07:47 各自动检查一次。
+- 本轮改动验证：`cargo build` 通过；`cargo test` **154** 项库测试 + **1** 项
+  bin 测试 + **5** 项集成测试全部通过。新增更新器测试：
+  `semver_prerelease_precedence_matches_the_original`（1.0.12 > 1.0.12-beta.1、
+  beta.10 > beta.2、rc > beta、build 忽略）、
+  `a_prerelease_build_accepts_the_release_list_answer`（数组返回 + 预发布端点）、
+  `sha256_file_matches_the_published_vector`（`abc` 的已知 SHA-256）、
+  `download_accepts_the_published_digest` 与
+  `download_rejects_a_digest_mismatch_and_keeps_no_file`（本地 HTTP 服务实测
+  下载后校验、不匹配时不留文件）。原有 update 测试（解析/选包、错误对象、
+  流式进度、取消）继续通过。
+- 真实 GitHub 检查：`RUSTAPI_PREVIEW=settingsabout RUSTAPI_UPDATE_AUTOCHECK=1`
+  运行后截图，OCR 读到“RustAPI Studio v1.0.12”“检查更新”
+  “您现在使用的版本为最新版本（1.0.12），无需更新”“上次检查 21:05”，
+  说明 semver 比较、Release 解析和关于页状态仍正常。
+- 自动检查默认行为：普通窗口启动 3 秒后检查、之后每 3600 秒一次；预览
+  （`RUSTAPI_PREVIEW`）与 `--screenshot` 跳过，避免截图和测试访问网络。
+- `mechanics.json`：**92** 条，全部有来源、**0** 条 estimated；本轮新增
+  digest 校验、原版更新清单/包型/间隔/IPC、原生层无更新器 5 条，改正版本
+  比较与检查时机 2 条。
 - 截图核对：用保存了 Hermes 14 组示例的工作区**副本**运行 `--screenshot`，
   OCR 确认编辑页和文档页都出现“示例 1/14”以及全部 14 个标签（换行成 3 行），
   导入预览的接口行显示“14 组入参示例”。副本与截图含用户接口数据，核对后已删除。
