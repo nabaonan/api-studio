@@ -1749,7 +1749,7 @@ fn WorkspaceShell() -> impl IntoElement {
     });
     let sidebar_drag_from = signal(276.0_f32);
     let sidebar_dragging = signal(preview == "resize");
-    let response_h = signal(state.with(|s| s.ws.ui_response_height.clamp(RESPONSE_MIN_H, 760.0)));
+    let response_h = signal(state.with(|s| s.ws.ui_response_height));
     let response_drag_from = signal(300.0_f32);
     // `responseresize` is a development-only preview of the divider while
     // it is held, so its grip and readout can be checked in a screenshot.
@@ -14866,7 +14866,7 @@ fn response_height_badge(ctx: Ctx) -> impl IntoElement {
                 .rounded(px(ui::round(6.0)))
                 .bg(ui::primary())
                 .child(
-                    text(move || format!("响应区高度 {} px", ctx.response_h.get().round() as i32))
+                    text(move || format!("响应区高度 {} px", response_height_clamped(ctx).round() as i32))
                         .text_size(px(ui::font(10.0)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::tok("primary-foreground")),
@@ -14875,24 +14875,54 @@ fn response_height_badge(ctx: Ctx) -> impl IntoElement {
 }
 
 /// The response panel's height after a drag: `start` moved by `drag_by`
-/// points (up is negative), never below 140 nor above the room a window
-/// leaves for the address bar and request editor. Kept apart from the view
-/// so the limits are unit-tested.
-const RESPONSE_MIN_H: f32 = 120.0;
-const RESPONSE_DEFAULT_H: f32 = 300.0;
+/// points (up is negative), never below the original's stacked-pane minimum
+/// nor above the room a window leaves for the address bar and request editor.
+/// Kept apart from the view so the limits are unit-tested.
+///
+/// The original API-runner split pane (`dist/renderer/37730.9de4f892.async.js`
+/// module 853241) lays the request above the response and gives both stacked
+/// panes `rowMinSize: 338` (`layoutInits` at byte 2,821, `minSize` at byte
+/// 6,501). Its initial last-pane size is `initLastPaneSizePercentage: .5`
+/// (byte 2,706), so the response opens at half the split area and never below
+/// 338 px.
+const RESPONSE_MIN_H: f32 = 338.0;
+const RESPONSE_INIT_PCT: f32 = 0.5;
+/// What the rebuild keeps for the address bar, tab strip and the top of the
+/// request editor. The original's request pane has its own 338 px minimum;
+/// this is the rebuild's own allowance for the chrome above it.
 const RESPONSE_CHROME_H: f32 = 190.0;
 
+fn response_tallest(window_height: f32) -> f32 {
+    (window_height - RESPONSE_CHROME_H).max(RESPONSE_MIN_H)
+}
+
+/// The response height a fresh workspace opens at: half of the split area,
+/// like the original's `initLastPaneSizePercentage: .5`.
+fn response_default_height(window_height: f32) -> f32 {
+    let tallest = response_tallest(window_height);
+    (tallest * RESPONSE_INIT_PCT).clamp(RESPONSE_MIN_H, tallest)
+}
+
+/// A stored height, or the 50% default when the workspace has not stored one
+/// yet (`0.0`, and old workspaces whose fixed 300 px default is below the
+/// original's minimum are pulled up to it by the clamp).
+fn response_effective_height(stored: f32, window_height: f32) -> f32 {
+    if stored <= 0.0 {
+        response_default_height(window_height)
+    } else {
+        stored.clamp(RESPONSE_MIN_H, response_tallest(window_height))
+    }
+}
+
 fn response_height_for(start: f32, drag_by: f32, window_height: f32) -> f32 {
-    let tallest = (window_height - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
-    (start - drag_by).clamp(RESPONSE_MIN_H, tallest)
+    (start - drag_by).clamp(RESPONSE_MIN_H, response_tallest(window_height))
 }
 
 /// The height the response panel draws at: the person's saved height, kept
 /// inside what the current window can show. Used by the reactive style so a
 /// drag follows the pointer without rebuilding the panel.
 fn response_height_clamped(ctx: Ctx) -> f32 {
-    let tallest = (window().height.0 - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
-    ctx.response_h.get().clamp(RESPONSE_MIN_H, tallest)
+    response_effective_height(ctx.response_h.get(), window().height.0)
 }
 
 /// The band on the response panel's top edge. Dragging up makes the response
@@ -14910,15 +14940,16 @@ fn response_resizer(ctx: Ctx) -> impl IntoElement {
         .accessibility_label(move || {
             Some(SharedString::from(format!(
                 "调整响应区高度，当前 {} 像素",
-                ctx.response_h.get().round() as i32
+                response_height_clamped(ctx).round() as i32
             )))
         })
         .on_drag_start(move || {
             // Start from the height actually on screen so a shorter window
-            // never makes the first drag jump.
-            let tallest = (window().height.0 - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
-            ctx.response_drag_from
-                .set(ctx.response_h.get_untracked().min(tallest));
+            // never makes the first drag jump (and an unset 0 opens at 50%).
+            ctx.response_drag_from.set(response_effective_height(
+                ctx.response_h.get_untracked(),
+                window().height.0,
+            ));
             ctx.response_dragging.set(true);
         })
         .on_drag_move(move |by: &Points| {
@@ -14943,9 +14974,8 @@ fn response_resizer(ctx: Ctx) -> impl IntoElement {
             if was_click && now.saturating_sub(ctx.response_last_click.get_untracked()) < 350 {
                 // Two quick clicks in a row: back to the default height,
                 // which is also a handy way out of a squashed panel.
-                let tallest = (window().height.0 - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
                 ctx.response_h
-                    .set(RESPONSE_DEFAULT_H.clamp(RESPONSE_MIN_H, tallest));
+                    .set(response_default_height(window().height.0));
                 ctx.response_last_click.set(0);
             } else if was_click {
                 ctx.response_last_click.set(now);
@@ -14953,7 +14983,10 @@ fn response_resizer(ctx: Ctx) -> impl IntoElement {
                 ctx.response_last_click.set(0);
             }
             ctx.response_dragging.set(false);
-            let height = ctx.response_h.get_untracked();
+            let height = response_effective_height(
+                ctx.response_h.get_untracked(),
+                window().height.0,
+            );
             ctx.state.with(|s| {
                 s.ws.ui_response_height = height;
                 s.dirty = true;
@@ -25097,20 +25130,34 @@ mod tests {
         // Up is a negative drag offset: the top edge moves up, the panel
         // gets taller. Down does the opposite.
         assert_eq!(response_height_for(300.0, -80.0, 987.0), 380.0);
-        assert_eq!(response_height_for(380.0, 60.0, 987.0), 320.0);
+        // Down stops at the original's 338 px stacked-pane minimum.
+        assert_eq!(response_height_for(380.0, 60.0, 987.0), 338.0);
     }
 
     #[test]
     fn the_response_divider_stops_at_its_limits() {
-        // A long downward drag cannot hide the panel: it keeps 120 px.
-        assert_eq!(response_height_for(300.0, 900.0, 987.0), 120.0);
+        // A long downward drag cannot hide the panel: it keeps the
+        // original's rowMinSize, 338 px.
+        assert_eq!(response_height_for(300.0, 900.0, 987.0), 338.0);
         // A long upward drag leaves room for the address bar and editor.
         assert_eq!(response_height_for(300.0, -2000.0, 987.0), 797.0);
         // A short window never produces a negative or too-small panel.
-        assert_eq!(response_height_for(300.0, -2000.0, 320.0), 130.0);
+        assert_eq!(response_height_for(300.0, -2000.0, 320.0), 338.0);
         // Starting from a stored height taller than the window shows is
         // pulled back to what fits before the first drag.
         assert_eq!(response_height_for(760.0, 0.0, 600.0), 410.0);
+    }
+
+    #[test]
+    fn the_response_panel_opens_at_half_the_split_area() {
+        // 987 pt window, 190 pt of chrome, half of 797 = 398.5; the original
+        // stores that as initLastPaneSizePercentage .5.
+        assert_eq!(response_default_height(987.0), 398.5);
+        // An unset workspace (0) uses the 50% default, while the old fixed
+        // 300 px is pulled up to the original's 338 px minimum.
+        assert_eq!(response_effective_height(0.0, 987.0), 398.5);
+        assert_eq!(response_effective_height(300.0, 987.0), 338.0);
+        assert_eq!(response_effective_height(2_000.0, 987.0), 797.0);
     }
 
     #[test]
@@ -25118,8 +25165,8 @@ mod tests {
         // A 400 px upward drag really is 400 px taller (the old eager style
         // only moved one frame's worth, about 7 px).
         assert_eq!(response_height_for(300.0, -400.0, 987.0), 700.0);
-        // Downward travel is symmetric.
-        assert_eq!(response_height_for(700.0, 400.0, 987.0), 300.0);
+        // Downward travel is symmetric until the 338 px minimum.
+        assert_eq!(response_height_for(700.0, 400.0, 987.0), 338.0);
     }
 
     #[test]

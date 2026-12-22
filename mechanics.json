@@ -635,18 +635,15 @@
     {
       "name": "响应区分隔条最小高度",
       "group": "ui",
-      "value": 120,
+      "value": 338,
       "unit": "px",
-      "estimated": true,
-      "source": "app/src/app.rs RESPONSE_MIN_H (implementation value; original not decompiled)"
+      "source": "dist/renderer/37730.9de4f892.async.js chunk 37730 module 853241 layoutInits rowMinSize @ byte 2821, minSize @ 6501 (vertical stacked panes)"
     },
     {
-      "name": "响应区分隔条默认高度",
+      "name": "响应区分隔条初始高度",
       "group": "ui",
-      "value": 300,
-      "unit": "px",
-      "estimated": true,
-      "source": "app/src/app.rs RESPONSE_DEFAULT_H (implementation value; original not decompiled)"
+      "value": "分隔区高度的 50%，且不低于 338 px",
+      "source": "dist/renderer/37730.9de4f892.async.js module 853241 initLastPaneSizePercentage=.5 @ byte 2706; minSize rowMinSize @ 6501"
     },
     {
       "name": "响应区预留地址栏与编辑器高度",
@@ -654,7 +651,7 @@
       "value": 190,
       "unit": "px",
       "estimated": true,
-      "source": "app/src/app.rs RESPONSE_CHROME_H (implementation value; original not decompiled)"
+      "source": "app/src/app.rs RESPONSE_CHROME_H (rebuild-only chrome allowance; the original request pane has its own 338 px minimum)"
     },
     {
       "name": "响应区分隔条拖动",
@@ -679,6 +676,25 @@
       "group": "global parameters",
       "value": "参数名不能为空；存在同名参数时提示修改",
       "source": "locale.zh-CN.afbdd220bc0b489d.js commonParameter.title.nameNotNull.message / positionWithNoRepeat; 15460.5fb9c7d4.async.js save validator @94,509"
+    },
+    {
+      "name": "上下分隔条命中带",
+      "group": "ui",
+      "value": "1 px 线 + 上下各 5 px，共 11 px；showResizerDot 时本体 4 px、padding 1px 0",
+      "unit": "px",
+      "source": "dist/renderer/75562.06930afc.css .split-pane__resizer--horizontal (padding:5px 0;top:-5px), .split-pane__resizer__body--horizontal (height:1px), --showDot (height:4px;padding:1px 0)"
+    },
+    {
+      "name": "分隔条悬停/拖动色",
+      "group": "ui",
+      "value": "静止 var(--ui-table-border-color)，悬停/拖动 var(--ui-primary-base)，z-index 11/12",
+      "source": "dist/renderer/75562.06930afc.css .split-pane__resizer:hover / --resizing / __body"
+    },
+    {
+      "name": "分隔条折叠",
+      "group": "ui",
+      "value": "collapseSize 40 px；上下阈值 .35，并排阈值 .5",
+      "source": "dist/renderer/37730.9de4f892.async.js module 853241 layoutInits @ byte 2821; 48579.82db8387.async.js module 298158 collapse @ byte 5092, threshold @ 3830"
     }
   ]
 }

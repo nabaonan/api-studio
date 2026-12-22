@@ -834,6 +834,63 @@ About 组件，`checkingForUpdate` @ **97,596,120**、`AVAILABLE FOR DOWNLOAD` @
   `forceAutoUpdateVersion` / `meta.severity` 强制更新字段没有实现。
 
 
+### 2.15 调试页请求/响应分隔条（`apiRunnerSplitPane`，本轮按字节反编译）
+
+原生主程序（§1.1）没有分隔条代码：10 个函数里只有 `entry` 和
+`sub_100000608` 有函数体，`native_strings_find` 对 setting / message /
+response / 高度 / 分隔 等均为 0 条。分隔条在渲染进程的两个 webpack chunk 里：
+
+| 东西 | 地址（文件 + chunk / 模块 + 字节） |
+| --- | --- |
+| 包装组件 `B`（导出 `Ay`） | `dist/renderer/37730.9de4f892.async.js`，chunk **37730**，module **853241**，函数体从 **1,158** 开始 |
+| 默认方向与 50% 初值 | 同文件 **2,706**：`initLastPaneSizePercentage:M=.5,showResizerDot:T=!0,...defaultDirection:B="horizontal"` |
+| 布局初值 | 同文件 **2,821**：`layoutInits:F={colMinSize:100,rowMinSize:338,collapseSize:40,threshold:[.35,.5]}` |
+| 传给底层分隔组件的 `minSize` | 同文件 **6,501**：`minSize:y||($?[F.rowMinSize,F.rowMinSize]:[F.colMinSize,F.colMinSize])` |
+| 方向持久化 | 同文件 **1,624 / 1,654 / 1,681**：`apiRunner.layoutDirection` 只接受 `["vertical","horizontal","none"]`；`apiRunner.lastTabPaneSize` 存数字，NaN 丢弃 |
+| 底层可拖分隔组件 | `dist/renderer/48579.82db8387.async.js`，chunk **48579**，module **298158**；`forwardRef` 从 **3,690** 起 |
+| 组件默认值 | 同文件 **3,739–3,830**：`initSize:d,minSize:z=[100,100],fixedSize:w=[50,50],collapse:y=[!1,!1],threshold:b=.5` |
+| 左右/上下尺寸钳制 | 同文件 **4,564 / 4,587**：先 `t=Y.current*e`，再 `t<z[0]&&(i=e-(t=z[0]))`、`i<z[1]&&(t=e-(i=z[1]))` |
+| 折叠与复位 | 同文件 **5,092** `collapse:e=>`、**5,262** `hidden:e=>`、**5,344** `reset:()=>` |
+
+**真实数值与规则**
+
+- 两个窗格的最小尺寸：并排（`horizontal`）**100 px**（`colMinSize`）；上下
+  （`vertical`）**338 px**（`rowMinSize`）。`minSize` 同时作用于两个窗格，所以
+  上下布局时请求区和响应区都不能小于 338 px。
+- 初始大小：`initLastPaneSizePercentage: .5`，即分隔容器高度的 **50%**；没有
+  存过 `apiRunner.lastTabPaneSize` 时用它。这个比例在挂载后由
+  `V.current.size*i` 写入。
+- 折叠：`collapseSize: 40`，上下布局阈值 `threshold[0] = .35`、并排
+  `threshold[1] = .5`；拖到阈值以下时折叠成 40 px，双击/按钮复位。
+- 分隔条本身（`dist/renderer/75562.06930afc.css`）：
+  - 上下布局 `.split-pane__resizer--horizontal`：`padding:5px 0; top:-5px`，
+    本体 `.split-pane__resizer__body--horizontal` **1 px** 高、100% 宽；命中
+    区共 **11 px**（5 + 1 + 5），跨在分隔线上。
+  - `showResizerDot` 时本体改为 **4 px** 高、`padding:1px 0`，并显示一个
+    **1em** 的三点拖拽图标（`viewBox 0 0 1024 1024`，模块 36414 / 210992），
+    拖动或悬停时颜色 `#d9d9d9`。
+  - 静止色 `var(--ui-table-border-color)`，悬停/拖动 `var(--ui-primary-base)`；
+    `z-index:11`，悬停/拖动 `12`。
+  - 并排布局是镜像：`width:1px; padding:0 5px; left:-5px`，光标 `ew-resize`。
+- 方向默认 `horizontal`，但可切换 `vertical` / `none` 并持久化；`none` 时不再
+  分栏，两段纵向排列。
+
+**重建版据此改了什么（本轮）**
+
+- `RESPONSE_MIN_H` 从实现值 **120** 改为原版上下布局的 `rowMinSize`
+  **338 px**。
+- 新增 `RESPONSE_INIT_PCT = 0.5` 与 `response_default_height()`：没有存过高度
+  的 workspace（`ui_response_height = 0`）按分隔区高度的 **50%** 打开；旧的
+  固定 300 px 会被 `clamp` 拉到 338。
+- `response_effective_height()` 统一“0 → 50%、否则 clamp 到 [338, 窗口可容纳]”；
+  拖动起点、松手保存、双击复位、拖动读数都走同一条公式。
+- 新建 workspace / 演示数据 / seed 的 `ui_response_height` 改成 **0**（自动
+  50%），旧存档保留原值并按 338 下限修正。
+- 保留的差异：重建版用 `nsh_base::ResizeHandle`，命中带固定 **9 px**（4 + 1
+  + 4）而不是原版的 11 px；可见拖拽件是 **64×5 px** 圆角条而不是原版的 4 px
+  本体 + 三点图标；原版的 40 px 折叠和 `.35/.5` 阈值尚未实现；`RESPONSE_CHROME_H
+  = 190` 是重建版为地址栏/标签栏留的自身值，不是原版数值。
+
 ## 3. 重建版据此做的改动
 
 ### 3.1 颜色令牌（`theme.json`）
@@ -1406,15 +1463,17 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 | --- | --- | --- |
 | 高度样式 | 在 `move \|\| px(response_height_clamped(ctx))` 闭包里读 signal，只重算这一条样式 | `response_panel` |
 | 拖动中的重建 | 不再 `bump()`；拖拽句柄保持挂载，整段位移都收到 | `response_resizer` / `on_drag_move` |
-| 最小高度 | **120 px** | `RESPONSE_MIN_H` |
-| 默认高度 | **300 px** | `RESPONSE_DEFAULT_H` |
-| 为地址栏和请求编辑器预留 | **190 px**（900 pt 窗口最高 710 px） | `RESPONSE_CHROME_H` |
-| 抓握条 | **64 × 5 px**，圆角 3 px；静止时主题色 45% 透明度，悬停/拖动实色 | `response_resizer` 的 grip |
+| 最小高度 | **338 px**（原版上下布局 `rowMinSize`） | `RESPONSE_MIN_H`；§2.15，37730 module 853241 @ 2,821 / 6,501 |
+| 初始/复位高度 | 分隔区高度的 **50%**，且不低于 338 px | `response_default_height`；§2.15，37730 @ 2,706（`initLastPaneSizePercentage: .5`） |
+| 为地址栏和请求编辑器预留 | **190 px**（900 pt 窗口最高 710 px） | `RESPONSE_CHROME_H`（重建版自身值） |
+| 抓握条 | **64 × 5 px**，圆角 3 px；静止时主题色 45% 透明度，悬停/拖动实色 | `response_resizer` 的 grip（与原版 4 px 本体 + 三点图标不同，见 §2.15） |
 | 双击恢复默认 | 位移 < **3 px** 且两次点击间隔 < **350 ms** | `on_drag_end` |
 
-原版 Apifox 的精确最小/最大高度没有在本轮反编译（Electron 渲染 bundle 的
-分隔条组件未定位），表中的 120 / 300 / 190 是重建版的实现值，标为 estimated；
-但「拖动必须跟随鼠标整段位移」来自上面可直接复现的故障，不是估计。
-本轮 `mechanics.json` 共 **107** 条，107 条都有来源，其中 3 条标 estimated；
-`cargo test --lib` 166 项通过，`rebuild_check` 构建与截图通过（68% 相似，
-截图模式 2880×1694）。
+本轮在渲染 bundle 里定位到了原来的分隔条组件（§2.15）：上下布局的
+`rowMinSize` 是 **338 px**、初始比例 **50%**、折叠尺寸 **40 px**、阈值
+**.35/.5**，命中带 **11 px**（1 px 线 + 5 px 两侧）。因此 120 / 300 不再是
+estimated，已按 338 / 50% 改写；`RESPONSE_CHROME_H = 190` 仍是重建版自己为
+地址栏和请求编辑器留的高度，不是原版数值。原版的 40 px 折叠与 11 px 命中带
+尚未实现，README/§2.15 记为差异。
+本轮 `mechanics.json` 的 3 条 estimated 分隔条记录已替换为有来源的 338 / 50%
+数值；`cargo test --lib` 与 `rebuild_check` 的结果见本轮构建记录。

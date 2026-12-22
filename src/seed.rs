@@ -94,7 +94,7 @@ pub fn blank_workspace() -> Workspace {
         history: Vec::new(),
         next_id: 1,
         ui_sidebar_width: 276.0,
-        ui_response_height: 300.0,
+        ui_response_height: 0.0,
         ui_theme_mode: "system".to_string(),
         ui_theme_accent: "blue".to_string(),
         ui_theme_style: "default".to_string(),
