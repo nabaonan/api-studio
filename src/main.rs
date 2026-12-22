@@ -11,26 +11,19 @@ use nsh_platform_macos as platform;
 #[cfg(target_os = "windows")]
 use nsh_platform_windows as platform;
 
-/// The original launcher's closed-stdio guard, decompiled from
-/// `sub_100000608` @ `0x100000608`: `fstat(0)`, `fstat(1)`, `fstat(2)`; when a
-/// call fails with `EBADF` (errno 9) the stream is reopened with
-/// `freopen("/dev/null", mode, stream)`, where the mode is `r` for stdin and
-/// `w` for stdout/stderr. macOS starts a Finder-launched app without a
-/// terminal, so those descriptors can be closed; the guard keeps the first log
-/// write from failing.
+/// The `FILE *` and mode the original launcher hands to `freopen` for one
+/// descriptor, decompiled from `sub_100000608` @ `0x100000608`:
 ///
-/// This follows the original instruction for instruction, including the
-/// `freopen` call and its stdio streams: `entry` @ `0x1000005A8` calls this
-/// guard before anything else, and the three `freopen` call sites
-/// (`0x100000694`, `0x1000006C8`, `0x1000006FC`) load `__stdoutp` @
-/// `0x100004010`, `__stderrp` @ `0x100004008` and `__stdinp` @ `0x100004000`
-/// from the GOT. Using `freopen` also repairs the `FILE` object, which is what
-/// the original's `__stdinp/__stdoutp/__stderrp` slots point at; `open` +
-/// `dup2` only repaired the descriptor.
-/// The `FILE *` and mode the original hands to `freopen` for one descriptor.
+/// | fd | stream | GOT | mode | mode byte |
+/// | --- | --- | --- | --- | --- |
+/// | 0 | `__stdinp` | `0x100004000` | `"r"` | `0x1000007E3` |
+/// | 1 | `__stdoutp` | `0x100004010` | `"w"` | `0x1000007E5` |
+/// | 2 | `__stderrp` | `0x100004008` | `"w"` | `0x1000007E5` |
 ///
-/// Kept separate from the probing loop so the mapping is pinned by a test to
-/// the original's three call sites: stdin `"r"`, stdout and stderr `"w"`.
+/// The bytes at `0x1000007D9` are `/dev/null\0r\0w\0`, so there is no fourth
+/// mode. Kept separate from the probing loop so the mapping is pinned by a test
+/// to the original's three `freopen` call sites (`0x100000694`, `0x1000006C8`,
+/// `0x1000006FC`).
 #[cfg(target_os = "macos")]
 fn stdio_repair_for(fd: i32) -> Option<(*mut libc::FILE, &'static std::ffi::CStr)> {
     // The streams the original passes as `freopen`'s third argument, loaded
@@ -54,6 +47,17 @@ fn stdio_repair_for(fd: i32) -> Option<(*mut libc::FILE, &'static std::ffi::CStr
     }
 }
 
+/// The original launcher's closed-stdio guard, decompiled from
+/// `sub_100000608` @ `0x100000608`: `fstat(0)`, `fstat(1)`, `fstat(2)`; when a
+/// call returns a negative value and `errno` is `EBADF` (9) the stream is
+/// reopened with `freopen("/dev/null", mode, stream)`. macOS starts a
+/// Finder-launched app without a terminal, so those descriptors can be closed;
+/// the guard keeps the first log write from failing.
+///
+/// `entry` @ `0x1000005A8` calls this guard before anything else (call site
+/// `0x1000005BC`). Using `freopen` also repairs the `FILE` object, which is what
+/// the original's `__stdinp/__stdoutp/__stderrp` slots point at; `open` +
+/// `dup2` only repaired the descriptor.
 #[cfg(target_os = "macos")]
 fn guard_closed_stdio() {
     use std::mem::MaybeUninit;
@@ -62,8 +66,10 @@ fn guard_closed_stdio() {
         for fd in 0..=2 {
             let mut stat = MaybeUninit::<libc::stat>::uninit();
             // fstat(0) @ 0x100000634, fstat(1) @ 0x100000644,
-            // fstat(2) @ 0x100000654; `tbnz w0,#0x1f` skips successes.
-            if libc::fstat(fd, stat.as_mut_ptr()) == 0 {
+            // fstat(2) @ 0x100000654. The original tests the sign bit with
+            // `tbnz w0,#0x1f` (@ 0x100000638/648/658), not equality with 0,
+            // so a non-negative return skips the repair.
+            if libc::fstat(fd, stat.as_mut_ptr()) >= 0 {
                 continue;
             }
             // The original compares errno with 9 (EBADF) at 0x100000670,

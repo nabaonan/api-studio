@@ -122,8 +122,8 @@
     {
       "name": "native launcher fuse gate",
       "group": "native",
-      "value": "IsRunAsNodeEnabled and ELECTRON_RUN_AS_NODE choose ElectronMain vs ElectronInitializeICUandStartNode",
-      "source": "Mach-O entry 0x1000005A8; ELECTRON_RUN_AS_NODE string 0x1000007C4"
+      "value": "entry calls sub_100000608 first (0x1000005BC), then only when IsRunAsNodeEnabled is non-zero reads getenv(\"ELECTRON_RUN_AS_NODE\"); a null pointer or an empty string runs ElectronMain (0x10000071C), otherwise ElectronInitializeICUandStartNode (0x100000704).",
+      "source": "Mach-O entry 0x1000005A8: cbnz 0x1000005C4, adr 0x1000005DC, cbz x0 0x1000005E8, cbz w8 0x1000005F0; string ELECTRON_RUN_AS_NODE 0x1000007C4"
     },
     {
       "name": "native closed-stdio fallback",
@@ -571,6 +571,114 @@
       "group": "mock",
       "value": "An enabled expectation with no conditions (empty, or every key blank) is a catch-all; the table then omits response row 0. Rows after the first, and component-sourced responses, carry apifoxResponseId=<response id> as a query condition.",
       "source": "dist/renderer/79800.a2ab59eb.async.js module 450620: mockConditions:n.conditions @6356, t=!0 @6448, else if(!t||0!==l) @6910, apifoxResponseId condition @6938"
+    },
+    {
+      "name": "全局参数支持的四个位置",
+      "group": "global parameters",
+      "value": "Header / Cookie / Query / Body",
+      "source": "app.asar node_modules/@tarslib/base/lib/utils/merge-common-parameters.cjs @318,062,111, parameterTypes @318,063,874"
+    },
+    {
+      "name": "全局参数同名去重",
+      "group": "global parameters",
+      "value": "同一位置同名的全局参数只保留第一个；空名字跳过",
+      "source": "merge-common-parameters.cjs @318,065,073 (existNames.has(name))"
+    },
+    {
+      "name": "全局参数默认启用",
+      "group": "global parameters",
+      "value": "接口未覆盖时使用全局参数的 defaultEnable",
+      "source": "merge-common-parameters.cjs @318,065,391 / @318,065,891"
+    },
+    {
+      "name": "全局参数值优先级",
+      "group": "global parameters",
+      "value": "接口覆盖值 > 全局参数默认值",
+      "source": "merge-common-parameters.cjs @318,066,613 (newItem.defaultValue = apiParameter.value)"
+    },
+    {
+      "name": "接口覆盖的保存内容",
+      "group": "global parameters",
+      "value": "每个接口只保存与全局默认不同的 value / enable",
+      "source": "app.asar dist/renderer/15460.5fb9c7d4.async.js module 686593, save helper @13,447,059, isEqual @13,447,348"
+    },
+    {
+      "name": "接口 tab 的全局参数计数",
+      "group": "global parameters",
+      "value": "已启用的接口全局参数 + 环境参数",
+      "source": "15460.5fb9c7d4.async.js module 923538 @13,449,033, predicate @13,449,665"
+    },
+    {
+      "name": "接口自身参数与同名全局参数",
+      "group": "global parameters",
+      "value": "接口自身启用行优先；接口行被停用时由全局参数替换",
+      "source": "app.asar node_modules/@tarslib/base/lib/collection-builders/HttpRequestBuilder.cjs @319,482,121, mergeToParamDefinitions @319,511,443, checks @319,511,820 / @319,512,349"
+    },
+    {
+      "name": "同名全局 Cookie",
+      "group": "global parameters",
+      "value": "接口自己的 Cookie 优先，全局 Cookie 不追加同名值",
+      "source": "HttpRequestBuilder.cjs handleCookiePriority @319,517,567"
+    },
+    {
+      "name": "全局参数变更后的传播",
+      "group": "global parameters",
+      "value": "未覆盖的接口立即跟随全局参数新值",
+      "source": "15460.5fb9c7d4.async.js module 686593, merge-on-load @13,446,569"
+    },
+    {
+      "name": "全局 Body 参数的合并范围",
+      "group": "global parameters",
+      "value": "仅 form-data 与 x-www-form-urlencoded；JSON/raw 请求体保持接口原文，不改写",
+      "source": "HttpRequestBuilder.cjs mergeToParamDefinitions @0x73FB, case FormData @0x90E4/0x94A8, case XWwwFormUrlencoded @0xBA4B/0xBC74; commonParameter.body.beginnerTips @0x4E458 (locale.zh-CN)"
+    },
+    {
+      "name": "响应区分隔条最小高度",
+      "group": "ui",
+      "value": 120,
+      "unit": "px",
+      "estimated": true,
+      "source": "app/src/app.rs RESPONSE_MIN_H (implementation value; original not decompiled)"
+    },
+    {
+      "name": "响应区分隔条默认高度",
+      "group": "ui",
+      "value": 300,
+      "unit": "px",
+      "estimated": true,
+      "source": "app/src/app.rs RESPONSE_DEFAULT_H (implementation value; original not decompiled)"
+    },
+    {
+      "name": "响应区预留地址栏与编辑器高度",
+      "group": "ui",
+      "value": 190,
+      "unit": "px",
+      "estimated": true,
+      "source": "app/src/app.rs RESPONSE_CHROME_H (implementation value; original not decompiled)"
+    },
+    {
+      "name": "响应区分隔条拖动",
+      "group": "ui",
+      "value": "整段位移跟随鼠标，不再每帧重建；松手结束",
+      "source": "app/src/app.rs response_resizer on_drag_move（修复前实测只动 7 px）"
+    },
+    {
+      "name": "全局参数继承徽标",
+      "group": "global parameters",
+      "value": "全（success 色，带问号提示）",
+      "source": "92801.9aa60961.async.js fragment.isCommonParameter @623,934 (0x9853E); global.tag = 全 @0x7127 (locale.zh-CN)"
+    },
+    {
+      "name": "Body 全局参数提示",
+      "group": "global parameters",
+      "value": "Body 类型的全局参数仅对 form-data 和 x-www-form-urlencoded 形式请求有效",
+      "source": "locale.zh-CN.afbdd220bc0b489d.js commonParameter.body.beginnerTips @0x4E458"
+    },
+    {
+      "name": "全局参数名校验",
+      "group": "global parameters",
+      "value": "参数名不能为空；存在同名参数时提示修改",
+      "source": "locale.zh-CN.afbdd220bc0b489d.js commonParameter.title.nameNotNull.message / positionWithNoRepeat; 15460.5fb9c7d4.async.js save validator @94,509"
     }
   ]
 }

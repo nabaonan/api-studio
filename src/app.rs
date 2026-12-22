@@ -1647,6 +1647,12 @@ fn WorkspaceShell() -> impl IntoElement {
     });
     let editor_tab = signal(if response_preview {
         EditorTab::Response
+    } else if preview == "globals" {
+        EditorTab::Headers
+    } else if preview == "globalscookies" {
+        EditorTab::Cookies
+    } else if preview == "globalsparams" {
+        EditorTab::Params
     } else {
         state.with(|s| s.editor_tab)
     });
@@ -1660,7 +1666,12 @@ fn WorkspaceShell() -> impl IntoElement {
         ApiMode::Mock
     } else if preview == "prefixmenu" {
         ApiMode::Run
-    } else if preview == "varpick" || preview == "params" {
+    } else if preview == "varpick"
+        || preview == "params"
+        || preview == "globals"
+        || preview == "globalscookies"
+        || preview == "globalsparams"
+    {
         ApiMode::Edit
     } else {
         state.with(|s| s.api_mode)
@@ -1738,7 +1749,7 @@ fn WorkspaceShell() -> impl IntoElement {
     });
     let sidebar_drag_from = signal(276.0_f32);
     let sidebar_dragging = signal(preview == "resize");
-    let response_h = signal(state.with(|s| s.ws.ui_response_height.clamp(140.0, 760.0)));
+    let response_h = signal(state.with(|s| s.ws.ui_response_height.clamp(RESPONSE_MIN_H, 760.0)));
     let response_drag_from = signal(300.0_f32);
     // `responseresize` is a development-only preview of the divider while
     // it is held, so its grip and readout can be checked in a screenshot.
@@ -6411,7 +6422,8 @@ fn connect_ws(ctx: Ctx, id: Id) {
             )
         })
         .collect();
-    crate::http::apply_global_params(&mut url, &mut headers, &global_params, env.as_ref());
+    let globals = crate::http::effective_global_params(&api, &global_params);
+    crate::http::apply_global_params(&mut url, &mut headers, &globals, env.as_ref());
     ctx.state.with(|s| {
         s.ws_sessions.retain(|session| session.api_id != id);
         s.ws_sessions.push(WsSession::connect(id, &url, headers));
@@ -8107,13 +8119,36 @@ fn dropdown_scrim(open: Signal<bool>) -> AnyElement {
         .into_element()
 }
 
+/// Count the rows a tab will actually send: the interface's own enabled rows
+/// plus the inherited 全局参数 that an enabled own row does not shadow.
+fn effective_row_count(own: &[KvRow], globals: &[GlobalParam], location: &str) -> usize {
+    let own_enabled = own
+        .iter()
+        .filter(|row| row.enabled && !row.key.trim().is_empty())
+        .count();
+    let inherited = globals
+        .iter()
+        .filter(|global| {
+            global.enabled
+                && global.location.eq_ignore_ascii_case(location)
+                && !global.key.trim().is_empty()
+                && !own
+                    .iter()
+                    .any(|row| row.enabled && row.key.trim() == global.key.trim())
+        })
+        .count();
+    own_enabled + inherited
+}
+
 fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
     let current = ctx.editor_tab.get();
+    let project_globals = ctx.state.with(|s| s.ws.global_params.clone());
+    let globals = crate::http::effective_global_params(api, &project_globals);
     let items: [(&'static str, EditorTab, usize); 7] = [
         (
             "参数",
             EditorTab::Params,
-            api.params.iter().filter(|r| !r.key.is_empty()).count(),
+            effective_row_count(&api.params, &globals, "Query"),
         ),
         (
             "请求体",
@@ -8127,12 +8162,12 @@ fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
         (
             "请求头",
             EditorTab::Headers,
-            api.headers.iter().filter(|r| !r.key.is_empty()).count(),
+            effective_row_count(&api.headers, &globals, "Header"),
         ),
         (
             "Cookies",
             EditorTab::Cookies,
-            api.cookies.iter().filter(|r| !r.key.is_empty()).count(),
+            effective_row_count(&api.cookies, &globals, "Cookie"),
         ),
         (
             "认证",
@@ -8241,11 +8276,10 @@ fn request_kv_rows_mut(api: &mut ApiDef, target: RequestKv) -> &mut Vec<KvRow> {
 }
 
 fn request_kv_editor(ctx: Ctx, id: Id, target: RequestKv) -> AnyElement {
-    let rows = ctx.state.with(|s| {
-        s.ws.api(id)
-            .map(|a| request_kv_rows(a, target).to_vec())
-            .unwrap_or_default()
-    });
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let rows = request_kv_rows(&api, target).to_vec();
     let key_placeholder = match target {
         RequestKv::Headers => "参数名",
         RequestKv::Cookies => "Cookie 名",
@@ -8277,6 +8311,17 @@ fn request_kv_editor(ctx: Ctx, id: Id, target: RequestKv) -> AnyElement {
             .child(view().w(px(150.0)).child(ui::caption("说明")))
             .child(view().w(px(24.0))),
     );
+    let location = match target {
+        RequestKv::Headers => "Header",
+        RequestKv::Cookies => "Cookie",
+    };
+    let inherited = inherited_globals(ctx, &api, location, &rows);
+    if !inherited.is_empty() {
+        list = list.child(global_params_hint(ctx, inherited.len()));
+        for global in inherited {
+            list = list.child(global_kv_row(ctx, id, location, &global, target));
+        }
+    }
     for (index, row) in rows.iter().enumerate() {
         let enabled = row.enabled;
         let key = row.key.clone();
@@ -8488,6 +8533,189 @@ fn request_kv_editor(ctx: Ctx, id: Id, target: RequestKv) -> AnyElement {
     }
 }
 
+/// The 全局参数 that this request tab carries but the interface does not
+/// override with an enabled row of its own. The list is rebuilt from the
+/// project row every render, so a project edit is visible immediately.
+fn inherited_globals(ctx: Ctx, api: &ApiDef, location: &str, own: &[KvRow]) -> Vec<GlobalParam> {
+    let project = ctx.state.with(|s| s.ws.global_params.clone());
+    crate::http::effective_global_params(api, &project)
+        .into_iter()
+        .filter(|global| global.location.eq_ignore_ascii_case(location))
+        .filter(|global| {
+            !own.iter()
+                .any(|row| row.enabled && row.key.trim() == global.key.trim())
+        })
+        .collect()
+}
+
+/// The little heading above inherited rows, with a way into the project's
+/// environment manager where the global rows live.
+fn global_params_hint(ctx: Ctx, count: usize) -> AnyElement {
+    view()
+        .h(px(22.0))
+        .px(px(4.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(ui::icon(icons::Globe, 11.0, ui::primary()))
+        .child(
+            text(format!("全局参数 · {count} 项"))
+                .text_size(px(ui::font(11.5)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::primary()),
+        )
+        .child(ui::hint("来自当前项目，随每个请求发送；可单独改值或停用"))
+        .child(view().flex_1())
+        .child(
+            view()
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(ui::round(5.0)))
+                .hover(|s| s.bg(ui::tok("muted")))
+                .on_press(move || {
+                    ctx.state.with(|s| s.env_tab = EnvTab::GlobalParams);
+                    ctx.dialog.set(Dialog::Environments);
+                    ctx.bump();
+                })
+                .child(
+                    text("管理")
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::primary()),
+                ),
+        )
+        .into_element()
+}
+
+/// One inherited 全局参数 row: its project default, plus the interface-level
+/// enable/value override the original stores in `commonParameters`.
+fn global_kv_row(
+    ctx: Ctx,
+    id: Id,
+    location: &'static str,
+    global: &GlobalParam,
+    target: RequestKv,
+) -> AnyElement {
+    let name = global.key.trim().to_string();
+    let value = global.value.clone();
+    let desc = global.desc.clone();
+    let kind = global.kind.clone();
+    let enabled = global.enabled;
+    let overridden = ctx.state.with(|s| {
+        s.ws.api(id)
+            .and_then(|a| a.common_override(location, &name))
+            .is_some()
+    });
+    let toggle_name = name.clone();
+    let value_name = name.clone();
+    let reset_name = name.clone();
+    let name_text = name.clone();
+    let mut row = view()
+        .h(px(32.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(view().w(px(24.0)).items_center().child(required_checkbox(
+            ctx,
+            enabled,
+            move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        let next = !enabled;
+                        a.set_common_override(location, &toggle_name, None, Some(next));
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            },
+        )))
+        .child(
+            view()
+                .w(px(190.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text(name_text)
+                        .number_of_lines(1)
+                        .text_size(px(ui::font(12.0)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    ui::badge("全", ui::tok("success"))
+                        .tooltip(tooltip().child(text("项目全局参数，随每个请求发送"))),
+                ),
+        )
+        .child(
+            input()
+                .flex_1()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(ui::round(5.0)))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(if overridden {
+                    ui::primary().opacity(0.45)
+                } else {
+                    ui::line()
+                })
+                .text_size(px(ui::font(12.0)))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .value(value)
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.set_common_override(
+                                location,
+                                &value_name,
+                                Some(text.to_string()),
+                                None,
+                            );
+                            s.touch();
+                        }
+                    });
+                }),
+        );
+    if target == RequestKv::Cookies {
+        row = row.child(
+            view().w(px(110.0)).child(
+                text(kind)
+                    .text_size(px(ui::font(11.0)))
+                    .text_color(ui::muted()),
+            ),
+        );
+    }
+    row.child(
+        view().w(px(150.0)).child(
+            text(if desc.is_empty() {
+                "随每个请求发送".to_string()
+            } else {
+                desc
+            })
+            .number_of_lines(1)
+            .text_size(px(ui::font(11.0)))
+            .text_color(ui::muted()),
+        ),
+    )
+    .child(view().w(px(24.0)).items_center().when(overridden, |v| {
+        v.child(ui::icon_button(
+            icons::Refresh,
+            "恢复项目里的全局默认",
+            move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        a.clear_common_override(location, &reset_name);
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            },
+        ))
+    }))
+    .into_element()
+}
+
 fn request_body(ctx: Ctx, id: Id) -> AnyElement {
     let api = ctx.state.with(|s| s.ws.api(id).cloned());
     let Some(api) = api else {
@@ -8556,12 +8784,75 @@ fn request_body(ctx: Ctx, id: Id) -> AnyElement {
         body_raw_editor(ctx, id, &api)
     };
 
-    view()
+    let project_globals = ctx.state.with(|s| s.ws.global_params.clone());
+    let body_globals: Vec<GlobalParam> =
+        crate::http::effective_global_params(&api, &project_globals)
+            .into_iter()
+            .filter(|global| {
+                global.enabled
+                    && global.location.eq_ignore_ascii_case("Body")
+                    && !global.key.trim().is_empty()
+            })
+            .collect();
+
+    let mut column = view()
         .flex_col()
         .gap(px(8.0))
-        .child(scroll().horizontal().child(row))
-        .child(content)
-        .into_element()
+        .child(scroll().horizontal().child(row));
+    if !body_globals.is_empty() {
+        // The original merges Body 全局参数 into `bodyParameterDefinitions`,
+        // which only form-data and x-www-form-urlencoded requests use
+        // (HttpRequestBuilder.cjs @ 0x90e4/0x94a8 and 0xba4b/0xbc74). A
+        // JSON/raw body is left exactly as written, hence
+        // `commonParameter.body.beginnerTips` @ 0x4E458.
+        let form_body = mode.is_form();
+        let names = body_globals
+            .iter()
+            .take(4)
+            .map(|global| format!("{} = {}", global.key.trim(), global.value.trim()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let more = if body_globals.len() > 4 {
+            format!(" 等 {} 项", body_globals.len())
+        } else {
+            String::new()
+        };
+        column = column.child(
+            view()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(ui::round(6.0)))
+                .bg(ui::tok("muted"))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(ui::icon(icons::Globe, 11.0, ui::primary()))
+                .child(
+                    text("全局 Body 参数")
+                        .text_size(px(ui::font(11.5)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::primary()),
+                )
+                .child(
+                    text(if form_body {
+                        format!("{names}{more}")
+                    } else {
+                        "仅对 form-data 和 x-www-form-urlencoded 形式请求有效".to_string()
+                    })
+                    .flex_1()
+                    .number_of_lines(1)
+                    .text_size(px(ui::font(11.0)))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted()),
+                )
+                .child(ui::hint(if form_body {
+                    "接口里同名字段优先"
+                } else {
+                    "当前请求体不会合并它们"
+                })),
+        );
+    }
+    column.child(content).into_element()
 }
 
 /// The request body's “示例” strip: the OpenAPI `examples` map entries as
@@ -8642,9 +8933,10 @@ fn request_body_examples_strip(ctx: Ctx, id: Id, api: &ApiDef) -> AnyElement {
 /// The request-parameter table: name, type, required, example value and
 /// description, matching the columns the original's editor and docs share.
 fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
-    let rows = ctx
-        .state
-        .with(|s| s.ws.api(id).map(|a| a.params.clone()).unwrap_or_default());
+    let Some(api) = ctx.state.with(|s| s.ws.api(id).cloned()) else {
+        return view().into_element();
+    };
+    let rows = api.params.clone();
     let mut list = view().flex_col().gap(px(4.0));
     list = list.child(
         view()
@@ -8660,6 +8952,13 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
             .child(view().w(px(160.0)).child(ui::caption("说明")))
             .child(view().w(px(24.0))),
     );
+    let inherited = inherited_globals(ctx, &api, "Query", &rows);
+    if !inherited.is_empty() {
+        list = list.child(global_params_hint(ctx, inherited.len()));
+        for global in inherited {
+            list = list.child(global_query_row(ctx, id, &global));
+        }
+    }
     for (index, row) in rows.iter().enumerate() {
         let enabled = row.enabled;
         let name = row.key.clone();
@@ -8838,6 +9137,130 @@ fn params_editor(ctx: Ctx, id: Id) -> AnyElement {
     } else {
         list.into_element()
     }
+}
+
+/// One inherited 全局参数 Query row, laid out like the 参数 table. Its value
+/// and enable flag are interface-level overrides; reset returns to the project
+/// row.
+fn global_query_row(ctx: Ctx, id: Id, global: &GlobalParam) -> AnyElement {
+    let name = global.key.trim().to_string();
+    let value = global.value.clone();
+    let desc = global.desc.clone();
+    let kind = global.kind.clone();
+    let enabled = global.enabled;
+    let overridden = ctx.state.with(|s| {
+        s.ws.api(id)
+            .and_then(|a| a.common_override("Query", &name))
+            .is_some()
+    });
+    let toggle_name = name.clone();
+    let value_name = name.clone();
+    let reset_name = name.clone();
+    view()
+        .min_h(px(34.0))
+        .px(px(4.0))
+        .py(px(2.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(view().w(px(34.0)).items_center().child(required_checkbox(
+            ctx,
+            enabled,
+            move || {
+                ctx.state.with(|s| {
+                    if let Some(a) = s.ws.api_mut(id) {
+                        let next = !enabled;
+                        a.set_common_override("Query", &toggle_name, None, Some(next));
+                        s.touch();
+                    }
+                });
+                ctx.bump();
+            },
+        )))
+        .child(
+            view()
+                .w(px(176.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text(name)
+                        .number_of_lines(1)
+                        .text_size(px(ui::font(12.0)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    ui::badge("全", ui::tok("success"))
+                        .tooltip(tooltip().child(text("项目全局参数，随每个请求发送"))),
+                ),
+        )
+        .child(
+            view().w(px(110.0)).child(
+                text(kind)
+                    .text_size(px(ui::font(11.0)))
+                    .text_color(ui::muted()),
+            ),
+        )
+        .child(
+            input()
+                .flex_1()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(ui::round(5.0)))
+                .bg(ui::card())
+                .border(px(1.0))
+                .border_color(if overridden {
+                    ui::primary().opacity(0.45)
+                } else {
+                    ui::line()
+                })
+                .text_size(px(ui::font(12.0)))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .value(value)
+                .on_change(move |text: &str| {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.set_common_override(
+                                "Query",
+                                &value_name,
+                                Some(text.to_string()),
+                                None,
+                            );
+                            s.touch();
+                        }
+                    });
+                }),
+        )
+        .child(
+            view().w(px(160.0)).child(
+                text(if desc.is_empty() {
+                    "随每个请求发送".to_string()
+                } else {
+                    desc
+                })
+                .number_of_lines(1)
+                .text_size(px(ui::font(11.0)))
+                .text_color(ui::muted()),
+            ),
+        )
+        .child(view().w(px(24.0)).items_center().when(overridden, |v| {
+            v.child(ui::icon_button(
+                icons::Refresh,
+                "恢复项目里的全局默认",
+                move || {
+                    ctx.state.with(|s| {
+                        if let Some(a) = s.ws.api_mut(id) {
+                            a.clear_common_override("Query", &reset_name);
+                            s.touch();
+                        }
+                    });
+                    ctx.bump();
+                },
+            ))
+        }))
+        .into_element()
 }
 
 /// A small square tick used for "必填" in the parameter/response tables.
@@ -14312,21 +14735,25 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
     });
     // The person can drag the top edge to give the response more room; the
     // height is remembered in the workspace so it survives a restart.
-    let height = ctx
-        .response_h
-        .get()
-        .min((window().height.0 - 240.0).max(140.0));
-    let divider_active = ctx.response_hover.get() || ctx.response_dragging.get();
+    //
+    // It is read inside a reactive style closure, not once per render. A
+    // signal read here at build time would freeze the panel at the height of
+    // the last full re-render; forcing a re-render on every drag move instead
+    // rebuilds the drag handle, so the pointer falls off it after the first
+    // pixel and the panel stops following. The closure restyles only this
+    // view while the handle keeps the drag.
     view()
         .relative()
-        .h(px(height))
+        .h(move || px(response_height_clamped(ctx)))
         .flex_shrink_0()
         .flex_col()
         .border_t(px(1.0))
-        .border_t_color(if divider_active {
-            ui::primary()
-        } else {
-            ui::line()
+        .border_t_color(move || {
+            if ctx.response_hover.get() || ctx.response_dragging.get() {
+                ui::primary()
+            } else {
+                ui::line()
+            }
         })
         .bg(ui::card())
         .child(
@@ -14451,13 +14878,21 @@ fn response_height_badge(ctx: Ctx) -> impl IntoElement {
 /// points (up is negative), never below 140 nor above the room a window
 /// leaves for the address bar and request editor. Kept apart from the view
 /// so the limits are unit-tested.
-const RESPONSE_MIN_H: f32 = 140.0;
+const RESPONSE_MIN_H: f32 = 120.0;
 const RESPONSE_DEFAULT_H: f32 = 300.0;
-const RESPONSE_CHROME_H: f32 = 240.0;
+const RESPONSE_CHROME_H: f32 = 190.0;
 
 fn response_height_for(start: f32, drag_by: f32, window_height: f32) -> f32 {
     let tallest = (window_height - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
     (start - drag_by).clamp(RESPONSE_MIN_H, tallest)
+}
+
+/// The height the response panel draws at: the person's saved height, kept
+/// inside what the current window can show. Used by the reactive style so a
+/// drag follows the pointer without rebuilding the panel.
+fn response_height_clamped(ctx: Ctx) -> f32 {
+    let tallest = (window().height.0 - RESPONSE_CHROME_H).max(RESPONSE_MIN_H);
+    ctx.response_h.get().clamp(RESPONSE_MIN_H, tallest)
 }
 
 /// The band on the response panel's top edge. Dragging up makes the response
@@ -14487,9 +14922,12 @@ fn response_resizer(ctx: Ctx) -> impl IntoElement {
             ctx.response_dragging.set(true);
         })
         .on_drag_move(move |by: &Points| {
+            // No `bump()` here: it would rebuild the handle (and the whole
+            // page) on every move, losing the pointer after the first pixel.
+            // The panel's height is a reactive style, so setting the signal
+            // moves the edge immediately while this component keeps the drag.
             let height = response_height_for(ctx.response_drag_from.get(), by.0, window().height.0);
             ctx.response_h.set(height);
-            ctx.bump();
         })
         .on_state_change(move |state: &ResizeHandleState| {
             ctx.response_hover.set(matches!(
@@ -14536,11 +14974,11 @@ fn response_resizer(ctx: Ctx) -> impl IntoElement {
                     // The grip: a short, soft bar on the divider. It is
                     // always faintly visible, so the edge reads as
                     // draggable, and turns accent on hover or while held.
-                    view().w(px(46.0)).h(px(4.0)).rounded(px(2.0)).bg(
+                    view().w(px(64.0)).h(px(5.0)).rounded(px(3.0)).bg(
                         if ctx.response_hover.get() || ctx.response_dragging.get() {
                             ui::primary()
                         } else {
-                            ui::line()
+                            ui::primary().opacity(0.45)
                         },
                     ),
                 ),
@@ -19694,6 +20132,7 @@ fn global_vars_pane(ctx: Ctx) -> AnyElement {
 /// 全局参数: Header / Cookie / Query / Body values attached to every request.
 fn global_params_pane(ctx: Ctx) -> AnyElement {
     let params = ctx.state.with(|s| s.ws.global_params.clone());
+    let project_name = ctx.state.with(|s| s.ws.name.clone());
     let kind = ctx.state.with(|s| s.global_param_kind.clone());
     let counts: Vec<usize> = GLOBAL_PARAM_KINDS
         .iter()
@@ -19746,6 +20185,26 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
         .collect();
     let tab_all_enabled = !in_tab.is_empty() && in_tab.iter().all(|p| p.enabled);
     let tab_has_params = !in_tab.is_empty();
+    // The original validates a parameter list before saving: every row needs
+    // a name (`commonParameter.title.nameNotNull.message` = "参数名不能为空")
+    // and a repeated name is refused (`positionWithNoRepeat` = "存在同名参数，
+    // 请修改"); locale.zh-CN @ 0x4E458 area. The settings pane shows the same
+    // messages instead of silently dropping the row.
+    let empty_name = in_tab.iter().any(|p| p.key.trim().is_empty());
+    let mut repeated_name = false;
+    for (index, param) in in_tab.iter().enumerate() {
+        let name = param.key.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if in_tab[..index]
+            .iter()
+            .any(|earlier| earlier.key.trim() == name)
+        {
+            repeated_name = true;
+            break;
+        }
+    }
     let toggle_kind = kind.clone();
     let mut list = view().flex_col().gap(px(4.0));
     list = list
@@ -19764,7 +20223,15 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                     format!("已启用 {enabled_total} 项"),
                     ui::primary(),
                 ))
-                .child(ui::hint("随每个请求发送"))
+                .child(ui::badge(
+                    if project_name.trim().is_empty() {
+                        "当前项目".to_string()
+                    } else {
+                        project_name
+                    },
+                    ui::muted(),
+                ))
+                .child(ui::hint("当前项目内所有接口 · 随每个请求发送"))
                 .child(view().flex_1())
                 .when(tab_has_params, move |v| {
                     v.child(
@@ -19829,7 +20296,9 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                 .flex_col()
                 .gap(px(4.0))
                 .child(ui::hint(format!("还没有 {kind} 全局参数")))
-                .child(ui::hint("点下面的「添加参数」，它会自动附加到每个请求。")),
+                .child(ui::hint(
+                    "点下面的「添加参数」，它会附加到当前项目的每个请求。",
+                )),
         );
     }
     for index in visible {
@@ -19951,6 +20420,28 @@ fn global_params_pane(ctx: Ctx) -> AnyElement {
                     },
                 ))),
         );
+    }
+    let mut warnings: Vec<&str> = Vec::new();
+    if empty_name {
+        warnings.push("参数名不能为空");
+    }
+    if repeated_name {
+        warnings.push("存在同名参数，请修改");
+    }
+    if !warnings.is_empty() {
+        list = list.child(
+            view().px(px(6.0)).py(px(2.0)).child(
+                text(warnings.join("；"))
+                    .text_size(px(ui::font(11.0)))
+                    .text_color(ui::primary()),
+            ),
+        );
+    }
+    if kind == "Body" {
+        // `commonParameter.body.beginnerTips` @ 0x4E458.
+        list = list.child(view().px(px(6.0)).py(px(2.0)).child(ui::hint(
+            "Body 类型的全局参数仅对 form-data 和 x-www-form-urlencoded 形式请求有效",
+        )));
     }
     let add_kind = kind.clone();
     list = list.child(
@@ -21966,12 +22457,10 @@ fn response_example_dialog(
             )
             .child(dynamic(move || {
                 if duplicate_key() {
-                    vec![
-                        text("Duplicate OAS key")
-                            .text_size(px(ui::font(11.0)))
-                            .text_color(ui::tok("status-danger"))
-                            .into_element(),
-                    ]
+                    vec![text("Duplicate OAS key")
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::tok("status-danger"))
+                        .into_element()]
                 } else {
                     Vec::new()
                 }
@@ -22076,12 +22565,10 @@ fn response_example_dialog(
             })
             .child(dynamic(move || {
                 if extensions_invalid() {
-                    vec![
-                        text("OAS 扩展必须是 JSON 对象")
-                            .text_size(px(ui::font(11.0)))
-                            .text_color(ui::tok("status-danger"))
-                            .into_element(),
-                    ]
+                    vec![text("OAS 扩展必须是 JSON 对象")
+                        .text_size(px(ui::font(11.0)))
+                        .text_color(ui::tok("status-danger"))
+                        .into_element()]
                 } else {
                     Vec::new()
                 }
@@ -24615,15 +25102,24 @@ mod tests {
 
     #[test]
     fn the_response_divider_stops_at_its_limits() {
-        // A long downward drag cannot hide the panel: it keeps 140 px.
-        assert_eq!(response_height_for(300.0, 900.0, 987.0), 140.0);
+        // A long downward drag cannot hide the panel: it keeps 120 px.
+        assert_eq!(response_height_for(300.0, 900.0, 987.0), 120.0);
         // A long upward drag leaves room for the address bar and editor.
-        assert_eq!(response_height_for(300.0, -2000.0, 987.0), 747.0);
+        assert_eq!(response_height_for(300.0, -2000.0, 987.0), 797.0);
         // A short window never produces a negative or too-small panel.
-        assert_eq!(response_height_for(300.0, -2000.0, 320.0), 140.0);
+        assert_eq!(response_height_for(300.0, -2000.0, 320.0), 130.0);
         // Starting from a stored height taller than the window shows is
         // pulled back to what fits before the first drag.
-        assert_eq!(response_height_for(760.0, 0.0, 600.0), 360.0);
+        assert_eq!(response_height_for(760.0, 0.0, 600.0), 410.0);
+    }
+
+    #[test]
+    fn the_response_divider_follows_a_full_pointer_travel() {
+        // A 400 px upward drag really is 400 px taller (the old eager style
+        // only moved one frame's worth, about 7 px).
+        assert_eq!(response_height_for(300.0, -400.0, 987.0), 700.0);
+        // Downward travel is symmetric.
+        assert_eq!(response_height_for(700.0, 400.0, 987.0), 300.0);
     }
 
     #[test]
@@ -24738,6 +25234,53 @@ mod tests {
         preview.toggle_folder(folder);
         assert_eq!(preview.selected_count(), 0);
         assert_eq!(preview.folder_selected(folder), (0, 2));
+    }
+
+    #[test]
+    fn global_parameter_count_only_includes_rows_that_will_be_sent() {
+        let mut api = ApiDef::empty(1, 1, "count");
+        api.headers = vec![KvRow::new("X-Token", "interface", ""), {
+            let mut row = KvRow::new("X-Off", "", "");
+            row.enabled = false;
+            row
+        }];
+        let globals = vec![
+            GlobalParam::new("Header", "X-Token", "project", ""),
+            GlobalParam::new("Header", "X-Off", "project-off", ""),
+            GlobalParam::new("Header", "X-Extra", "extra", ""),
+            {
+                let mut off = GlobalParam::new("Header", "X-Muted", "muted", "");
+                off.enabled = false;
+                off
+            },
+        ];
+        let effective = crate::http::effective_global_params(&api, &globals);
+        // X-Token is shadowed by the interface row; X-Off replaces the
+        // disabled row; X-Extra is new; X-Muted is disabled.
+        assert_eq!(effective_row_count(&api.headers, &effective, "Header"), 3);
+    }
+
+    #[test]
+    fn interface_global_overrides_apply_and_clear() {
+        let mut api = ApiDef::empty(1, 1, "override");
+        let globals = vec![GlobalParam::new("Header", "X-Token", "project", "")];
+        assert_eq!(
+            crate::http::effective_global_params(&api, &globals)[0].value,
+            "project"
+        );
+        api.set_common_override("header", "X-Token", Some("local".into()), None);
+        assert_eq!(
+            crate::http::effective_global_params(&api, &globals)[0].value,
+            "local"
+        );
+        api.set_common_override("Header", "X-Token", None, Some(false));
+        assert!(!crate::http::effective_global_params(&api, &globals)[0].enabled);
+        api.clear_common_override("Header", "X-Token");
+        assert!(api.common_params.is_empty());
+        assert_eq!(
+            crate::http::effective_global_params(&api, &globals)[0].value,
+            "project"
+        );
     }
 
     #[test]

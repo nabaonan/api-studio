@@ -206,9 +206,8 @@ pub fn resolve_request_url(raw: &str, env: Option<&Environment>) -> String {
     // substituted (byte 996: `if(!l||u&&(u.startsWith("{{")||…))return""`), so
     // a path that starts with `{{` never gets the prefix, even when the
     // variable later resolves to a relative segment.
-    let literal_path = raw.starts_with("{{")
-        || raw.starts_with("http://")
-        || raw.starts_with("https://");
+    let literal_path =
+        raw.starts_with("{{") || raw.starts_with("http://") || raw.starts_with("https://");
     if url.is_empty()
         || literal_path
         || url.starts_with("http://")
@@ -238,8 +237,64 @@ pub fn resolve_request_url(raw: &str, env: Option<&Environment>) -> String {
     }
 }
 
+/// The canonical name of a 全局参数 location. Imported or hand-edited rows
+/// may carry a different case; everything else is ignored.
+fn canonical_global_location(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "header" | "headers" | "请求头" => "Header",
+        "cookie" | "cookies" => "Cookie",
+        "query" | "queries" | "param" | "params" | "参数" => "Query",
+        "body" | "请求体" => "Body",
+        _ => "",
+    }
+}
+
+/// Resolve the project's 全局参数 for one interface. This mirrors the
+/// original's `mergeCommonParameters` (app.asar
+/// node_modules/@tarslib/base/lib/utils/merge-common-parameters.cjs): names
+/// are deduplicated per location with the first non-empty one winning, and an
+/// interface-level override may change only its enable flag, only its value,
+/// or both. Everything not overridden keeps following the project row, which
+/// is why editing 全局参数 later reaches every interface.
+pub fn effective_global_params(api: &ApiDef, globals: &[GlobalParam]) -> Vec<GlobalParam> {
+    let mut out: Vec<GlobalParam> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for global in globals {
+        let name = global.key.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let location = canonical_global_location(&global.location);
+        if location.is_empty() {
+            continue;
+        }
+        let identity = (location.to_string(), name.to_string());
+        if seen.contains(&identity) {
+            continue;
+        }
+        seen.push(identity);
+        let mut row = global.clone();
+        row.key = name.to_string();
+        row.location = location.to_string();
+        if let Some(over) = api
+            .common_params
+            .iter()
+            .find(|over| over.name == name && over.location.eq_ignore_ascii_case(location))
+        {
+            if let Some(value) = &over.value {
+                row.value = value.clone();
+            }
+            if let Some(enable) = over.enable {
+                row.enabled = enable;
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
 /// Build a request with the project's global parameters attached: shared
-/// headers, Cookies, query flags and JSON body fields. Interface-level values
+/// headers, Cookies, query flags and form body fields. Interface-level values
 /// win, so a global parameter never overwrites what the person typed.
 pub fn prepare_with(
     api: &ApiDef,
@@ -344,7 +399,8 @@ pub fn prepare_with(
         append_cookie_header(&mut headers, &cookie_pairs.join("; "));
     }
 
-    apply_global_params(&mut url, &mut headers, global_params, env);
+    let globals = effective_global_params(api, global_params);
+    apply_global_params(&mut url, &mut headers, &globals, env);
 
     let has_content_type = headers
         .iter()
@@ -426,8 +482,18 @@ pub fn prepare_with(
         BodyMode::Multipart => RequestBody::Multipart(form_rows()),
     };
     let mut body = body;
-    if api.body_mode == BodyMode::Json {
-        merge_global_body_params(&mut body, global_params, env);
+    // The original merges Body 全局参数 into `bodyParameterDefinitions`, which
+    // only the form-data and x-www-form-urlencoded branches write into the
+    // request (HttpRequestBuilder.cjs case FormData @ 0x90e4 / @ 0x94a8 and
+    // XWwwFormUrlencoded @ 0xba4b / @ 0xbc74). A raw/JSON body keeps its own
+    // text, which is why the original ships the tip
+    // `commonParameter.body.beginnerTips` (locale.zh-CN @ 0x4E458):
+    // “Body 类型的全局参数仅对 form-data 和 x-www-form-urlencoded 形式请求有效”.
+    if matches!(
+        api.body_mode,
+        BodyMode::FormUrlEncoded | BodyMode::Multipart
+    ) {
+        merge_global_form_body_params(&mut body, &globals, env);
     }
 
     Ok(PreparedRequest {
@@ -455,6 +521,26 @@ pub(crate) fn append_cookie_header(headers: &mut Vec<(String, String)>, payload:
     }
 }
 
+/// Whether the URL's query string already carries `key`, comparing decoded
+/// names so `%E4%B8%AD` and `中` are the same key.
+fn url_has_query_key(url: &str, key: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == key)
+}
+
+/// Whether an already assembled Cookie header contains `name`.
+fn cookie_name_in_headers(headers: &[(String, String)], name: &str) -> bool {
+    headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, value)| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(cookie_name, _)| cookie_name.trim() == name)
+}
+
 pub(crate) fn apply_global_params(
     url: &mut String,
     headers: &mut Vec<(String, String)>,
@@ -475,13 +561,23 @@ pub(crate) fn apply_global_params(
                 }
             }
             "query" => {
-                let marker = format!("{key}=");
-                if !url.contains(&marker) {
+                if !url_has_query_key(url, key) {
                     push_query(url, key, &value);
                 }
             }
             "cookie" => {
-                if !value.is_empty() {
+                // A cookie the interface already sets wins; appending a
+                // second value for the same name makes servers pick one at
+                // random, which looks like the global parameter was ignored.
+                if !value.is_empty()
+                    && !cookie_name_in_headers(headers, key)
+                    && !cookies.iter().any(|cookie| {
+                        cookie
+                            .split_once('=')
+                            .map(|(name, _)| name == key)
+                            .unwrap_or(false)
+                    })
+                {
                     cookies.push(format!("{key}={value}"));
                 }
             }
@@ -493,35 +589,81 @@ pub(crate) fn apply_global_params(
     }
 }
 
-/// Append 全局参数 Body rows to a JSON object body. Only fields that are not
-/// already present are added, so the interface keeps control of its own body.
-fn merge_global_body_params(
+/// Append 全局参数 Body rows to a form-data or x-www-form-urlencoded body.
+/// The interface's own field with the same name wins, matching the original's
+/// `mergeToParamDefinitions` (HttpRequestBuilder.cjs @ 0x73FB). Only form-data
+/// and x-www-form-urlencoded bodies use these rows.
+fn merge_global_form_body_params(
     body: &mut RequestBody,
     params: &[GlobalParam],
     env: Option<&Environment>,
 ) {
-    let RequestBody::Raw(bytes) = body else {
+    let body_params: Vec<&GlobalParam> = params
+        .iter()
+        .filter(|param| {
+            param.enabled
+                && param.location.eq_ignore_ascii_case("body")
+                && !param.key.trim().is_empty()
+        })
+        .collect();
+    if body_params.is_empty() {
         return;
-    };
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(text) else {
-        return;
-    };
-    for param in params.iter().filter(|p| p.enabled) {
-        if !param.location.eq_ignore_ascii_case("body") {
-            continue;
-        }
-        let key = param.key.trim();
-        if key.is_empty() || map.contains_key(key) {
-            continue;
-        }
-        let value = resolve_vars(param.value.trim(), env);
-        map.insert(key.to_string(), serde_json::Value::String(value));
     }
-    if let Ok(text) = serde_json::to_string(&map) {
-        *body = RequestBody::Raw(text.into_bytes());
+    match body {
+        RequestBody::Multipart(rows) => {
+            for param in body_params {
+                let key = param.key.trim();
+                if rows.iter().any(|row| row.key.trim() == key) {
+                    continue;
+                }
+                let value = resolve_vars(param.value.trim(), env);
+                rows.push(KvRow::new(key, &value, &param.desc));
+            }
+        }
+        RequestBody::Raw(bytes) => {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return;
+            };
+            let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(text.as_bytes())
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            let mut changed = false;
+            for param in body_params {
+                let key = param.key.trim();
+                if pairs.iter().any(|(name, _)| name == key) {
+                    continue;
+                }
+                pairs.push((key.to_string(), resolve_vars(param.value.trim(), env)));
+                changed = true;
+            }
+            if changed {
+                let encoded = pairs
+                    .iter()
+                    .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                *body = RequestBody::Raw(encoded.into_bytes());
+            }
+        }
+        RequestBody::None => {
+            // A form endpoint with no fields of its own still sends the
+            // global Body rows; otherwise a project-level trace field would
+            // silently disappear on an empty form.
+            let encoded = body_params
+                .iter()
+                .map(|param| {
+                    format!(
+                        "{}={}",
+                        encode(param.key.trim()),
+                        encode(&resolve_vars(param.value.trim(), env))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            if !encoded.is_empty() {
+                *body = RequestBody::Raw(encoded.into_bytes());
+            }
+        }
     }
 }
 
@@ -977,8 +1119,10 @@ mod tests {
             panic!("expected a JSON body");
         };
         let text = String::from_utf8_lossy(bytes);
-        assert!(text.contains("\"trace\":\"global-key\""));
-        assert!(text.contains("\"name\":\"Ada\""));
+        // Body 全局参数 only ride form-data / x-www-form-urlencoded requests
+        // in the original, so this JSON body keeps just its own field.
+        assert!(!text.contains("trace"), "{text}");
+        assert!(text.contains("\"name\":\"Ada\""), "{text}");
     }
 
     #[test]
@@ -1304,6 +1448,206 @@ mod tests {
         api.url = "/users".to_string();
         let req = prepare(&api, Some(&env)).unwrap();
         assert_eq!(req.url, "https://api.test/v1/users");
+    }
+
+    #[test]
+    fn effective_globals_dedupe_by_name_and_keep_the_first_value() {
+        let api = ApiDef::empty(1, 1, "dedupe");
+        let globals = vec![
+            GlobalParam::new("header", "X-A", "first", ""),
+            GlobalParam::new("Header", "X-A", "second", ""),
+            GlobalParam::new("Header", "  ", "ignored", ""),
+            GlobalParam::new("query", "q", "1", ""),
+            GlobalParam::new("Body", "trace", "t", ""),
+        ];
+        let effective = effective_global_params(&api, &globals);
+        assert_eq!(effective.len(), 3, "{effective:?}");
+        assert_eq!(effective[0].key, "X-A");
+        assert_eq!(effective[0].value, "first");
+        assert_eq!(effective[1].location, "Query");
+        assert_eq!(effective[2].location, "Body");
+    }
+
+    #[test]
+    fn interface_overrides_change_only_the_global_row_they_name() {
+        let env = Environment {
+            vars: vec![KvRow::new("baseUrl", "https://api.test", "")],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "overrides");
+        api.url = "{{baseUrl}}/users".to_string();
+        // The interface replaces the project token and turns the disabled
+        // project toggle back on, while leaving the project Cookie untouched.
+        api.set_common_override("Header", "X-Token", Some("interface-token".into()), None);
+        api.set_common_override("Header", "X-Optional", None, Some(true));
+        api.set_common_override("Query", "source", None, Some(false));
+        let mut optional = GlobalParam::new("Header", "X-Optional", "project-optional", "");
+        optional.enabled = false;
+        let globals = vec![
+            GlobalParam::new("Header", "X-Token", "project-token", ""),
+            optional,
+            GlobalParam::new("Query", "source", "project-source", ""),
+            GlobalParam::new("Cookie", "session", "project-session", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &globals).unwrap();
+        let header = |name: &str| {
+            req.headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(header("X-Token"), Some("interface-token"));
+        assert_eq!(header("X-Optional"), Some("project-optional"));
+        assert!(!req.url.contains("source="), "{}", req.url);
+        let cookie = header("Cookie").unwrap_or_default();
+        assert!(cookie.contains("session=project-session"), "{cookie}");
+    }
+
+    #[test]
+    fn interface_cookie_wins_over_a_global_cookie_with_the_same_name() {
+        let env = Environment {
+            id: 0,
+            name: "test".to_string(),
+            vars: Vec::new(),
+        };
+        let mut api = ApiDef::empty(1, 1, "cookie clash");
+        api.url = "https://api.test/ping".to_string();
+        api.headers = vec![KvRow::new("Cookie", "session=interface", "")];
+        let globals = vec![
+            GlobalParam::new("Cookie", "session", "global", ""),
+            GlobalParam::new("Cookie", "theme", "dark", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &globals).unwrap();
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        assert_eq!(cookie, "session=interface; theme=dark");
+    }
+
+    #[test]
+    fn query_global_is_not_duplicated_by_a_similar_interface_key() {
+        let env = Environment {
+            id: 0,
+            name: "test".to_string(),
+            vars: Vec::new(),
+        };
+        let mut api = ApiDef::empty(1, 1, "query");
+        api.url = "https://api.test/ping?userid=7".to_string();
+        api.params = vec![KvRow::new("id", "7", "")];
+        let globals = vec![GlobalParam::new("Query", "id", "global", "")];
+        let req = prepare_with(&api, Some(&env), &globals).unwrap();
+        // `userid` is a different parameter, so `id` must still be appended.
+        assert!(
+            req.url.contains("id=global") || req.url.contains("id=7"),
+            "{}",
+            req.url
+        );
+        assert_eq!(req.url.matches("id=").count(), 2, "{}", req.url);
+    }
+
+    #[test]
+    fn body_global_does_not_touch_a_json_body() {
+        // The original merges Body 全局参数 only into form-data and
+        // x-www-form-urlencoded bodies (HttpRequestBuilder.cjs FormData @
+        // 0x90e4/0x94a8, XWwwFormUrlencoded @ 0xba4b/0xbc74); a raw/JSON body
+        // is sent exactly as the interface wrote it. The locale tip is
+        // `commonParameter.body.beginnerTips` @ 0x4E458.
+        let env = Environment {
+            id: 0,
+            name: "test".to_string(),
+            vars: Vec::new(),
+        };
+        let mut api = ApiDef::empty(1, 1, "body");
+        api.url = "https://api.test/ping".to_string();
+        api.body_mode = BodyMode::Json;
+        api.body = "{\"trace\":\"interface\",\"name\":\"Ada\"}".to_string();
+        api.set_common_override("Body", "trace", Some("override".into()), None);
+        let globals = vec![
+            GlobalParam::new("Body", "trace", "global", ""),
+            GlobalParam::new("Body", "tenant", "acme", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &globals).unwrap();
+        let RequestBody::Raw(bytes) = &req.body else {
+            panic!("expected JSON");
+        };
+        let text = String::from_utf8_lossy(bytes);
+        assert_eq!(text, api.body);
+        assert!(!text.contains("tenant"), "{text}");
+        assert!(!text.contains("override"), "{text}");
+    }
+
+    #[test]
+    fn global_body_param_fills_an_urlencoded_form_field() {
+        let env = Environment {
+            id: 0,
+            name: "test".to_string(),
+            vars: Vec::new(),
+        };
+        let mut api = ApiDef::empty(1, 1, "form");
+        api.url = "https://api.test/ping".to_string();
+        api.body_mode = BodyMode::FormUrlEncoded;
+        api.body_rows = vec![KvRow::new("name", "Ada", "")];
+        let globals = vec![
+            GlobalParam::new("Body", "name", "ignored", ""),
+            GlobalParam::new("Body", "tenant", "acme", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &globals).unwrap();
+        let RequestBody::Raw(bytes) = &req.body else {
+            panic!("expected an urlencoded body");
+        };
+        let text = String::from_utf8_lossy(bytes);
+        assert!(text.contains("name=Ada"), "{text}");
+        assert!(text.contains("tenant=acme"), "{text}");
+        assert_eq!(text.matches("name=").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn global_body_param_fills_a_multipart_field() {
+        let env = Environment {
+            id: 0,
+            name: "test".to_string(),
+            vars: Vec::new(),
+        };
+        let mut api = ApiDef::empty(1, 1, "multipart");
+        api.url = "https://api.test/upload".to_string();
+        api.body_mode = BodyMode::Multipart;
+        api.body_rows = vec![KvRow::new("file", "/tmp/a.bin", "")];
+        let globals = vec![
+            GlobalParam::new("Body", "file", "ignored", ""),
+            GlobalParam::new("Body", "trace", "t-1", ""),
+        ];
+        let req = prepare_with(&api, Some(&env), &globals).unwrap();
+        let RequestBody::Multipart(rows) = &req.body else {
+            panic!("expected multipart rows");
+        };
+        assert!(rows
+            .iter()
+            .any(|row| row.key == "file" && row.value == "/tmp/a.bin"));
+        assert!(rows
+            .iter()
+            .any(|row| row.key == "trace" && row.value == "t-1"));
+        assert_eq!(rows.iter().filter(|row| row.key == "file").count(), 1);
+    }
+
+    #[test]
+    fn global_body_param_creates_an_empty_urlencoded_body() {
+        let env = Environment {
+            id: 0,
+            name: "test".to_string(),
+            vars: Vec::new(),
+        };
+        let mut api = ApiDef::empty(1, 1, "empty form");
+        api.url = "https://api.test/ping".to_string();
+        api.body_mode = BodyMode::FormUrlEncoded;
+        let globals = vec![GlobalParam::new("Body", "tenant", "acme", "")];
+        let req = prepare_with(&api, Some(&env), &globals).unwrap();
+        let RequestBody::Raw(bytes) = &req.body else {
+            panic!("expected the global field to create a body");
+        };
+        assert_eq!(String::from_utf8_lossy(bytes), "tenant=acme");
     }
 
     #[test]

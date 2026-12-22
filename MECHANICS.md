@@ -15,32 +15,21 @@
   （8 个来自 `/usr/lib/libSystem.B.dylib`，3 个来自
   `@rpath/Electron Framework.framework/Electron Framework`）。
 - 本机已开 Deep mode，但未安装 Ghidra，`native_function_pseudocode` 自动退回
-  内置 clean-room lifter（返回里明确标注了这一限制）；下表是它的结果，没有把
-  Ghidra 的输出冒充成已有证据。对一个 10 函数的启动器来说足够精确。
-- 本轮用 `native_function_pseudocode` 把全部 **10 个函数**逐个读完：`entry`
-  （0x1000005A8）、`sub_100000608`（0x100000608）、
-  `_ElectronInitializeICUandStartNode@stub`（0x100000704）、`_getenv@stub`
-  （0x100000710）、`_ElectronMain@stub`（0x10000071C）、
-  `IsRunAsNodeEnabled@stub`（0x100000728）、`_freopen@stub`（0x100000734）、
-  `___error@stub`（0x100000740）、`_fstat@stub`（0x10000074C），以及
-  `__mh_execute_header`（0x100000000，头部符号）。7 个导入桩的伪 C 都只有一条
-  `return <import>(…); /* tail call */`，没有业务分支。返回值都明确标注
-  “Deep mode 已开但 Ghidra 未安装，使用内置 lifter”；下面引用的是这套伪 C，
-  没有冒充 Ghidra 输出。`native_strings_browse` 读到全文件只有 2 个字符串，
-  `native_strings_find` 用 `response|status|mock|setting|message|port|http|example`
-  搜索为 0 条。
-- 本轮重新按地址读了 `entry` 的 24 条指令和 `sub_100000608` 的 63 条指令，并用
-  `native_strings_find` 搜过业务词：关键分支是 `0x1000005C4 cbnz w0`（只有
-  fuse 返回非 0 才继续查环境变量）、`0x1000005E8 cbz x0` 与
-  `0x1000005F0 cbz w8`（`getenv` 返回空指针或空字符串都走 `ElectronMain`）；
-  stdio 的三次 `freopen` 分别取 `___stdinp` @ GOT `0x100004000`、
-  `___stdoutp` @ `0x100004010`、`__stderrp` @ `0x100004008`，模式字节
-  `0x1000007E3`=`r`、`0x1000007E5`=`w`（原始字节是 `72 00 77 00`）。
+  内置 clean-room lifter（每个返回都带 `deep_engine_unavailable`，明确写着
+  “Ghidra isn't installed”）；下表是它的结果，没有把内置输出冒充成 Ghidra
+  结果。对一个 10 函数的启动器来说足够精确。
+- 2026-12-21 本轮再次 `core_target_open` 同一 SHA-256、69,200 字节的主程序，
+  `native_functions_list` 仍为 **10** 个函数；`native_strings_find` 搜
+  `setting`、`message`、`mock`、`status`、`port`、`response`、`apifox`、
+  `environment`、`baseUrl`、`update`、`version` 全部 **0** 条，
+  `native_strings_browse` 全文件仍只有 **2** 条字符串；
+  `native_function_pseudocode` 对 10 个地址逐个调用并等齐结果，结论与下表
+  完全一致。原生层没有新的接口、设置、消息或 Mock 业务值。
 
 | 虚拟地址 | 函数 | 指令 / 大小 | 反编译结论 |
 | --- | --- | --- | --- |
-| `0x100000000` | `__mh_execute_header` | 0 / 0 | Mach-O 头符号，不是可执行函数 |
-| `0x1000005A8` | `entry` | 24 / 96 | 保存 argc/argv，重定向 stdio，按 fuse + 环境变量选择 Electron 入口 |
+| `0x100000000` | `__mh_execute_header` | 0 / 0 | Mach-O 头符号，只有 `goto label_0`，不是可执行函数 |
+| `0x1000005A8` | `entry` | 24 / 96 | 保存 argc/argv，先调 `sub_100000608`，再按 fuse + 环境变量选择 Electron 入口 |
 | `0x100000608` | `sub_100000608` | 63 / 252 | 对 fd 0/1/2 做 `fstat`，`EBADF` 时 `freopen("/dev/null", …)` |
 | `0x100000704` | `_ElectronInitializeICUandStartNode@stub` | 3 / 12 | 跳到 Electron Framework 的导入桩 |
 | `0x100000710` | `_getenv@stub` | 3 / 12 | 跳到 libSystem 的 `getenv` |
@@ -52,192 +41,74 @@
 
 `entry` 的真实分支（0x1000005A8–0x100000604）：
 
-1. `x19/x20` 保存 `argv/argc`，`bl sub_100000608`；
-2. `bl IsRunAsNodeEnabled`；返回 0 → 尾调用 `ElectronMain`；
-3. 返回非 0 时读 `getenv("ELECTRON_RUN_AS_NODE")`；指针为空或首字节为 0
+1. `x19/x20` 保存 `argv/argc`，**0x1000005BC** `bl sub_100000608`；
+2. **0x1000005C4** `bl IsRunAsNodeEnabled`，`cbnz w0` 只在 fence 返回非 0 时
+   继续；返回 0 → 尾调用 `ElectronMain`（@ **0x10000071C**）；
+3. **0x1000005DC** 取 `getenv("ELECTRON_RUN_AS_NODE")`；**0x1000005E8**
+   `cbz x0`（空指针）或 **0x1000005F0** `cbz w8`（首字节为 0，即空字符串）
    → 仍走 `ElectronMain`；
-4. 变量非空 → 尾调用 `ElectronInitializeICUandStartNode`。
+4. 变量非空 → 尾调用 `ElectronInitializeICUandStartNode`
+   （@ **0x100000704**）。
 
 `sub_100000608` 建 0xA0 字节栈帧，把 `sp..sp+0x8F` 共 0x90 字节填 `0xAA`
 （`movi v0.16b,#0xaa` 后 4 条 `stp q0,q0` + 1 条 `str q0`），依次 `fstat(0)`、
 `fstat(1)`、`fstat(2)`；返回负值且 `errno == 9`（`EBADF`）时，用
-`freopen("/dev/null", mode, stream)` 重定向：
-
-- fd 0（`__stdinp` @ GOT `0x100004000`）用 `"r"`（模式字节 @ `0x1000007E3`）；
-- fd 1（`__stdoutp` @ GOT `0x100004010`）用 `"w"`（@ `0x1000007E5`）；
-- fd 2（`__stderrp` @ GOT `0x100004008`）也用 `"w"`。
-
-这是 Electron 在 macOS 上“从 Finder 启动、没有终端”的 stdio 保护，与接口业务
-无关。整个文件只有两个可读字符串：`ELECTRON_RUN_AS_NODE` @ **0x1000007C4**
-（被 `entry` 引用一次）和 `/dev/null` @ **0x1000007D9**；搜索
-`response|status|Mock|mock|port|setting|http` 没有命中任何业务字符串。
-
-结论：原版是 Electron 2.8.58 应用，主程序只负责启动 Electron。参考链是
-`entry → ElectronMain → Electron Framework → app.asar/package.json 的 main →
-dist/main/main.js → dist/renderer/*.js`；状态码、颜色、短名、Mock 地址和示例
-命名的真正函数都在渲染进程 bundle 里。因此下面用“文件 + 字节偏移 + webpack
-模块号”标地址，不伪造不存在的原生业务函数。
-
-本轮又从头核了一遍（Deep mode 已开；`native_function_pseudocode` 对
-`entry` 0x1000005A8、`sub_100000608` 0x100000608、7 个导入桩
-0x100000704/710/71C/728/734/740/74C 以及 `__mh_execute_header`
-0x100000000 逐个返回，全部 10 个函数都等到结果；返回里明确写着
-“Ghidra isn't installed, built-in decompiler fallback”，没有冒充 Ghidra）。
-`core_target_open` 重开的仍是 SHA-256 `4fe2b060…54faa`、69,200 字节的
-`/Applications/Apifox.app/Contents/MacOS/Apifox`；`native_strings_find`
-用 `response|status|mock|setting|message|port|http|example|apifox|project|environment`
-搜索为 **0** 条，`native_strings_browse` 只有 **2** 条字符串
-（`ELECTRON_RUN_AS_NODE` @ 0x1000007C4、`/dev/null` @ 0x1000007D9）。
-因此业务数值仍按 `app.asar` 的渲染/主进程 bundle 标地址。
-
-为确认记录不是旧解包的残留，本轮把 `app.asar` 里的原始文件按 ASAR 头单独
-取出来重新量了字节（不整包解压）：`f` @ 115,752 的最后一段确为
-`t>=500?{red…}:{blue…}`；短名表 @ 110,612 的 17 项与 §2.2 完全一致；
-`M=Number("4523")` @ 143,534；`/m1/`、`/m2/` 模板 @ 603,051/603,160；
-`getExampleValueAndSummary` @ 47,001、`processSingleResponse` @ 56,910、
-`isNaN(Number(t))?200:Number(t)` @ 57,329、`substring(0,100)` @ 57,573、
-`handleResponses` @ 60,087、`handleRequestBody` @ 53,652、
-`handleOASExamples` @ 55,500、`a.slice(0,100)`（请求体 OAS key）@ 56,626
-均逐字节命中。
-
-### 1.1.1 本轮（2026-12-18）重新逐个函数反编译
-
-本轮不从旧记录转抄，重新用 `core_target_open` 打开同一 SHA-256
-`4fe2b060…54faa`、69,200 字节的主程序，然后：
-
-1. `native_functions_list`：仍是 **10** 个函数（entry 0x1000005A8、sub_100000608
-   0x100000608、7 个导入桩、`__mh_execute_header` 0x100000000）；entry 24 条指令、
-   sub_100000608 63 条指令，其余每个桩 3 条。
-2. `native_strings_find`：对 `status`、`mock`、`setting`、`message`、`example`、
-   `port`、`response`、`apifox` 逐一搜索，全部 **0** 条；`native_strings_browse`
-   全文件仍只有 **2** 条（`ELECTRON_RUN_AS_NODE` @ 0x1000007C4、`/dev/null` @
-   0x1000007D9）。主程序没有接口、状态、示例或 Mock 业务字符串。
-3. `native_function_pseudocode`：上列 10 个地址逐个调用并等齐结果。entry 的伪 C
-   重新给出 `sub_100000608()` → `IsRunAsNodeEnabled()`；非 0 时
-   `getenv("ELECTRON_RUN_AS_NODE")`，空指针或首字节 0 走 `ElectronMain`，否则走
-   `ElectronInitializeICUandStartNode`。sub_100000608 的伪 C 重新给出
-   `fstat(0)`/`(1)`/`(2)`，返回 -1 且 `errno == 9` 时
-   `freopen("/dev/null", mode, stream)`，模式字节分别是 `data_1000007e3`（r）与
-   `data_1000007e5`（w）。其余 7 个是 12 字节的 tail-call 导入桩。这一轮仍是
-   内置 lifter 的输出（返回里明确写 Ghidra 未安装），没有冒充 Ghidra。
-
-本轮又用 `native_bytes_find` 按原始文件偏移复核了渲染进程和主进程 bundle 的
-关键地址，全部命中：短名表 @ **110,612**（`Moved Permanently` @ 110,660）；
-状态颜色函数最后分支 `>=500` @ **116,057**（函数 `f` @ 115,752）；
-`isNaN(Number(` @ **57,336**、`substring(0,100)` @ **57,573**；
-`handleRequestBody` @ **53,652**；`Number("4523")` @ **143,536**（`M=` 表达式
-@ 143,534）；idMode 的 `/m2/` 字面量 @ **603,058 / 603,167**（模板从 603,051 /
-603,160 开始）；`ResponseId` @ **5,979**（79800 里由 `${A3}ResponseId` 拼出，
-不是字面量）。这些值与 §1.2、§2 的规则逐条一致。
-
-据此发现并修正了一处旧记录：`mechanics.json` 的 “Mock URL id mode” 仍写着
-`/idMode/<api.id>`，与同文件的 “Mock id-mode base”（`/m2/…`）矛盾。原版
-`d` @ **44,290** 的 else 分支只拼接 idMode base 和 `/<api.id>`，没有
-`/idMode` 或 `/mock` 这两个前缀；`/m2/` 的两个字面量就在上面量的字节处。
-重建版里对应的 `mock_url_by_id`（返回 `/mock/<id>`）和 Mock 服务的 `/mock/`
-路由都是早期自己发明的，本轮一并删除，见 §3.3。
-
-### 1.1.2 本轮逐条重读并把 `freopen` 规则落进构建
-
-本轮不转抄旧记录，重新 `core_target_open`
-`/Applications/Apifox.app/Contents/MacOS/Apifox`（SHA-256
-`4fe2b0606ea5acff7ceea047a3edc0a424ca597bae80359c0339e78a1bc54faa`，69,200
-字节），并逐个等齐了全部 10 个函数的 `native_function_pseudocode` 结果：
-
-| 地址 | 函数 | 本轮结果 |
-| --- | --- | --- |
-| `0x100000000` | `__mh_execute_header` | 只有 `goto label_0`，是 Mach-O 头符号，不是可执行函数 |
-| `0x1000005A8` | `entry` | 先 `sub_100000608()`；再按 `IsRunAsNodeEnabled` + `getenv("ELECTRON_RUN_AS_NODE")` 选 `ElectronMain` / `ElectronInitializeICUandStartNode` |
-| `0x100000608` | `sub_100000608` | `fstat(0/1/2)`，`errno==9` 时对三个 stdio 流 `freopen("/dev/null", "r"/"w")` |
-| `0x100000704` | `_ElectronInitializeICUandStartNode@stub` | 12 字节 tail-call 导入桩 |
-| `0x100000710` | `_getenv@stub` | 12 字节 tail-call 导入桩 |
-| `0x10000071C` | `_ElectronMain@stub` | 12 字节 tail-call 导入桩 |
-| `0x100000728` | `IsRunAsNodeEnabled@stub` | 12 字节 tail-call 导入桩 |
-| `0x100000734` | `_freopen@stub` | 12 字节 tail-call 导入桩 |
-| `0x100000740` | `___error@stub` | 12 字节 tail-call 导入桩 |
-| `0x10000074C` | `_fstat@stub` | 12 字节 tail-call 导入桩 |
-
-字符串搜索（`native_strings_find`）对 `setting`、`message`、`port`、`status`、
-`mock` 全部 **0** 条；`native_strings_browse` 全文件仍只有 **2** 条：
-`ELECTRON_RUN_AS_NODE` @ **0x1000007C4**、`/dev/null` @ **0x1000007D9**。
-`native_xrefs_list` 顺着引用走完了这两条字符串：
-
-- `ELECTRON_RUN_AS_NODE` 只被 `entry` 的 **0x1000005DC** 引用一次；
-- `/dev/null` 只被 `sub_100000608` 的 **0x100000684**、**0x1000006B8**、
-  **0x1000006EC** 引用三次。
-
-`native_function_instructions_list` 读出的 63 条指令给出了每一条规则的确切地址：
+`freopen("/dev/null", mode, stream)` 重定向。逐条地址：
 
 | 规则 / 值 | 地址 |
 | --- | --- |
 | `fstat(0)` / `fstat(1)` / `fstat(2)` | **0x100000634 / 0x100000644 / 0x100000654** |
-| `tbnz w0,#0x1f`（只在返回负值时继续） | **0x100000638 / 0x100000648 / 0x100000658** |
-| `___error()` 后 `cmp w8,#0x9`（EBADF） | **0x100000670 / 0x1000006A4 / 0x1000006D8** |
-| 模式字节 `r`（stdin） | **0x1000007E3**，`adr` @ **0x1000006F4** |
-| 模式字节 `w`（stdout / stderr） | **0x1000007E5**，`adr` @ **0x10000068C / 0x1000006C0** |
-| 路径 `/dev/null` | **0x1000007D9**，`adr` @ **0x100000684 / 0x1000006B8 / 0x1000006EC** |
-| `__stdoutp` / `__stderrp` / `__stdinp` GOT | **0x100004010 / 0x100004008 / 0x100004000** |
-| `freopen` 调用 | **0x100000694 / 0x1000006C8 / 0x1000006FC** |
-
-结论（本轮更新）：主程序没有接口、设置或消息逻辑，`native_strings_find` 的
-“setting / message” 是 **0 条**；唯一的业务性行为就是 `entry` 先做的 stdio
-保护。参考链是 `entry → ElectronMain → Electron Framework → app.asar/
-package.json main → dist/main/main.js → dist/renderer/*.js`，设置与消息在渲染
-进程的语言包里（`locale.zh-CN.…js` 的 `app.setting.*`、`message.*` 等键），
-不在原生层。重建版能对应上的原生规则只有这一条，本轮把它从“等价实现”改成
-原版的逐条调用：`src/main.rs` 的 `guard_closed_stdio` 现在直接用
-`freopen("/dev/null", "r"/"w", __stdinp/__stdoutp/__stderrp)`，与
-**0x100000694 / 0x1000006C8 / 0x1000006FC** 三处调用一致。
-
-### 1.1.3 本轮再次按地址复核，并把规则钉进构建测试
-
-本轮重新 `core_target_open` 同一 SHA-256 `4fe2b060…54faa` 的主程序，
-`native_functions_list` 仍为 **10** 个函数；`native_strings_find` 搜
-`apifox`、`ELECTRON`、`/dev/null`、`mock`、`setting`、`response`、`port`，
-只有前三条有命中（`ELECTRON_RUN_AS_NODE` @ **0x1000007C4**、`/dev/null` @
-**0x1000007D9**），业务词全部 **0** 条。10 个函数的
-`native_function_pseudocode` 又逐个调用并等齐，结论与 §1.1.1 一致：只有
-`entry` 与 `sub_100000608` 有真实函数体。
-
-`native_function_instructions_list`（63 条）本轮给出的完整对应：
-
-| 指令 / 值 | 地址 |
-| --- | --- |
-| `fstat(0)` / `fstat(1)` / `fstat(2)` | **0x100000634 / 0x100000644 / 0x100000654** |
-| 失败判断 `tbnz w0,#0x1f` | **0x100000638 / 0x100000648 / 0x100000658** |
+| 失败判断 `tbnz w0,#0x1f`（只看符号位） | **0x100000638 / 0x100000648 / 0x100000658** |
 | `___error()` | **0x100000668 / 0x10000069C / 0x1000006D0** |
 | 取 errno `ldr w8,[x0]` | **0x10000066C / 0x1000006A0 / 0x1000006D4** |
 | `cmp w8,#0x9`（EBADF） | **0x100000670 / 0x1000006A4 / 0x1000006D8** |
 | 非 EBADF 时 `b.ne` 跳过 | **0x100000674 / 0x1000006A8 / 0x1000006DC** |
-| 载入 `__stdoutp` / `__stderrp` / `__stdinp` | **0x10000067C / 0x1000006B0 / 0x1000006E4**（GOT 0x100004010 / 0x100004008 / 0x100004000） |
+| 载入 `__stdoutp` / `__stderrp` / `__stdinp` | **0x10000067C / 0x1000006B0 / 0x1000006E4**（GOT **0x100004010 / 0x100004008 / 0x100004000**） |
 | `/dev/null` 的 `adr` | **0x100000684 / 0x1000006B8 / 0x1000006EC** |
 | 模式 `"w"` 的 `adr` | **0x10000068C / 0x1000006C0**；模式 `"r"` @ **0x1000006F4** |
 | `freopen` 调用 | **0x100000694 / 0x1000006C8 / 0x1000006FC** |
 
-模式字节按原文件量过：`0x1000007D9` 起是 `/dev/null\0r\0w\0`，所以
-**0x1000007E3** = `r`（fd 0），**0x1000007E5** = `w`（fd 1 和 fd 2），没有
-第四个分支。重建版把这条规则抽成 `src/main.rs` 的 `stdio_repair_for(fd)`：
-fd 0 返回 `__stdinp` + `r`，fd 1 返回 `__stdoutp` + `w`，fd 2 返回
-`__stderrp` + `w`，其余 fd 返回 `None`；`guard_closed_stdio()` 仍按 0→1→2
-逐个 `fstat`，只处理 `EBADF`，再调用原版的 `freopen`。新增
-`launcher_tests::closed_stdio_modes_follow_the_original` 钉住这组映射，并新增
-`tests/launcher_stdio_live.rs`：真的把子进程的 fd 0/1/2 关掉，运行本程序的
-`--screenshot`，断言退出码 0 且写出 PNG（实测 5.62 秒）。主程序没有接口、
-设置或消息逻辑，所以原生层能落进构建的规则仅此一条；其余数值仍按 §2 的
-渲染/主进程 bundle 地址。
+- fd 0（`__stdinp` @ GOT **0x100004000**）用 `"r"`（模式字节 @ **0x1000007E3**）；
+- fd 1（`__stdoutp` @ GOT **0x100004010**）用 `"w"`（@ **0x1000007E5**）；
+- fd 2（`__stderrp` @ GOT **0x100004008**）也用 `"w"`，没有第四个分支。
 
-本轮（第 54 轮）又用 `core_target_open` 重开 SHA-256 `4fe2b060…54faa` 的
-`/Applications/Apifox.app/Contents/MacOS/Apifox`，`native_functions_list` 仍是
-10 个函数，`native_strings_find` 对 `setting` / `message` / `mock` / `status` /
-`port` / `response` / `apifox` 全部 **0** 条；10 个地址的
-`native_function_pseudocode` 都逐个等到结果：只有 `entry` @ **0x1000005A8**
-（`sub_100000608()` → `IsRunAsNodeEnabled()` → `getenv("ELECTRON_RUN_AS_NODE")`
-选 `ElectronMain` @ **0x10000071C** / `ElectronInitializeICUandStartNode` @
-**0x100000704**）和 `sub_100000608` @ **0x100000608**（`fstat(0/1/2)`，`errno==9`
-时 `freopen("/dev/null","r"/"w")`）有真实函数体，其余 7 个是 12 字节导入桩，
-`__mh_execute_header` @ **0x100000000** 是头部符号。原生层没有新的业务值；
-本轮新增的规则来自 Mock 表组件（§2.6.1），并已落进 `src/mock.rs` 与
-`src/app.rs`。
+模式字节按原文件量过：`0x1000007D9` 起是 `/dev/null\0r\0w\0`
+（`2f 64 65 76 2f 6e 75 6c 6c 00 72 00 77 00`），所以
+**0x1000007E3** = `r`，**0x1000007E5** = `w`。
+
+整个文件只有两个可读字符串，`native_xrefs_list` 的引用也已走完：
+
+- `ELECTRON_RUN_AS_NODE` @ **0x1000007C4**，只被 `entry` 的 **0x1000005DC**
+  引用一次；
+- `/dev/null` @ **0x1000007D9**，只被 `sub_100000608` 的 **0x100000684 /
+  0x1000006B8 / 0x1000006EC** 引用三次。
+
+`native_function_callers_list` 显示 `sub_100000608` 只被 `entry` 在
+**0x1000005BC** 调用，`address_taken = 0`，没有函数指针调用。
+
+这是 Electron 在 macOS 上“从 Finder 启动、没有终端”的 stdio 保护。结论：
+原版是 Electron 2.8.58 应用，主程序只负责启动 Electron 和修复被关闭的
+stdio，没有接口、状态、示例、Mock、设置或消息逻辑；这些规则的地址在 §2 的
+`app.asar` bundle 里。参考链是
+`entry → ElectronMain → Electron Framework → app.asar/package.json 的 main →
+dist/main/main.js → dist/renderer/*.js`。
+
+**构建对应**：原生层唯一能落进重建版的规则是 stdio 保护。
+`src/main.rs::stdio_repair_for(fd)` 按上表返回
+fd 0 → `__stdinp` + `"r"`、fd 1 → `__stdoutp` + `"w"`、fd 2 →
+`__stderrp` + `"w"`，其余 `None`；`guard_closed_stdio()` 在 `main()` 第一行
+按 0→1→2 逐个 `fstat`，只处理 `EBADF`，再调 `freopen("/dev/null", mode,
+stream)`，失败判断用 `fstat(…) >= 0` 跳过，对应 `tbnz w0,#0x1f`。详见 §3.7。
+
+**逐轮复核记录**（同一 SHA-256，均为重新打开、重新调用工具，不转抄旧记录）：
+
+| 日期 | 复核内容 | 结果 / 改动 |
+| --- | --- | --- |
+| 2026-12-18 | 10 个函数逐个 `native_function_pseudocode`；`native_strings_find` 搜业务词 | 只有 `entry`、`sub_100000608` 有真实函数体；业务字符串 0 条 |
+| 2026-12-18 | 按 `native_bytes_find` 重量渲染/主进程 bundle 字节 | 修正旧记录偏移；发现并删除自造的 `/idMode`、`/mock` 前缀（§3.3） |
+| 2026-12-19 | 再读 10 个函数 + 63 条指令；`native_xrefs_list` / `native_bytes_show` | 把 `fstat` 分支从 `== 0` 改成 `>= 0`（符号位测试）；补 `stdio_repair_for` 测试 |
+| 2026-12-21 | 再读 10 个函数；搜 setting/message/mock/status/port/response/apifox/environment/baseUrl/update/version | 仍只有两个真实函数体、0 条业务字符串；没有新原生规则，构建已按 §3.7 对应 |
+| 2026-12-21 | 本轮再次 `core_target_open`（同一 SHA-256 4fe2b060…54faa）并逐个 `native_function_pseudocode` 10 个地址；随后按 ASAR 头解包，`native_bytes_find` 复核 `HttpRequestBuilder.cjs`、zh-CN locale 与 92801/15460 | 原生层结论不变；据此修正 Body 全局参数只进 form 请求（§2.13.2），徽标改回原版“全”，补原版校验文案 |
 
 ### 1.2 业务函数（渲染进程 bundle）
 
@@ -742,6 +613,100 @@ if (h) p += `?${h}`;
 **178,115** / **178,187**）。“以 `/` 结尾会多一个斜杠”的前提正是 §2.12 的
 纯字符串拼接，所以提示与拼接规则是一套。
 
+### 2.13.1 全局参数如何合并到每个接口（本轮修复）
+
+原版把“环境管理 → 全局参数”存为项目级 `commonParameters`，接口本身再存一份
+`commonParameters`（只存相对项目默认的差异）。请求构建时两者按名字合并，
+合并在 ASAR 的 `node_modules/@tarslib/base/lib/utils/merge-common-parameters.cjs`
+（ASAR 文件起点 **318,062,111**）：
+
+| 规则 | 文件内字节 / ASAR 字节 | 证据 |
+| --- | --- | --- |
+| 位置只有 header / body / cookie / query | 1,763 / **318,063,874** | `parameterTypes = ['header', 'body', 'cookie', 'query']` |
+| 同名只保留第一个、空名字跳过 | 2,962 / **318,065,073** | `if (name && !existNames.has(name))` |
+| 接口没有覆盖时用全局的 `defaultEnable` | 3,280 / **318,065,391**，赋值 3,944 / **318,066,055** | `enable = defaultEnable` |
+| 接口覆盖了值就用接口值 | 4,502 / **318,066,613** | `newItem.defaultValue = apiParameter.value` |
+| 用例还可以再覆盖值 / 启用 | 4,958 / **318,067,069** | `caseParameter.enable` |
+| 接口自己的值 + 全局值一起看 | 3,780 / **318,065,891** | `apiParameter?.value !== undefined` |
+
+合并后的参数再进入请求构建器
+`node_modules/@tarslib/base/lib/collection-builders/HttpRequestBuilder.cjs`
+（ASAR 起点 **319,482,121**）：
+
+| 情形 | 行为 | 证据 |
+| --- | --- | --- |
+| 全局参数停用 | 不加入 | `mergeToParamDefinitions` @ 29,322 / **319,511,443**，`item.enable === false` @ 29,699 / **319,511,820** |
+| 接口没有同名参数 | 新增 | `if (index === -1)` @ 30,036 / **319,512,157** |
+| 接口有同名且已启用 | 保留接口值，不重复 | `if (disabled !== true) return` @ 30,228 / **319,512,349** |
+| 接口有同名但被停用 | 用全局参数替换 | 同一处 `disabled` 分支 |
+| Cookie | 按名字合并，接口 Cookie 优先 | `handleCookiePriority` @ 35,446 / **319,517,567** |
+
+界面上的计数在 API 编辑页 chunk `dist/renderer/15460.5fb9c7d4.async.js`
+（ASAR 起点 **13,367,852**）：模块 **923538** @ **13,449,033** 把
+`commonParameters` 中已启用的行（`true===e.enable || 未设置且 defaultEnable`，
+@ **13,449,665**）与环境参数的数量相加。接口保存时只留差异：模块 **686593**
+@ **13,446,569** 在打开时把项目值合并进来并记 `originValue`，保存 helper
+@ **13,447,059** 用 `isEqual(value, originValue)`（@ **13,447,348**）决定是否写
+`value`，`enable`/`disabledFields` 同理。接口新建时 `commonParameters` 是四个
+空数组（@ **13,444,356**）。
+
+**重建版原来的问题**：全局参数只在发送前追加，接口的“参数 / 请求头 / Cookies”
+页里完全看不到，也没有接口级覆盖，所以人看到“设置了但接口里没生效”；另外
+Cookie 同名时会追加出两个同名值、Query 用朴素子串判断是否已存在。现在：
+
+- `ApiDef` 新增 `common_params`，只存与项目默认不同的 `value` / `enable`
+  （`app/src/model.rs`）。
+- `effective_global_params`（`app/src/http.rs`）按上述规则去重并套用接口覆盖；
+  HTTP、测试用例、测试套件与 WebSocket 握手都用它。
+- 三个请求 tab 在表头下显示带“全”徽标的继承行（原版 `global.tag` 的写法，
+  见 §2.13.2），值可直接改、可停用、可“恢复项目默认”；计数把实际会发送的
+  继承行算进去；请求体页只在 form 请求上显示全局 Body 参数；旁边的“管理”
+  打开环境管理的“全局参数”页。
+- Cookie 按名字去重（接口自己的优先），Query 用解析后的查询键判断，避免
+  `userid` 命中 `id` 这类误判。
+- 测试：`http::tests` 覆盖去重、接口覆盖、同名 Cookie、Query 误判、Body
+  覆盖；`tests/global_header_live.rs` 真发一次请求，检查 `X-Token` 覆盖值、
+  被重新启用的 `X-Optional`、全局 Cookie 与全局 Query 都到线上。
+
+### 2.13.2 Body 全局参数只进 form 请求（本轮按原始字节修正）
+
+原生主程序的 10 个函数（§1.1，`entry` @0x1000005A8、`sub_100000608`
+@0x100000608、7 个导入桩与 `__mh_execute_header`）没有 Body、全局参数或设置逻辑，
+所以本节地址是 `app.asar` 渲染/主进程 bundle 的文件内字节。
+
+`mergeCommonParameters` 会把 Body 类型也合并出来，但真正写进请求的是
+`HttpRequestBuilder.cjs` 的 `bodyParameterDefinitions`，而只有 form-data 和
+x-www-form-urlencoded 两个分支把它赋给 `requestBodyDefinition`；JSON/raw 分支
+用接口自己的 `bodyData`。因此原版在 locale 里明确写了提示。本轮从 ASAR 头
+重新解出 `app.asar`（414 MB）后，用 `native_bytes_find` 逐字节定位：
+
+| 规则 / 文本 | 文件内字节 | 证据 |
+| --- | --- | --- |
+| 全局 Body 合并函数 | `HttpRequestBuilder.cjs` **0x73FB**（29,691） | `mergeToParamDefinitions` 的 5 处引用之一 |
+| 函数体写入 `bodyParameterDefinitions` | **0x71EB / 0x90E4 / 0x94A8 / 0xBA4B / 0xBC74** | `bodyParameterDefinitions` 的 6 处引用 |
+| form-data 分支使用合并结果 | **0x90E4**（37,092）/ **0x94A8**（38,056） | `case httpApi.HttpApiRequestBodyType.FormData` |
+| urlencoded 分支使用合并结果 | **0xBA4B**（47,691）/ **0xBC74**（48,244） | `case httpApi.HttpApiRequestBodyType.XWwwFormUrlencoded` |
+| 原版提示原文 | `locale.zh-CN...js` **0x4E458**（320,600） | `commonParameter.body.beginnerTips`：Body 类型的全局参数仅对 form-data 和 x-www-form-urlencoded 形式请求有效 |
+| 全局行徽标 | `locale.zh-CN...js` **0x7127**（28,967） | `global.tag` = **全** |
+| 徽标使用处 | `92801.9aa60961.async.js` **0x9853E**（623,934） | `fragment.isCommonParameter` 时渲染 success 色 tag，title 是问号图标 |
+| 参数名校验 | `15460.5fb9c7d4.async.js` **0x1712D**（94,509） | `positionWithNotNull`；同名提示 `positionWithNoRepeat` = 存在同名参数，请修改 |
+
+**重建版的改动**（`app/src/http.rs`、`app/src/app.rs`）：
+
+- 删掉 `merge_global_body_params` 对 JSON 对象体的注入；`prepare_with` 只在
+  `BodyMode::FormUrlEncoded | BodyMode::Multipart` 调
+  `merge_global_form_body_params`。接口的 JSON/raw 原文不再被改写。
+- 请求体页对非 form 请求不再列出“会合并”的全局 Body 值，改为显示原版提示
+  “仅对 form-data 和 x-www-form-urlencoded 形式请求有效”和“当前请求体不会
+  合并它们”；环境管理的 Body 页也显示同一句原文。
+- 继承行徽标从自造的“全局”改成原版的 **全**（success 色），保留“项目全局
+  参数，随每个请求发送”的悬停说明，避免单字看不懂。
+- 全局参数设置页对空名字和同名行显示原版文案“参数名不能为空”“存在同名参数，
+  请修改”，不再静默丢掉这一行。
+- 测试：`body_global_does_not_touch_a_json_body` 断言 JSON 原文完全不变；
+  `attaches_global_parameters_without_overwriting_interface_values` 改掉了旧的
+  “JSON 也合并 trace”断言；urlencoded / multipart / 空表单三项测试保留。
+
 ### 2.14 关于页的版本与检查更新（About 版本组件 / updater locale）
 
 原版“关于”页的版本区在渲染进程 bundle 里（ASAR 字节约 **97,59x,xxx** 的
@@ -1062,7 +1027,9 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 **0x1000007E3**，`w` 取自 **0x1000007E5**，`stream` 分别是 GOT 里的
 `__stdinp` @ **0x100004000**、`__stdoutp` @ **0x100004010**、`__stderrp` @
 **0x100004008**，对应 `freopen` 调用点 **0x100000694 / 0x1000006C8 /
-0x1000006FC**。
+0x1000006FC**。失败判断按原版的符号位测试：`tbnz w0,#0x1f` @
+**0x100000638 / 0x100000648 / 0x100000658**，所以重建版用
+`fstat(…) >= 0` 跳过，而不是 `== 0`。
 
 早期版本用 `open("/dev/null") + dup2`，只修复描述符；原版用 `freopen` 同时
 修复 `FILE *` 对象本身，与本轮在 **0x1000006E4–0x100000700** 读到的
@@ -1155,6 +1122,27 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
   **sha256** digest、只构建 **.dmg**，所以校验算法与包型随发布方式调整。
   原版进度只有百分比，这里额外显示已下载/总计与速度。更新源按任务要求改为
   GitHub，而不是 Apifox 自己的更新服务。
+
+### 3.12 全局参数在接口里可见、可覆盖（本轮修复）
+
+- 模型：`ApiDef.common_params: Vec<CommonParamOverride>`，每行只有
+  `location / name / value? / enable?`；`set_common_override` 在两项都为空时
+  删除该行，`clear_common_override` 让接口重新跟随项目。
+- 合并：`http::effective_global_params` 先按 (location, name) 去重（第一个
+  非空名字生效），再套接口覆盖；空名字、未知位置忽略。所有发送路径
+  （`send_request`、`run_case`、`run_all_cases`、套件、`connect_ws`）都先算
+  这一份，再附加。
+- 界面：`inherited_globals` 取“会被发送、且没有被接口启用行遮住”的全局行；
+  `global_kv_row` / `global_query_row` 渲染成带“全”徽标的行，勾选与值输入
+  写接口覆盖，`Refresh` 图标清除覆盖；`global_params_hint` 显示数量与
+  “管理”入口，`editor_tabs` 的计数用 `effective_row_count`。
+- 请求体：全局 Body 参数只在 form 请求的 Body 页顶部列出；urlencoded 与
+  multipart 请求体按键合并，接口已有同名字段时保留接口值。JSON/raw 请求体
+  保持接口原文（原版 `HttpRequestBuilder.cjs` 的 FormData /
+  XWwwFormUrlencoded 分支才使用合并结果，见 §2.13.2）。
+- Cookie：`cookie_name_in_headers` 先看接口自己的 Cookie 头，同名全局 Cookie
+  不再追加；Query：`url_has_query_key` 用
+  `url::form_urlencoded::parse` 比较解码后的键，避免子串误判。
 
 ### 3.11 输入框连续输入被自动保存打断（本轮修复）
 
@@ -1376,3 +1364,57 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 - 未完成/限制：下载完成后不自动安装（§3.10）；GitHub 匿名检查有 60 次/小时的
   频率限制，界面会提示稍后再试；私有仓库需要额外鉴权，当前公开仓库可用；
   Windows/Linux 的下载与“打开/定位”命令只有 cfg 分支，未在真机验证。
+
+- 本轮全局参数修复的证据与验证：
+  - 按 ASAR 头解析 `app.asar`，把 `merge-common-parameters.cjs`
+    （文件起点 **318,062,111**）、`HttpRequestBuilder.cjs`
+    （**319,482,121**）和 API 编辑页 `15460.5fb9c7d4.async.js`
+    （**13,367,852**）的模块/字节地址写入 §2.13.1；每条规则都有文件内字节与
+    ASAR 字节两个位置，避免再把不同解包版本的偏移混用。
+  - `cargo test`：165 项库测试（含 26 项 `http::tests`）与 7 项集成测试通过；
+    `tests/global_header_live.rs` 新增 `interface_overrides_and_global_cookies_reach_the_wire`，
+    在真实 TCP 连接上检查 `X-Token` 的接口覆盖值、被接口重新启用的
+    `X-Optional`、全局 Cookie 与全局 Query 都出现在请求行/请求头里。
+  - 截图/OCR 验证（本模型无图片输入，只能 OCR）：用一份含
+    Header/Cookie/Query/Body 全局参数的工作区副本
+    （`shots/ws-globals.json`，`RUSTAPI_WORKSPACE` 指过去），分别以
+    `RUSTAPI_PREVIEW=globals` / `globalscookies` / `globalsparams` 截图；
+    OCR 到“全局参数 · 2 项”“platform-token 全局 {{apikey}}”
+    “X-Client 全局 RustAPI-Studio”“session 全局 abc123”以及“管理”，
+    说明继承行、徽标、改值入口和计数都已在界面上。
+  - `mechanics.json` 新增 10 条全局参数规则（共 **103** 条，全部有来源、
+    0 条 estimated）。限制：只做了项目级全局参数，没有复刻原版的
+    “环境参数”第二套集合；全局 Body 只在 urlencoded 与 multipart 请求体里按键合并；
+    原版图片仍只能 OCR，无法做像素级比对。
+
+## 4. 调试页「响应」区分隔条（2026-12-21 修复，实现记录）
+
+原版调试页在请求编辑区与响应区之间有一条可拖动的水平分隔条；参考图
+`attachments/picture-98.png` 里拖动时原版显示「响应区高度 306 px」的读数。
+重建版此前有两个问题，已用真实鼠标事件复现：
+
+- 面板高度在渲染时用 `px(height)` 读一次，signal 变化不会重算样式，所以
+  必须靠 `ctx.bump()` 整页重建才能看到新高度；
+- `on_drag_move` 每次移动都 `bump()`，整棵子树（包括 `ResizeHandle`）被重建，
+  拖拽 responder 在第一次移动后就丢了。用 1440×900 pt 的屏幕从分隔条向上
+  拖 163 pt，读数只从 300 变成 **307 px**（约一帧 7 px），松手后读数仍在，
+  说明 `drag_end` 也没有收到。
+
+修复（`app/src/app.rs`）：
+
+| 规则 | 值 | 来源 |
+| --- | --- | --- |
+| 高度样式 | 在 `move \|\| px(response_height_clamped(ctx))` 闭包里读 signal，只重算这一条样式 | `response_panel` |
+| 拖动中的重建 | 不再 `bump()`；拖拽句柄保持挂载，整段位移都收到 | `response_resizer` / `on_drag_move` |
+| 最小高度 | **120 px** | `RESPONSE_MIN_H` |
+| 默认高度 | **300 px** | `RESPONSE_DEFAULT_H` |
+| 为地址栏和请求编辑器预留 | **190 px**（900 pt 窗口最高 710 px） | `RESPONSE_CHROME_H` |
+| 抓握条 | **64 × 5 px**，圆角 3 px；静止时主题色 45% 透明度，悬停/拖动实色 | `response_resizer` 的 grip |
+| 双击恢复默认 | 位移 < **3 px** 且两次点击间隔 < **350 ms** | `on_drag_end` |
+
+原版 Apifox 的精确最小/最大高度没有在本轮反编译（Electron 渲染 bundle 的
+分隔条组件未定位），表中的 120 / 300 / 190 是重建版的实现值，标为 estimated；
+但「拖动必须跟随鼠标整段位移」来自上面可直接复现的故障，不是估计。
+本轮 `mechanics.json` 共 **107** 条，107 条都有来源，其中 3 条标 estimated；
+`cargo test --lib` 166 项通过，`rebuild_check` 构建与截图通过（68% 相似，
+截图模式 2880×1694）。

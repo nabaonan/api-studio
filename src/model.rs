@@ -654,6 +654,12 @@ pub struct ApiDef {
     /// sent, the same way Apifox's Cookie tab works.
     #[serde(default)]
     pub cookies: Vec<KvRow>,
+    /// This interface's overrides for the project's 全局参数. Only a changed
+    /// name/value or enable flag is stored; the rest still uses the project
+    /// default, so editing the project row updates every interface that did
+    /// not override it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub common_params: Vec<CommonParamOverride>,
     #[serde(default = "default_body_mode")]
     pub body_mode: BodyMode,
     #[serde(default)]
@@ -750,6 +756,62 @@ impl ApiDef {
         }
     }
 
+    /// The interface's saved override for one project 全局参数, if any.
+    pub fn common_override(&self, location: &str, name: &str) -> Option<&CommonParamOverride> {
+        self.common_params
+            .iter()
+            .find(|row| row.location.eq_ignore_ascii_case(location) && row.name == name)
+    }
+
+    /// Write one field of an interface-level 全局参数 override. Only the
+    /// fields that differ from the project row are kept; clearing both drops
+    /// the row so the interface follows the project again.
+    pub fn set_common_override(
+        &mut self,
+        location: &str,
+        name: &str,
+        value: Option<String>,
+        enable: Option<bool>,
+    ) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(row) = self
+            .common_params
+            .iter_mut()
+            .find(|row| row.location.eq_ignore_ascii_case(location) && row.name == name)
+        {
+            if let Some(value) = value {
+                row.value = Some(value);
+            }
+            if let Some(enable) = enable {
+                row.enable = Some(enable);
+            }
+            if row.is_empty() {
+                self.common_params.retain(|row| {
+                    !(row.location.eq_ignore_ascii_case(location) && row.name == name)
+                });
+            }
+            return;
+        }
+        if value.is_none() && enable.is_none() {
+            return;
+        }
+        self.common_params.push(CommonParamOverride {
+            location: location.to_string(),
+            name: name.to_string(),
+            value,
+            enable,
+        });
+    }
+
+    /// Forget the interface's override so it follows the project row again.
+    pub fn clear_common_override(&mut self, location: &str, name: &str) {
+        self.common_params
+            .retain(|row| !(row.location.eq_ignore_ascii_case(location) && row.name == name));
+    }
+
     pub fn empty(id: Id, folder: Id, name: &str) -> Self {
         Self {
             id,
@@ -765,6 +827,7 @@ impl ApiDef {
             params: Vec::new(),
             headers: vec![KvRow::empty()],
             cookies: vec![KvRow::empty()],
+            common_params: Vec::new(),
             body_mode: BodyMode::None,
             body: String::new(),
             body_rows: Vec::new(),
@@ -1036,6 +1099,30 @@ impl GlobalParam {
 /// The places a global parameter can be attached to, matching the tabs the
 /// original shows in 全局参数.
 pub const GLOBAL_PARAM_KINDS: [&str; 4] = ["Header", "Cookie", "Query", "Body"];
+
+/// One interface's saved difference from a project 全局参数. The original
+/// stores a `commonParameters` list beside each interface and keeps only the
+/// fields that differ from the project row (`686593` module, save helper):
+/// a value only when it is not the project default, an enable flag only when
+/// the person flipped it. Missing fields fall back to the project row, which
+/// is what makes a later project edit reach every interface.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CommonParamOverride {
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub enable: Option<bool>,
+}
+
+impl CommonParamOverride {
+    pub fn is_empty(&self) -> bool {
+        self.value.is_none() && self.enable.is_none()
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Environment {

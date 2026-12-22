@@ -1272,11 +1272,7 @@ mod tests {
         let resp = reqwest::blocking::Client::new()
             .request(
                 reqwest::Method::from_bytes(generated.method.as_bytes()).unwrap(),
-                format!(
-                    "{base}/m2/{}/{}",
-                    ws.api_mock_id(&generated),
-                    generated.id
-                ),
+                format!("{base}/m2/{}/{}", ws.api_mock_id(&generated), generated.id),
             )
             .send()
             .unwrap();

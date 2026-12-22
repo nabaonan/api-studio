@@ -58,3 +58,37 @@ fn global_header_reaches_the_wire() {
     // If this assert fails the header was silently dropped by reqwest.
     assert!(raw.contains("platform-user"), "wire: {raw}");
 }
+
+#[test]
+fn interface_overrides_and_global_cookies_reach_the_wire() {
+    let (port, server) = capture_once();
+    let mut api = ApiDef::empty(1, 1, "override");
+    api.url = format!("http://127.0.0.1:{port}/override?keep=1");
+    api.method = "GET".to_string();
+    // One interface-level value override and one re-enabled project toggle.
+    api.set_common_override("Header", "X-Token", Some("interface-token".into()), None);
+    api.set_common_override("Header", "X-Optional", None, Some(true));
+    let mut optional = GlobalParam::new("Header", "X-Optional", "project-optional", "");
+    optional.enabled = false;
+    let globals = vec![
+        GlobalParam::new("Header", "X-Token", "project-token", ""),
+        optional,
+        GlobalParam::new("Query", "source", "rustapi", ""),
+        GlobalParam::new("Cookie", "session", "global-session", ""),
+    ];
+    let request = prepare_with(&api, None, &globals).unwrap();
+    let response = send_prepared(&request).expect("request should be sent");
+    assert_eq!(response.status, 200);
+    let raw = server.join().unwrap();
+    let lower = raw.to_ascii_lowercase();
+    assert!(lower.contains("x-token: interface-token"), "wire: {raw}");
+    assert!(
+        lower.contains("x-optional: project-optional"),
+        "wire: {raw}"
+    );
+    assert!(
+        lower.contains("cookie: session=global-session"),
+        "wire: {raw}"
+    );
+    assert!(raw.contains("source=rustapi"), "wire: {raw}");
+}
