@@ -109,6 +109,7 @@ stream)`，失败判断用 `fstat(…) >= 0` 跳过，对应 `tbnz w0,#0x1f`。�
 | 2026-12-19 | 再读 10 个函数 + 63 条指令；`native_xrefs_list` / `native_bytes_show` | 把 `fstat` 分支从 `== 0` 改成 `>= 0`（符号位测试）；补 `stdio_repair_for` 测试 |
 | 2026-12-21 | 再读 10 个函数；搜 setting/message/mock/status/port/response/apifox/environment/baseUrl/update/version | 仍只有两个真实函数体、0 条业务字符串；没有新原生规则，构建已按 §3.7 对应 |
 | 2026-12-21 | 本轮再次 `core_target_open`（同一 SHA-256 4fe2b060…54faa）并逐个 `native_function_pseudocode` 10 个地址；随后按 ASAR 头解包，`native_bytes_find` 复核 `HttpRequestBuilder.cjs`、zh-CN locale 与 92801/15460 | 原生层结论不变；据此修正 Body 全局参数只进 form 请求（§2.13.2），徽标改回原版“全”，补原版校验文案 |
+| 2026-12-24 | 本轮再次 `core_target_open`（同一 SHA-256 4fe2b060…54faa）；`native_functions_list` 仍 10 个函数，`native_strings_find` 搜 `name`/`setting`/`message`/`port`/`apifox` 全 0，`native_function_pseudocode` 对 10 个地址逐个调用并等齐；再按 ASAR 头解出 4 个渲染 bundle，逐字节复核 §1.4 的常量 | 原生层仍只有两个真实函数体；复核中发现导入接口名的回退被写成了 `summary → operationId → path`，原版是 `summary ?? "METHOD path"`（§2.18），已按字节地址改正并补测试 |
 
 ### 1.2 业务函数（渲染进程 bundle）
 
@@ -127,7 +128,7 @@ stream)`，失败判断用 `fstat(…) >= 0` 跳过，对应 `tbnz w0,#0x1f`。�
 
 | 作用 | 文件 | 模块号 | 函数/位置（字节偏移） |
 | --- | --- | --- | --- |
-| 状态颜色公式 | `dist/renderer/98772.7cf8225d.async.js` | 17951 | `f`（导出 `xj`）@ **115,752**；模块 @ 112,891 |
+| 状态颜色公式 | `dist/renderer/98772.7cf8225d.async.js` | 17951 | `f`（导出 `xj`）@ **115,749**；模块 @ 112,891 |
 | 状态短名表 | 同上 | 195331 | `s`（导出 `UE`）@ **110,612**；模块 @ 110,397 |
 | 文档返回响应卡片 | 同上 | 673976 | `eu` @ **45,103**，标签 `eh` @ **45,588** |
 | 示例取值与 summary | `dist/renderer/92801.9aa60961.async.js` | 364035 | `getExampleValueAndSummary` 方法 @ **47,001**；`processSingleResponse` 方法 @ **56,910** |
@@ -175,6 +176,39 @@ Node/Electron 的 JavaScript，不是原生 Mach-O，所以下面仍用“文件
    展开到示例对象上（`...u` / `...oasExtensions`），再由 `summary`、`description`、
    `value` 覆盖，所以扩展键不能盖掉这三个字段。
 
+### 1.4 2026-12-24：本轮原生复核与 ASAR 参考链
+
+本轮的顺序与结果：
+
+1. `core_target_open /Applications/Apifox.app/Contents/MacOS/Apifox`，仍为
+   69,200 字节、SHA-256 `4fe2b060…54faa`。
+2. `native_functions_list`：仍是 **10** 个函数（2 个真实函数体 + 7 个 12 字节
+   导入桩 + `__mh_execute_header`）。
+3. `native_strings_find`：`name`、`setting`、`message`、`port`、`apifox`
+   各 **0** 条；`native_strings_browse` 全文件仍只有 `ELECTRON_RUN_AS_NODE`
+   @ **0x1000007C4** 与 `/dev/null` @ **0x1000007D9**。原生层没有可用的
+   名称、设置或消息常量。
+4. `native_function_pseudocode`：对 **0x1000005A8 / 0x100000608 / 0x100000704 /
+   0x100000710 / 0x10000071C / 0x100000728 / 0x100000734 / 0x100000740 /
+   0x10000074C** 逐个调用并等齐；`0x100000000` 是头符号。结论与 §1.1 相同，
+   唯一可落地的原生规则仍是 stdio 保护（§3.7）。
+5. 按参考链 `entry → ElectronMain → Electron Framework → app.asar` 解包
+   `Contents/Resources/app.asar`（414 MB，JSON 头 10,384,889 字节，数据从
+   **10,384,908** 开始），取出 4 个渲染 bundle 按原始字节复核：
+
+| 文件 | 本轮复核的地址 | 读到的值 |
+| --- | --- | --- |
+| `dist/renderer/98772.7cf8225d.async.js` | `f` @ **115,749**（旧记 115,752 晚 3 字节） | `Number(e)`；2xx 绿 / 3xx 蓝 / 4xx 金 / `>=500` 红 / 其余蓝 |
+| 同上 | 短名表 @ **110,609**（MECHANICS 旧记 110,612 是 `s` 后第 3 字节） | 200 OK、201 Created、204 No Content、301 Moved Permanently、302 Found、304 Not Modified、400 Bad Request、401 Unauthorized、403 Forbidden、404 Not Found、405 Method Not Allowed、409 Conflict、422 Unprocessable Entity、429 Too Many Requests、500 Server Error、502 Bad Gateway、503 Service Unavailable |
+| 同上 | 导入接口命名 @ **105,722** | `name` = `summary`，缺失时用“方法 + 空格 + 路径”；`operationId` 字段 @ **105,869**，单独保存（§2.18） |
+| `dist/renderer/92801.9aa60961.async.js` | `getExampleValueAndSummary` @ **47,001**；`isNaN(Number(t))?200` @ **57,329**；`substring(0,100)` @ **57,573**；`handleResponses` @ **60,087**；`handleRequestBody` @ **53,652** | 与 §2.2、§2.10、§2.11 记录一致 |
+| `dist/renderer/79800.a2ab59eb.async.js` | `function d` @ **44,290**；`replace(/\{[^{}]+\}/g,"1")` @ **45,192**；`qs.stringify` + `&apifoxResponseId` @ **45,652** | 与 §2.6 记录一致 |
+| `dist/renderer/index.0bd97205c9f6a349.js` | `M=Number("4523")` @ **143,534**；idMode 的 `/m2/` 模板 @ **603,051** | 与 §2.6 记录一致 |
+
+这轮唯一需要改构建的偏差是接口命名：旧代码把 `operationId` 当作第二回退，
+原版没有这个分支，缺 `summary` 时直接用“方法 + 空格 + 路径”。§2.18 记录公式、
+地址与测试。
+
 ## 2. 真实数值与规则
 
 ### 2.1 状态颜色（`xj`，模块 17951）
@@ -191,7 +225,7 @@ Number(code) >= 200 && < 300 -> green
 
 注意最后一条是 `t >= 500`，**没有上限**：599、600、999 都是红色；只有 1xx
 和小于 200 的值落到最后的蓝色兜底。重建版原先写成 `500..=599`，6xx 会错误地
-变成蓝色，本轮按 `f` @ 115,752 的最后一个分支改为 `500..=u16::MAX`。
+变成蓝色，本轮按 `f` @ 115,749 的最后一个分支改为 `500..=u16::MAX`。
 
 `text` / `bg` / `border` 分别取对应色阶的 `-6` / `-1` / `-2`。从
 `dist/renderer/index.efe6d7b0.css` 的 `[data-theme=light]` 与 `[data-theme=dark]`
@@ -1029,6 +1063,27 @@ async createLocalRequestHistory(e){
   仍默认“错误详情”，这是上一轮按用户反馈保留的有意差异。
 - 错误详情页在分类、阶段旁边显示“错误码 ECONNREFUSED”等徽标，便于对照原版
   错误面板与文档。
+
+### 2.18 导入接口的显示名（`98772`，模块 673976 附近）
+
+OpenAPI 的每个 operation 被转换成内部接口对象时，原版在
+`dist/renderer/98772.7cf8225d.async.js` 字节 **105,722** 处写：
+
+- `name`：若 `summary` 是字符串（包括空串）就原样使用；否则回退到
+  「方法 + 空格 + 路径」（如 `GET /pets`），`method` 是 `get/post/put/...`
+  键，`path` 是 `paths` 的键（带前导 `/`，模板原样）。
+  这里用的是 `??`，所以：
+  - `summary` 是字符串（包括空串）→ 原样使用；
+  - `summary` 缺失或为 `null` → `"GET /pets"` 这种“方法 空格 路径”；
+- `operationId` 不参与命名，只作为接口对象自己的字段保存（同一对象的
+  `operationId:e.operationId` @ **105,869**）；
+- `description` 用 `e.description ?? ""`，`path`/`method` 直接取自键。
+
+重建版此前写成 `summary → operationId → path`，比原版多了一档回退：一个只有
+`operationId` 的 operation 会以 `listPets` 而不是 `GET /pets` 命名。现在按
+`summary` 是否存在（JSON 字符串）分支，缺失时拼“方法 + 空格 + 路径”，并有
+`importer::tests::openapi_operation_name_is_summary_else_method_and_path`
+覆盖三种情况（有 summary、只有 operationId、summary 为空串）。
 
 ## 3. 重建版据此做的改动
 

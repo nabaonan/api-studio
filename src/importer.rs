@@ -439,12 +439,16 @@ fn import_openapi(root: &Value) -> Result<ImportOutcome, String> {
             }
             let tag = operation_folder(op);
             let folder = outcome.folder_index(&tag);
-            let name = op
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .or_else(|| op.get("operationId").and_then(|v| v.as_str()))
-                .unwrap_or(path)
-                .to_string();
+            // The original names an imported operation
+            // `summary ?? "<METHOD> <path>"` (98772.7cf8225d.async.js,
+            // byte 105,722: `name:e.summary??`${a.toUpperCase()} ${r}``;
+            // `operationId` sits at byte 105,869 and is only stored).
+            // `operationId` is stored beside the name, never used as the
+            // name; the earlier rebuild invented that fallback.
+            let name = match op.get("summary") {
+                Some(Value::String(summary)) => summary.clone(),
+                _ => format!("{} {}", method.to_ascii_uppercase(), path),
+            };
             let mut api = ApiDef::empty(0, folder, &name);
             api.method = method.to_ascii_uppercase();
             // The original keeps the server in the environment's 前置 URL and
@@ -2426,6 +2430,40 @@ mod tests {
         assert_eq!(utf16_prefix(&"😀".repeat(60), 100).chars().count(), 50);
         assert_eq!(utf16_prefix("abc", 2), "ab");
         assert_eq!(utf16_prefix("abc", 0), "");
+    }
+
+    #[test]
+    fn openapi_operation_name_is_summary_else_method_and_path() {
+        // 98772.7cf8225d.async.js byte 105,722:
+        // `name: e.summary ?? `${method.toUpperCase()} ${path}``.
+        // operationId is not a name fallback.
+        let doc = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Names" },
+  "paths": {
+    "/pets": {
+      "get": {
+        "operationId": "listPets",
+        "responses": { "200": { "description": "ok" } }
+      }
+    },
+    "/users": {
+      "post": {
+        "summary": "Create user",
+        "responses": { "200": { "description": "ok" } }
+      }
+    },
+    "/empty": {
+      "delete": {
+        "summary": "",
+        "responses": { "200": { "description": "ok" } }
+      }
+    }
+  }
+}"##;
+        let out = import_text(doc).unwrap();
+        let names: Vec<&str> = out.apis.iter().map(|api| api.name.as_str()).collect();
+        assert_eq!(names, vec!["GET /pets", "Create user", ""]);
     }
 
     #[test]

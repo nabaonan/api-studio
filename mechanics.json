@@ -5,7 +5,7 @@
       "name": "status colour classes",
       "group": "docs",
       "value": "2xx green, 3xx blue, 4xx gold, >=500 red (no upper bound, so 6xx is red too), other blue",
-      "source": "dist/renderer/98772.7cf8225d.async.js module 17951 function f (xj) at byte 115752 (last arm is >= 500)"
+      "source": "dist/renderer/98772.7cf8225d.async.js module 17951 function f (xj) at byte 115749 (last arm is >= 500)"
     },
     {
       "name": "2xx status colour",
@@ -106,6 +106,12 @@
       "group": "import",
       "value": "every key except x-apifox-additional-responses is imported; numeric keys keep their code and non-numeric keys (default, 2XX) become 200, then rows sort by code",
       "source": "dist/renderer/92801.9aa60961.async.js module 364035 handleResponses at byte 60087, processSingleResponse at byte 56898, isNaN(Number(t))?200:Number(t) at byte 57329"
+    },
+    {
+      "name": "imported interface name",
+      "group": "import",
+      "value": "summary when the operation has a string summary (even empty); otherwise \"<METHOD> <path>\"; operationId is stored but never used as the name",
+      "source": "dist/renderer/98772.7cf8225d.async.js byte 105722: name:e.summary??`${a.toUpperCase()} ${r}`; operationId:e.operationId at byte 105869"
     },
     {
       "name": "response example display name",

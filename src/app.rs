@@ -11838,7 +11838,7 @@ fn status_tone_prefix(status: u16) -> &'static str {
         400..=499 => "status-warning",
         // The original tests `t >= 500` with no upper bound, so 6xx and any
         // larger numeric code are red too (module 17951 function `f` at byte
-        // 115,752: the last arm is the `>= 500` red, then the blue fallback).
+        // 115,749: the last arm is the `>= 500` red, then the blue fallback).
         500..=u16::MAX => "status-danger",
         // 1xx and 0 are blue in the original (no branch matches).
         _ => "status-info",
@@ -26144,7 +26144,7 @@ mod tests {
     #[test]
     fn status_tone_keeps_five_hundred_and_up_red() {
         // The original's last numeric arm is `t >= 500` with no upper bound
-        // (module 17951 function `f` at byte 115,752), so 6xx is red as well.
+        // (module 17951 function `f` at byte 115,749), so 6xx is red as well.
         assert_eq!(status_tone_prefix(200), "status-success");
         assert_eq!(status_tone_prefix(302), "status-info");
         assert_eq!(status_tone_prefix(404), "status-warning");
