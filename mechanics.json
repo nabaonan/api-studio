@@ -821,6 +821,36 @@
       "group": "history",
       "value": "ECONNREFUSED / ENOTFOUND / ETIMEDOUT / ELANREFUSED；其它重建版分类留空，不伪造原版的 APP_BIZ_UNKNOWN_ERROR",
       "source": "module 99488 @ asar 102,362,839 (enum values @ 102,362,907-102,363,470): connectPortFailed=ECONNREFUSED, resolveHostFailed=ENOTFOUND, connectIpFailed=ETIMEDOUT, connectLanFailed=ELANREFUSED"
+    },
+    {
+      "name": "响应摘要条的大小单位",
+      "group": "response",
+      "value": "0 -> \"0\"; >=1048576 -> (n/1048576).toFixed(2)+\" M\"; >=1024 -> (n/1024).toFixed(2)+\" K\"; else \"{n} B\" (space before unit)",
+      "source": "dist/renderer/56760.806e386f.async.js module 48791 at 8,347; o=\"0\" @ 8,616; M @ 8,693; K @ 8,754; labels @ 9,076/9,284"
+    },
+    {
+      "name": "响应摘要条的耗时单位",
+      "group": "response",
+      "value": "0 -> \"\"; >1000 -> (ms/1000).toFixed(2)+\" s\"; else \"{ms} ms\" (strict >, so 1000 ms stays \"1000 ms\")",
+      "source": "dist/renderer/56760.806e386f.async.js module 48791: s.responseTime>1e3 @ 8,825; toFixed(2)} s @ 8,870"
+    },
+    {
+      "name": "响应体查看器的大小单位",
+      "group": "response",
+      "value": "t=max(n,0); >=1048576 -> toFixed(2)+\"MB\"; >=1024 -> toFixed(2)+\"KB\"; else \"{t}B\" (no space)",
+      "source": "dist/renderer/33800.12b6aa79.async.js module 398340 at 14,579; en @ 25,843; t>=1048576 @ 25,871; ${t}B @ 25,947"
+    },
+    {
+      "name": "响应体超过 50 MiB 不显示",
+      "group": "response",
+      "value": "responseSize > 0x3200000 (52,428,800 bytes = 50 MiB) -> do not render the body; show locale response.responseSizeThreshold \"返回响应超过 50MB 不显示\"; strict > so exactly 50 MiB is shown",
+      "source": "module 558654 at 30,936 exports Y; v=0x3200000 @ 33,345; compare (E.responseSize||0)>A.Y @ 26,177; key @ 22,874"
+    },
+    {
+      "name": "测试报告摘要条的单位（不采用）",
+      "group": "response",
+      "value": "0B / 1.23M / 1.23K / 1.23s / 123ms, no space before unit; used only by the api-test report",
+      "source": "dist/renderer/58688.b772290c.async.js module 433758 at 6,827: size @ 16,115, time @ 16,245"
     }
   ]
 }

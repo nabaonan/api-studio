@@ -141,6 +141,10 @@ stream)`，失败判断用 `fstat(…) >= 0` 跳过，对应 `tbnz w0,#0x1f`。�
 | Mock 地址拼接 | 同上 | 502594 | 模块 @ **44,035**；`function d`（导出 `M`）@ **44,290** |
 | 常量（apifox / 4523） | `dist/renderer/index.0bd97205c9f6a349.js` | 169508 | `A="apifox"` @ **143,278**，`M=Number("4523")` @ **143,534** |
 | Mock 两个 base（m1 / m2） | 同上 | 169508 | `S` @ **602,982**（pathMode `…/m1/{projectId}-{version}-{service}`；idMode 字面量 @ **603,051**）；`T` @ **603,111**（自托管，idMode 字面量 @ **603,160**） |
+| 响应摘要条（耗时/大小） | `dist/renderer/56760.806e386f.async.js` | 48791 | 模块 @ **8,347**；大小 @ **8,616**；`M` @ **8,693**；`K` @ **8,754**；耗时 @ **8,825**；`s` @ **8,870** |
+| 响应体查看器的大小单位 | `dist/renderer/33800.12b6aa79.async.js` | 398340 | 模块 @ **14,579**；`en` @ **25,843**；`>=1048576` @ **25,871**；`${t}B` @ **25,947** |
+| 50 MiB 显示上限 | 同上 + 模块 558654 | 558654 | 模块 @ **30,936**；`v=0x3200000` @ **33,345**；比较 @ **26,177**；文案 key @ **22,874** |
+| 测试报告摘要条（不采用） | `dist/renderer/58688.b772290c.async.js` | 433758 | 模块 @ **6,827**；大小 @ **16,115**；耗时 @ **16,245** |
 | 状态标签样式 | `dist/renderer/async_panel_specs.4b8ee90a.css` | — | `.responseTabs` @ 19,905 起 |
 | 示例 Tabs 组件 | `dist/renderer/75562.4355bffa.async.js` | 443734 | `D` @ **62,064**；`F="responseExamples-NkMHc5"` @ 61,985；`tabBarGutter:2` @ 62,908；`actions-wrap` @ 63,492 |
 | 示例弹框（旧版表单） | 同上 | 443734 | `R` @ **60,648**；`size:"720"` @ 60,809；`onFinish` 4 空格 @ 60,991；自动生成 4 空格 @ 60,370 |
@@ -1085,6 +1089,73 @@ OpenAPI 的每个 operation 被转换成内部接口对象时，原版在
 `importer::tests::openapi_operation_name_is_summary_else_method_and_path`
 覆盖三种情况（有 summary、只有 operationId、summary 为空串）。
 
+### 2.19 调试页响应摘要的耗时/大小与 50 MB 上限
+
+原版调试页的“响应”摘要条把耗时和大小写成 `耗时 123 ms`、`大小 1.23 K`
+（标签 `apiTestCase.report.timeConsume` / `TabSizeMap`，数值用绿色
+`text-green-6`）。它是 `dist/renderer/56760.806e386f.async.js` 里的独立组件：
+
+| 位置 | 字节偏移 |
+| --- | --- |
+| 模块 **48791** 起点 | **8,347** |
+| 尺寸默认值 `o="0"` | **8,616** |
+| `s.responseSize>=1048576?…toFixed(2)} M` | **8,693** |
+| `…/1024).toFixed(2)} K` | **8,754** |
+| `s.responseTime>1e3?…` | **8,825** |
+| `…/1e3).toFixed(2)} s` | **8,870** |
+| 标签 `apiTestCase.report.timeConsume`（耗时） | **9,076** |
+| 标签 `apiTestCase.report.TabSizeMap`（大小） | **9,284** |
+
+真实公式（`responseSize` 记为 `n`，`responseTime` 记为 `t`）：
+
+- 大小：`n` 为 0 或缺失 → 字符串 **`0`**（不是 `0 B`）；
+  `n >= 1048576` → `(n/1048576).toFixed(2) + " M"`；
+  `n >= 1024` → `(n/1024).toFixed(2) + " K"`；否则 `n + " B"`。
+  单位前**有一个空格**，阈值是 `>=`。
+- 耗时：`t` 为 0 或缺失 → **空串**（原版只显示“耗时”标签、冒号后留白）；
+  `t > 1000` → `(t/1000).toFixed(2) + " s"`；否则 `t + " ms"`。
+  判断是严格的 `>1e3`，所以 **1000 ms 仍显示 `1000 ms`**，1001 ms 起显示
+  `1.00 s`。
+
+同一 .js 文件里还有响应体查看器的另一套单位（模块 **398340** @ **14,579**，
+函数 `en` @ **25,843**）：
+
+- `t = n > 0 ? n : 0`；`t >= 1048576` → `(t/1048576).toFixed(2) + "MB"`；
+  `t >= 1024` → `(t/1024).toFixed(2) + "KB"`；否则 `t + "B"`。
+  也就是 **`512B` / `1.23KB` / `1.23MB`，单位前没有空格**。
+- 这是响应体工具栏（“响应大小”阈值提示、另存为文件）用的格式，与摘要条的
+  `1.23 K` 故意不同，重建版按所在位置分别使用。
+
+**50 MB 上限**：响应体查看器用常量模块 **558654**（同文件 @ **30,936**）
+导出的 `Y`，`v=0x3200000` @ **33,345**：
+
+```js
+let v = 0x3200000;              // 52,428,800 = 50 MiB
+O = isDesktop && (response.responseSize || 0) > A.Y && !buffer;
+```
+
+比较点是 `33800.12b6aa79.async.js` 字节 **26,177** 的
+`(E.responseSize||0)>A.Y`；为真时不渲染响应体，显示 locale
+`response.responseSizeThreshold`：**“返回响应超过 50MB 不显示”**
+（同文件字节 **22,874** 引用该 key；`locale.zh-CN.afbdd220bc0b489d.js`
+字节 **434,102** 的文案是“返回响应超过 50MB 不显示”，`locale.en-US…js`
+同样有这条）。注意 `0x3200000` 是 **50 MiB**，
+且判断是严格 `>`，所以正好 50 MiB 仍会显示。
+
+**测试报告里的第三种写法**（只用于接口测试报告，不要混用）：
+`dist/renderer/58688.b772290c.async.js` 模块 **433758** @ **6,827**，
+大小公式 @ **16,115**、耗时 @ **16,245**：`0B` / `1.23M` / `1.23K` /
+`1.23s` / `123ms`，单位前也没有空格。
+
+**重建版此前的问题**：响应摘要写成 `123 ms · 1.2 KB`（空格 + 一位小数、
+`KB/MB` 两位字母），没有 50 MB 规则；而且发送时只读 **4 MiB**
+（`resp.take(4*1024*1024)`），超过 **1.5 MB** 的正文被截断并加提示，一份
+3 MB 的 JSON 在原版能完整显示、在重建版却被截掉——这是真实偏差。
+
+本轮据此把重建版改成：摘要条用 `耗时 123 ms · 大小 1.23 K`（0 时省略耗时、
+大小显示 `0`），正文读取上限提到 **52,428,800 字节**，超过时不显示正文并显示
+原版文案“返回响应超过 50MB 不显示”，见 §3.14。
+
 ## 3. 重建版据此做的改动
 
 ### 3.1 颜色令牌（`theme.json`）
@@ -1496,7 +1567,62 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 「请求参数」；失败记录的 `RequestError.code` 按模块 99488 的枚举只映射四类，
 错误详情显示“错误码 …”，头部时间改为“运行于 …”。
 
+### 3.14 响应摘要的计时/大小与 50 MiB 规则（本轮）
+
+按 §2.19 落地：
+
+- `src/http.rs` 新增 `RESPONSE_MAX_BYTES = 0x3200_000`（**52,428,800**，
+  50 MiB）、`response_is_oversize(declared, read)`、以及三个纯函数：
+  `format_response_size`（摘要条：`0` / `512 B` / `1.23 K` / `1.23 M`）、
+  `format_response_time`（`""` / `123 ms` / `1.23 s`，严格 `>1000`）、
+  `format_body_size`（查看器：`512B` / `1.23KB` / `1.23MB`）。
+  四个单元测试把阈值、小数位和单位前的空格钉住。
+- 读取响应不再 `take(4 MiB)`、也不再在 1.5 MB 处截断：先看
+  `Content-Length`，声明值超过 50 MiB 就不读正文；没有声明值或未超限时最多读
+  `50 MiB + 1` 字节，读出超过 50 MiB 同样判为超限。这样一份 3 MB 的 JSON
+  会完整显示，一份 60 MB 的响应和原版一样不渲染正文。
+- `ResponseData` 新增 `#[serde(default)] oversize: bool`：超限时正文留空、
+  `size` 记声明值（没有就记实际读到的字节），调试页和请求历史都显示
+  “返回响应超过 50MB 不显示”，仍然保留状态码、响应头、耗时与大小。
+- `src/app.rs` 删掉本地 `bytes()`，摘要文字改为
+  `response_meta_text()`（`耗时 123 ms · 大小 1.23 K`，耗时为 0 时只写
+  “大小 …”）；请求历史列表行写 `方法 · 大小 1.23 K`，大小优先取记录里
+  保存的响应快照（旧记录两处数值不一致时以详情页为准）。
+- 更新器下载的 `human_size()` 保持原样：那是下载进度条，不是响应摘要，
+  没有跟着改成响应单位。
+
 ## 4. 验证
+
+- 本轮（响应摘要的耗时/大小与 50 MB 上限）反编译复核：`core_target_open`
+  重开 SHA-256 **4fe2b060…54faa** 的
+  `/Applications/Apifox.app/Contents/MacOS/Apifox`（**69,200** 字节），
+  `native_functions_list` 仍为 **10** 个函数；`native_function_pseudocode`
+  逐个读完 **10** 个地址：`entry` @ **0x1000005A8**（`sub_100000608`
+  @ 0x1000005BC，`IsRunAsNodeEnabled` 后读 `getenv("ELECTRON_RUN_AS_NODE")`，
+  空指针或空串走 `ElectronMain` @ **0x10000071C**，否则
+  `ElectronInitializeICUandStartNode` @ **0x100000704**）与
+  `sub_100000608` @ **0x100000608**（fstat 0/1/2，负值且 errno 9 时
+  `freopen("/dev/null", "r"/"w")`）有真实函数体，其余 7 个是 12 字节导入桩。
+  `native_strings_find` 对
+  `setting|message|name|port|status|mock|response|apifox` **0 条**，
+  `native_strings_browse` 全文件仍只有 `ELECTRON_RUN_AS_NODE` @
+  **0x1000007C4** 与 `/dev/null` @ **0x1000007D9**，原生层没有响应摘要逻辑。
+- 顺引用到渲染进程：`56760.806e386f.async.js` 模块 **48791** @ **8,347**
+  的摘要条（大小 @ **8,616**，`M` 分支 @ **8,693**，`K` 分支 @ **8,754**，
+  耗时 @ **8,825**，`s` 分支 @ **8,870**，耗时/大小标签 @ **9,076 / 9,284**）；
+  `33800.12b6aa79.async.js` 模块 **398340** @ **14,579** 的 `en` @ **25,843**
+  （`512B/1.23KB/1.23MB`），50 MB 比较 @ **26,177**，常量模块 **558654**
+  @ **30,936** 的 `v=0x3200000` @ **33,345**；文案
+  `response.responseSizeThreshold` @ **22,874**。三者与 locale 的
+  “返回响应超过 50MB 不显示”互相印证。测试报告用的第三种写法在
+  `58688.b772290c.async.js` 模块 **433758** @ **6,827**（@ **16,115 / 16,245**），
+  已记录但不在重建版使用。
+- 本轮改动后 `cargo fmt`、`cargo build` 通过；`cargo test --lib` **195** 项
+  全过（新增 `http::tests::response_bar_sizes_match_the_original`、
+  `response_bar_times_match_the_original`、`body_size_uses_the_viewer_units`、
+  `responses_over_50_mib_are_refused`）。
+- 未做：没有真的发一个 50 MB 响应（会拖慢测试），上限靠
+  `response_is_oversize` 的纯函数测试与 `Content-Length` 分支覆盖。
 
 - 本轮（请求历史详情页）反编译复核：`core_target_open` 重开 SHA-256
   **4fe2b060…54faa** 的 `/Applications/Apifox.app/Contents/MacOS/Apifox`

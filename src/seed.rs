@@ -28,6 +28,7 @@ fn resp(status: u16, text: &str, body: serde_json::Value, time_ms: u64) -> Respo
         time_ms,
         content_type: "application/json; charset=utf-8".to_string(),
         url: String::new(),
+        oversize: false,
     }
 }
 
@@ -710,6 +711,7 @@ pub fn demo_workspace() -> Workspace {
         size: 74,
         content_type: "application/json".to_string(),
         url: String::new(),
+        oversize: false,
     };
     let posts_step = step(&ws, posts_id, posts_response, &[]);
     let mut order_step = step(&ws, order_id, failure_response, &[]);

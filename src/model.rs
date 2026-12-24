@@ -275,6 +275,12 @@ pub struct ResponseData {
     pub content_type: String,
     #[serde(default)]
     pub url: String,
+    /// The original refuses to show a response larger than 50 MiB
+    /// (`0x3200000`, module 558654 export `Y`). The body is then left
+    /// empty and this flag makes the viewer say so instead of looking
+    /// like an empty response.
+    #[serde(default)]
+    pub oversize: bool,
 }
 
 impl ResponseData {

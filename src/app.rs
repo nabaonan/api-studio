@@ -13682,11 +13682,7 @@ fn case_editor(ctx: Ctx, api_id: Id, case: &ApiCase) -> View {
                                 ui::tok("destructive")
                             },
                         ))
-                        .child(ui::hint(format!(
-                            "{} ms · {}",
-                            response.time_ms,
-                            bytes(response.size)
-                        )))
+                        .child(ui::hint(response_meta_text(response)))
                         .child(view().flex_1())
                         .when(response.is_json(), |v| {
                             v.child(ui::badge("JSON", ui::tok("info")))
@@ -14959,7 +14955,7 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
                         .child(
                             text(match &response {
                                 _ if in_flight => "正在等待响应…".to_string(),
-                                Some(resp) => format!("{} ms · {}", resp.time_ms, bytes(resp.size)),
+                                Some(resp) => response_meta_text(resp),
                                 None => "点击发送运行这个请求".to_string(),
                             })
                             .text_size(px(ui::font(10.5)))
@@ -15484,6 +15480,7 @@ fn response_body(
     let content = match current {
         ResponseTab::Body => {
             let body_view: AnyElement = match &response {
+                Some(resp) if resp.oversize => oversize_body_view(resp),
                 Some(resp) if resp.is_json() => json_view(&resp.body).into_element(),
                 Some(resp) => text(pretty_body(&resp.body))
                     .text_size(px(ui::font(12.0)))
@@ -16109,7 +16106,11 @@ fn render_history(ctx: Ctx) -> AnyElement {
                     .text_color(ui::muted()),
             )
             .child(view().flex_1())
-            .child(ui::hint(format!("{} {}", entry.method, bytes(entry.size))));
+            .child(ui::hint(format!(
+                "{} · 大小 {}",
+                entry.method,
+                crate::http::format_response_size(history_display_size(&entry))
+            )));
         header = header.child(meta);
     }
 
@@ -16420,6 +16421,27 @@ fn history_body_view(sent: Option<&SentRequest>) -> AnyElement {
         .into_element()
 }
 
+/// The original refuses to render a response body over 50 MiB: module
+/// 398340 passes `responseSize > Y` (Y = 0x3200000) down the "too large"
+/// branch, whose text is the locale string `response.responseSizeThreshold`
+/// — "返回响应超过 50MB 不显示".
+fn oversize_body_view(response: &ResponseData) -> AnyElement {
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(ui::badge("响应体未显示", ui::tok("warning")))
+        .child(
+            text("返回响应超过 50MB 不显示")
+                .text_size(px(ui::font(12.0)))
+                .text_color(ui::ink()),
+        )
+        .child(ui::hint(format!(
+            "响应大小 {}。响应头、状态码与耗时仍然可以查看。",
+            crate::http::format_body_size(response.size)
+        )))
+        .into_element()
+}
+
 fn history_response_view(response: &ResponseData) -> AnyElement {
     let mut list = view().flex_col().gap(px(8.0));
     list = list
@@ -16437,9 +16459,8 @@ fn history_response_view(response: &ResponseData) -> AnyElement {
                     },
                 ))
                 .child(ui::hint(format!(
-                    "{} ms · {} · {}",
-                    response.time_ms,
-                    bytes(response.size),
+                    "{} · {}",
+                    response_meta_text(response),
                     response.content_type
                 ))),
         )
@@ -16470,7 +16491,9 @@ fn history_response_view(response: &ResponseData) -> AnyElement {
     }
     list = list
         .child(ui::caption("响应体"))
-        .child(if response.is_json() {
+        .child(if response.oversize {
+            oversize_body_view(response)
+        } else if response.is_json() {
             json_view(&response.body).into_element()
         } else {
             text(pretty_body(&response.body))
@@ -25133,13 +25156,22 @@ fn pretty_body(body: &str) -> String {
     }
 }
 
-fn bytes(size: u64) -> String {
-    if size > 1024 * 1024 {
-        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
-    } else if size > 1024 {
-        format!("{:.1} KB", size as f64 / 1024.0)
+/// Older saved rows kept the response size only on the snapshot; prefer it so
+/// the list and the detail page agree.
+fn history_display_size(entry: &HistoryEntry) -> u64 {
+    entry.response.as_ref().map_or(entry.size, |resp| resp.size)
+}
+
+/// "耗时 123 ms · 大小 1.23 K", the response summary bar's wording.
+/// The original's bar (module 48791) leaves the duration blank when it is
+/// unknown and writes the size as `0` / `512 B` / `1.23 K` / `1.23 M`.
+fn response_meta_text(response: &ResponseData) -> String {
+    let time = crate::http::format_response_time(response.time_ms);
+    let size = crate::http::format_response_size(response.size);
+    if time.is_empty() {
+        format!("大小 {size}")
     } else {
-        format!("{size} B")
+        format!("耗时 {time} · 大小 {size}")
     }
 }
 

@@ -6,13 +6,66 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use reqwest::blocking::{Client, RequestBuilder};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::Method;
 
 use crate::model::{
     ApiDef, AuthAddTo, AuthKind, BodyMode, Environment, GlobalParam, KvRow, RequestError,
     ResponseData, SentParam, SentRequest,
 };
+
+/// The response viewer refuses anything larger than this. The original's
+/// module 558654 exports it as `Y` (`v=0x3200000`, byte 33,345) and the
+/// viewer compares `(responseSize||0) > A.Y` (`33800.12b6aa79.async.js`
+/// byte 26,177). The locale text `response.responseSizeThreshold` says
+/// "返回响应超过 50MB 不显示".
+pub const RESPONSE_MAX_BYTES: u64 = 0x3200_000;
+
+/// Byte size in the response summary bar's units (module 48791 in
+/// `56760.806e386f.async.js`): `0`, `512 B`, `1.23 K`, `1.23 M`.
+pub fn format_response_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} M", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.2} K", bytes as f64 / 1024.0)
+    } else if bytes == 0 {
+        "0".to_string()
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Duration in the response summary bar's format (module 48791): blank
+/// when unknown, `123 ms` up to 1000 ms, `1.23 s` above it. The original
+/// tests `>1e3`, so exactly 1000 ms still prints as milliseconds.
+pub fn format_response_time(ms: u64) -> String {
+    if ms == 0 {
+        String::new()
+    } else if ms > 1000 {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// A response is refused for display exactly when its declared or read size
+/// is over 50 MiB. The original compares `responseSize > 0x3200000` with a
+/// strict `>`, so a response of exactly 50 MiB is still shown.
+pub fn response_is_oversize(declared: Option<u64>, read: u64) -> bool {
+    declared.is_some_and(|n| n > RESPONSE_MAX_BYTES) || read > RESPONSE_MAX_BYTES
+}
+
+/// Byte size in the response body viewer's units (module 398340, `en` at
+/// byte 25,843): `0B`, `512B`, `1.23KB`, `1.23MB`.
+pub fn format_body_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2}MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.2}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes}B")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum RequestBody {
@@ -981,28 +1034,39 @@ pub fn send_prepared_detailed(req: &PreparedRequest) -> Result<ResponseData, Req
         .unwrap_or("")
         .to_string();
 
-    let mut reader = resp.take(4 * 1024 * 1024);
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).map_err(|e| RequestError {
-        kind: "读取响应失败".to_string(),
-        code: String::new(),
-        message: e.to_string(),
-        detail: format!("读取响应失败：{e}"),
-        hint: "响应已经开始返回，但读取中途断开。检查网络稳定性、服务端是否提前关闭连接，或调大超时时间后重试。"
-            .to_string(),
-        phase: "读取响应".to_string(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })?;
-    let size = bytes.len() as u64;
-    let mut body = String::from_utf8_lossy(&bytes).to_string();
-    if body.len() > 1_500_000 {
-        let mut cut = 1_500_000;
-        while cut > 0 && !body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        body.truncate(cut);
-        body.push_str("\n\n… 响应体过大，已截断显示（完整大小见响应摘要）");
+    let declared_size = resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    // The original shows the body up to 50 MiB and refuses anything larger.
+    // A declared size over the limit is enough to decide; otherwise read at
+    // most one byte past the limit so a chunked response is still detected.
+    let mut body_bytes = Vec::new();
+    if declared_size.is_none_or(|n| n <= RESPONSE_MAX_BYTES) {
+        resp.take(RESPONSE_MAX_BYTES + 1).read_to_end(&mut body_bytes).map_err(|e| RequestError {
+            kind: "读取响应失败".to_string(),
+            code: String::new(),
+            message: e.to_string(),
+            detail: format!("读取响应失败：{e}"),
+            hint: "响应已经开始返回，但读取中途断开。检查网络稳定性、服务端是否提前关闭连接，或调大超时时间后重试。"
+                .to_string(),
+            phase: "读取响应".to_string(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })?;
     }
+    let read_size = body_bytes.len() as u64;
+    let oversize = response_is_oversize(declared_size, read_size);
+    let size = if oversize {
+        declared_size.unwrap_or(read_size)
+    } else {
+        read_size
+    };
+    let body = if oversize {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&body_bytes).to_string()
+    };
 
     Ok(ResponseData {
         status: status.as_u16(),
@@ -1013,6 +1077,7 @@ pub fn send_prepared_detailed(req: &PreparedRequest) -> Result<ResponseData, Req
         size,
         content_type,
         url: req.url.clone(),
+        oversize,
     })
 }
 
@@ -1403,6 +1468,50 @@ mod tests {
     use crate::model::{ApiDef, AssertKind, Assertion, Auth, AuthKind, Environment, KvRow};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn response_bar_sizes_match_the_original() {
+        // Module 48791 in 56760.806e386f.async.js: "0" / "512 B" / "1.23 K" / "1.23 M".
+        assert_eq!(format_response_size(0), "0");
+        assert_eq!(format_response_size(1), "1 B");
+        assert_eq!(format_response_size(512), "512 B");
+        assert_eq!(format_response_size(1023), "1023 B");
+        assert_eq!(format_response_size(1024), "1.00 K");
+        assert_eq!(format_response_size(1536), "1.50 K");
+        assert_eq!(format_response_size(1024 * 1024 - 1), "1024.00 K");
+        assert_eq!(format_response_size(1024 * 1024), "1.00 M");
+        assert_eq!(format_response_size(3 * 1024 * 1024 / 2), "1.50 M");
+    }
+
+    #[test]
+    fn response_bar_times_match_the_original() {
+        // Module 48791: blank when unknown, "N ms" up to 1000, "X.XX s" above.
+        assert_eq!(format_response_time(0), "");
+        assert_eq!(format_response_time(1), "1 ms");
+        assert_eq!(format_response_time(999), "999 ms");
+        assert_eq!(format_response_time(1000), "1000 ms");
+        assert_eq!(format_response_time(1001), "1.00 s");
+        assert_eq!(format_response_time(2345), "2.35 s");
+    }
+
+    #[test]
+    fn body_size_uses_the_viewer_units() {
+        // Module 398340 `en`: "512B" / "1.23KB" / "1.23MB", no space.
+        assert_eq!(format_body_size(0), "0B");
+        assert_eq!(format_body_size(512), "512B");
+        assert_eq!(format_body_size(1536), "1.50KB");
+        assert_eq!(format_body_size(3 * 1024 * 1024 / 2), "1.50MB");
+    }
+
+    #[test]
+    fn responses_over_50_mib_are_refused() {
+        // v = 0x3200000 = 52,428,800 = 50 MiB; the comparison is strict.
+        assert_eq!(RESPONSE_MAX_BYTES, 52_428_800);
+        assert!(!response_is_oversize(None, RESPONSE_MAX_BYTES));
+        assert!(response_is_oversize(None, RESPONSE_MAX_BYTES + 1));
+        assert!(!response_is_oversize(Some(RESPONSE_MAX_BYTES), 0));
+        assert!(response_is_oversize(Some(RESPONSE_MAX_BYTES + 1), 0));
+    }
 
     fn env() -> Environment {
         Environment {
