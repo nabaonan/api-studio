@@ -619,15 +619,61 @@ fn fields_from_value(value: &serde_json::Value, depth: usize) -> Vec<ResponseFie
         .collect()
 }
 
-/// A snapshot of one outgoing request, ready to display in the 请求 tab.
-/// Kept in memory only, and rebuilt for every send.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// A snapshot of one outgoing request, ready to display in the 请求 tab and
+/// in 请求历史. Kept in memory only for the interface, and stored with each
+/// history row.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SentRequest {
+    #[serde(default)]
     pub method: String,
+    #[serde(default)]
     pub url: String,
+    #[serde(default)]
     pub headers: Vec<(String, String)>,
     /// The body as text, or a short description for form / file bodies.
+    #[serde(default)]
     pub body: String,
+    /// Path and query parameters after variable substitution. Query rows come
+    /// from the final address, so they also include 全局参数 and auth values.
+    #[serde(default)]
+    pub params: Vec<SentParam>,
+    /// The Cookie rows packed into the outgoing Cookie header.
+    #[serde(default)]
+    pub cookies: Vec<(String, String)>,
+    /// The interface's body type at send time (JSON, form-data, …).
+    #[serde(default)]
+    pub body_mode: String,
+    /// The environment whose variables were substituted, if any.
+    #[serde(default)]
+    pub env: String,
+    /// The address as edited on the interface, before the environment's
+    /// 前置 URL was joined, so history distinguishes the definition from the
+    /// final target.
+    #[serde(default)]
+    pub base_url: String,
+}
+
+/// One parameter of a request as it actually went out: a path placeholder
+/// filled with its value, or a query entry from the final address.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SentParam {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    /// `path` or `query`.
+    #[serde(default)]
+    pub location: String,
+}
+
+impl SentParam {
+    pub fn location_label(&self) -> &'static str {
+        match self.location.as_str() {
+            "path" => "Path",
+            "query" => "Query",
+            _ => "参数",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -714,6 +760,11 @@ pub struct ApiDef {
     /// The last send's failure, shown in the response pane.
     #[serde(default)]
     pub last_error: Option<String>,
+    /// The same failure in detail (kind, root cause, hint). Kept out of the
+    /// saved workspace for the same reason as `last_sent`: it describes one
+    /// send and may contain addresses or tokens.
+    #[serde(skip)]
+    pub last_failure: Option<RequestError>,
     /// A short transcript kept beside a WebSocket interface.
     #[serde(default)]
     pub ws_messages: Vec<WsMessage>,
@@ -848,6 +899,7 @@ impl ApiDef {
             last_response: None,
             last_sent: None,
             last_error: None,
+            last_failure: None,
             ws_messages: Vec::new(),
         }
     }
@@ -1402,6 +1454,30 @@ impl RunReport {
     }
 }
 
+/// The original keeps at most 500 local request-history rows. Its Dexie store
+/// deletes every row from index 499 before inserting the new one, so 500 is
+/// the ceiling: `r.length>=500 && c(r.slice(499).map(e=>e.id))` in
+/// `createLocalRequestHistory`, app.asar module 382812 at byte 52,008,479.
+pub const MAX_LOCAL_HISTORY: usize = 500;
+
+/// A history row is not saved when the response plus the serialized request
+/// detail exceeds 2 MiB: `if(t>2097152||t+JSON.stringify(e.detail).length>2097152)return!1`
+/// in the same function (2,097,152 = 2 * 1024 * 1024).
+pub const HISTORY_MAX_BYTES: usize = 2_097_152;
+
+/// Whether the original would put this attempt in the local history: the
+/// response size plus the serialized request snapshot must stay within 2 MiB.
+pub fn history_entry_fits(entry: &HistoryEntry) -> bool {
+    let detail_len = entry
+        .sent
+        .as_ref()
+        .and_then(|sent| serde_json::to_string(sent).ok())
+        .map(|json| json.len())
+        .unwrap_or(0);
+    let size = entry.size as usize;
+    size <= HISTORY_MAX_BYTES && size + detail_len <= HISTORY_MAX_BYTES
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: Id,
@@ -1415,6 +1491,191 @@ pub struct HistoryEntry {
     pub at: String,
     pub error: Option<String>,
     pub response: Option<ResponseData>,
+    /// The request as it was actually attempted: resolved address, path and
+    /// query parameters, headers, Cookies and body. Apifox saves the request
+    /// together with the response (`requestHistory.oversize` says the
+    /// "request and response content" is kept), so a history row can explain
+    /// what was sent instead of only showing the address. Older saved rows
+    /// have no snapshot and fall back to the interface link.
+    #[serde(default)]
+    pub sent: Option<SentRequest>,
+    /// A failed attempt's structured detail: what was being done, the root
+    /// cause and what to check. `error` stays as the one-line headline for
+    /// older rows and the history list.
+    #[serde(default)]
+    pub error_detail: Option<RequestError>,
+}
+
+/// A failed request, kept in pieces so the history page can show more than a
+/// single sentence: the kind of failure, the root cause from the error chain,
+/// the phase it failed in and an actionable hint.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RequestError {
+    /// A short category, for example 连接被拒绝 or 地址格式错误.
+    #[serde(default)]
+    pub kind: String,
+    /// The original's error-type code for this failure, when the category has
+    /// an exact counterpart in module 99488's `N` enum (`ENOTFOUND`,
+    /// `ECONNREFUSED`, `ETIMEDOUT`, `ELANREFUSED`). Empty when the rebuild's
+    /// richer category (TLS, reset, preparation) has no original code, so the
+    /// row never claims a code the original would not have produced.
+    #[serde(default)]
+    pub code: String,
+    /// The root cause, kept short, for the headline and the list row.
+    #[serde(default)]
+    pub message: String,
+    /// The full cause chain, one cause per line, for the detail block.
+    #[serde(default)]
+    pub detail: String,
+    /// What the person can check or change.
+    #[serde(default)]
+    pub hint: String,
+    /// 准备请求 / 发送请求 / 读取响应.
+    #[serde(default)]
+    pub phase: String,
+    /// How long the attempt took before it failed.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+impl RequestError {
+    /// The original's error code for one of its network failure types. Module
+    /// 99488's `N` enum maps connectPortFailed to ECONNREFUSED, resolveHostFailed
+    /// to ENOTFOUND, connectIpFailed to ETIMEDOUT and connectLanFailed to
+    /// ELANREFUSED; every other original type is a proxy/Mock/browser variant
+    /// that has no counterpart in a native rebuild, so those stay empty.
+    pub fn code_for_kind(kind: &str) -> &'static str {
+        match kind {
+            "请求超时" => "ETIMEDOUT",
+            "连接被拒绝" => "ECONNREFUSED",
+            "域名解析失败" => "ENOTFOUND",
+            "网络不可达" => "ELANREFUSED",
+            _ => "",
+        }
+    }
+
+    /// Classify a message that has no error chain behind it (a preparation
+    /// failure, a detached task that could not finish, or a history row saved
+    /// by an older version). The kind and hint come from the wording, so an
+    /// old row still gets a category and a useful next step.
+    pub fn classify(message: String, phase: &str) -> Self {
+        let kind = if message.contains("请求任务失败") {
+            "请求任务失败"
+        } else if message.contains("请求地址为空") {
+            "缺少请求地址"
+        } else if message.contains("地址需要以 http") {
+            "地址格式错误"
+        } else if message.contains("请求头名称不合法")
+            || (message.contains("请求头") && message.contains("不能发送"))
+        {
+            "请求头不合法"
+        } else if message.contains("无法读取文件") {
+            "文件读取失败"
+        } else if message.contains("无法准备文件上传") {
+            "文件上传准备失败"
+        } else if message.contains("不支持的请求方法") {
+            "请求方法不支持"
+        } else if message.contains("读取响应失败") {
+            "读取响应失败"
+        } else if message.starts_with("请求超时") {
+            "请求超时"
+        } else if message.starts_with("连接失败") {
+            "连接失败"
+        } else if message.starts_with("连接被拒绝") {
+            "连接被拒绝"
+        } else if message.starts_with("域名解析失败") {
+            "域名解析失败"
+        } else if message.starts_with("请求无法发送") {
+            "请求无法发送"
+        } else if message.starts_with("请求失败") {
+            "请求失败"
+        } else {
+            "请求准备失败"
+        };
+        let hint = match kind {
+            "缺少请求地址" => "在接口的地址栏填写地址；只填路径时，请先在环境里设置前置 URL。",
+            "地址格式错误" => {
+                "地址需要以 http:// 或 https:// 开头。接口只填 /users 这样的路径时，请先在环境里填写前置 URL，发送时会自动拼上。"
+            }
+            "请求头不合法" => {
+                "检查请求头名称是否只含字母、数字和 - _ . 等符号，值里是否有多余的换行或不能发送的字符。"
+            }
+            "文件读取失败" => "确认上传的文件还在原来的路径，并且当前账号有读取权限。",
+            "文件上传准备失败" => "换一个文件名更简单的文件重试，或检查文件是否被其他程序占用。",
+            "请求方法不支持" => "把方法改成 GET、POST、PUT、PATCH、DELETE、HEAD 或 OPTIONS。",
+            "请求任务失败" => "重新发送一次；如果反复出现，请重启软件后再试。",
+            "读取响应失败" => {
+                "响应已经开始返回，但读取中途断开。检查网络稳定性、服务端是否提前关闭连接，或调大超时时间后重试。"
+            }
+            "请求超时" => {
+                "服务可能较慢或网络不通。确认地址可访问后，可以在接口设置里调大超时时间再试。"
+            }
+            "连接失败" => "无法建立连接。确认地址、端口、代理和网络都正确，并检查服务是否在运行。",
+            "连接被拒绝" => {
+                "目标地址和端口没有服务在监听。确认服务已经启动，并检查地址、端口和当前环境的前置 URL。"
+            }
+            "域名解析失败" => {
+                "域名没有解析到地址。检查域名拼写、网络和 DNS 设置，或先用 IP 地址试一次。"
+            }
+            "请求无法发送" => "请求在发出前被拒绝。检查地址格式、请求头和请求体是否符合 HTTP 要求。",
+            "请求失败" => "检查地址、网络和服务端状态；下面的原始错误给出了具体原因。",
+            _ => "检查请求地址、网络和请求头；下面的原始错误说明了具体原因。",
+        };
+        Self {
+            kind: kind.to_string(),
+            code: Self::code_for_kind(kind).to_string(),
+            message,
+            detail: String::new(),
+            hint: hint.to_string(),
+            phase: phase.to_string(),
+            elapsed_ms: 0,
+        }
+    }
+
+    /// The one-line form used by the history list, the response badge and the
+    /// interface's saved error. It avoids repeating the kind when the message
+    /// already starts with it.
+    pub fn headline(&self) -> String {
+        let kind = self.kind.trim();
+        let message = self.message.trim();
+        if message.is_empty() {
+            return kind.to_string();
+        }
+        if kind.is_empty() || message.starts_with(kind) {
+            message.to_string()
+        } else {
+            format!("{kind}：{message}")
+        }
+    }
+
+    /// The causes as separate lines, for a monospace detail block.
+    pub fn detail_lines(&self) -> Vec<String> {
+        self.detail
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl HistoryEntry {
+    /// The structured failure to show: the saved detail when this build wrote
+    /// it, otherwise one derived from the older row's message. Never invents
+    /// a cause: an old row's message is all the evidence there is.
+    pub fn effective_error(&self) -> Option<RequestError> {
+        if let Some(detail) = &self.error_detail {
+            return Some(detail.clone());
+        }
+        self.error.as_ref().and_then(|message| {
+            let message = message.trim();
+            if message.is_empty() {
+                None
+            } else {
+                Some(RequestError::classify(message.to_string(), "发送请求"))
+            }
+        })
+    }
 }
 
 /// A team owns one or more API projects, mirroring the original's
@@ -2481,9 +2742,16 @@ impl Workspace {
     pub fn api_count_in_folder(&self, folder: Id) -> usize {
         self.apis.iter().filter(|a| a.folder == folder).count()
     }
-    pub fn add_history(&mut self, entry: HistoryEntry) {
+    /// Save one history row the way the original does: an oversized attempt is
+    /// skipped and the store keeps only the newest 500 rows. Returns whether
+    /// the row was kept.
+    pub fn add_history(&mut self, entry: HistoryEntry) -> bool {
+        if !history_entry_fits(&entry) {
+            return false;
+        }
         self.history.insert(0, entry);
-        self.history.truncate(80);
+        self.history.truncate(MAX_LOCAL_HISTORY);
+        true
     }
     pub fn push_run(&mut self, run: RunReport) {
         self.runs.insert(0, run);
@@ -3041,6 +3309,221 @@ mod tests {
         assert!(!response.oas_key_taken(Some(1), "busy"));
         assert!(!response.oas_key_taken(None, ""));
         assert!(!response.oas_key_taken(None, "  "));
+    }
+
+    #[test]
+    fn an_old_history_row_reads_without_the_new_request_snapshot() {
+        // Saved workspaces from before this round have no `sent` or
+        // `error_detail`; opening one must not drop the history list.
+        let old = serde_json::json!({
+            "id": 7,
+            "api_id": 3,
+            "name": "获取用户",
+            "method": "GET",
+            "url": "https://api.test/users/1",
+            "status": 200,
+            "time_ms": 84,
+            "size": 402,
+            "at": "12-11 21:36:12",
+            "error": null,
+            "response": null
+        });
+        let entry: HistoryEntry = serde_json::from_value(old).expect("old row reads");
+        assert!(entry.sent.is_none());
+        assert!(entry.error_detail.is_none());
+        assert!(entry.response.is_none());
+    }
+
+    #[test]
+    fn a_failed_history_row_keeps_parameters_and_the_error_chain() {
+        let entry = HistoryEntry {
+            id: 1,
+            api_id: 2,
+            name: "创建订单".to_string(),
+            method: "POST".to_string(),
+            url: "http://127.0.0.1:8647/api/orders?channel=web".to_string(),
+            status: None,
+            time_ms: 14,
+            size: 0,
+            at: "12-11 22:06:41".to_string(),
+            error: Some("连接被拒绝：Connection refused (os error 61)".to_string()),
+            response: None,
+            sent: Some(SentRequest {
+                method: "POST".to_string(),
+                url: "http://127.0.0.1:8647/api/orders?channel=web".to_string(),
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: "{}".to_string(),
+                params: vec![SentParam {
+                    name: "channel".to_string(),
+                    value: "web".to_string(),
+                    location: "query".to_string(),
+                }],
+                cookies: Vec::new(),
+                body_mode: "JSON".to_string(),
+                env: "开发环境".to_string(),
+                base_url: "{{baseUrl}}/api/orders".to_string(),
+            }),
+            error_detail: Some(RequestError {
+                kind: "连接被拒绝".to_string(),
+                code: "ECONNREFUSED".to_string(),
+                message: "Connection refused (os error 61)".to_string(),
+                detail: "error trying to connect\nConnection refused (os error 61)".to_string(),
+                hint: "确认服务已经启动".to_string(),
+                phase: "发送请求".to_string(),
+                elapsed_ms: 14,
+            }),
+        };
+        let saved = serde_json::to_string(&entry).unwrap();
+        let restored: HistoryEntry = serde_json::from_str(&saved).unwrap();
+        let sent = restored.sent.expect("request snapshot");
+        assert_eq!(sent.params[0].location, "query");
+        assert_eq!(sent.params[0].value, "web");
+        let failure = restored.error_detail.expect("error detail");
+        assert_eq!(
+            failure.headline(),
+            "连接被拒绝：Connection refused (os error 61)"
+        );
+        assert_eq!(failure.detail_lines().len(), 2);
+        assert!(failure.hint.contains("服务"));
+    }
+
+    #[test]
+    fn the_history_store_keeps_the_newest_500_rows() {
+        // The original deletes from index 499 before inserting, so a full
+        // store ends at 500 rows and the newest row is first.
+        let mut ws = crate::seed::demo_workspace();
+        ws.history.clear();
+        for id in 1..=(MAX_LOCAL_HISTORY as Id + 1) {
+            assert!(ws.add_history(history_row(id, 12)));
+        }
+        assert_eq!(ws.history.len(), MAX_LOCAL_HISTORY);
+        assert_eq!(ws.history.first().unwrap().id, MAX_LOCAL_HISTORY as Id + 1);
+        assert_eq!(ws.history.last().unwrap().id, 2);
+    }
+
+    #[test]
+    fn a_row_over_two_mebibytes_is_not_saved() {
+        let mut ws = crate::seed::demo_workspace();
+        ws.history.clear();
+        // 2,097,152 bytes exactly still fits (the original tests `>`).
+        assert!(ws.add_history(history_row(1, HISTORY_MAX_BYTES as u64)));
+        // One byte over is refused, and nothing is added.
+        assert!(!ws.add_history(history_row(2, HISTORY_MAX_BYTES as u64 + 1)));
+        assert_eq!(ws.history.len(), 1);
+        assert_eq!(ws.history[0].id, 1);
+    }
+
+    #[test]
+    fn the_request_snapshot_counts_towards_the_two_mebibyte_limit() {
+        // The original adds JSON.stringify(detail).length to the response
+        // size, so a big request snapshot can push a fitting response over.
+        let mut entry = history_row(3, HISTORY_MAX_BYTES as u64 - 40);
+        entry.sent = Some(SentRequest {
+            method: "POST".to_string(),
+            url: "http://127.0.0.1:8647/upload".to_string(),
+            headers: vec![("X-Pad".to_string(), "a".repeat(200))],
+            body: "{}".to_string(),
+            params: Vec::new(),
+            cookies: Vec::new(),
+            body_mode: "JSON".to_string(),
+            env: "开发环境".to_string(),
+            base_url: "{{baseUrl}}/upload".to_string(),
+        });
+        assert!(!history_entry_fits(&entry));
+        let mut small = history_row(4, 1024);
+        small.sent = entry.sent.clone();
+        assert!(history_entry_fits(&small));
+    }
+
+    fn history_row(id: Id, size: u64) -> HistoryEntry {
+        HistoryEntry {
+            id,
+            api_id: 1,
+            name: "获取用户".to_string(),
+            method: "GET".to_string(),
+            url: "http://127.0.0.1:8647/users/1".to_string(),
+            status: Some(200),
+            time_ms: 3,
+            size,
+            at: "12-24 12:00:00".to_string(),
+            error: None,
+            response: None,
+            sent: None,
+            error_detail: None,
+        }
+    }
+
+    #[test]
+    fn an_old_failed_row_still_gets_a_kind_and_a_hint() {
+        let old = serde_json::json!({
+            "id": 8,
+            "api_id": 3,
+            "name": "获取用户",
+            "method": "GET",
+            "url": "https://api.test/users/1",
+            "status": null,
+            "time_ms": 0,
+            "size": 0,
+            "at": "12-11 21:36:12",
+            "error": "连接失败：error sending request for url (https://api.test/users/1)",
+            "response": null
+        });
+        let entry: HistoryEntry = serde_json::from_value(old).expect("old row reads");
+        let failure = entry.effective_error().expect("derived detail");
+        assert_eq!(failure.kind, "连接失败");
+        assert!(!failure.hint.is_empty());
+        assert_eq!(failure.phase, "发送请求");
+    }
+
+    #[test]
+    fn request_error_headline_avoids_repeating_the_kind() {
+        let repeated = RequestError {
+            kind: "请求超时".to_string(),
+            message: "请求超时，请检查服务".to_string(),
+            ..RequestError::default()
+        };
+        assert_eq!(repeated.headline(), "请求超时，请检查服务");
+        let kindless = RequestError {
+            message: "原始错误".to_string(),
+            ..RequestError::default()
+        };
+        assert_eq!(kindless.headline(), "原始错误");
+        assert!(RequestError::default().detail_lines().is_empty());
+    }
+
+    #[test]
+    fn a_failure_carries_the_originals_error_code_when_one_matches() {
+        // Module 99488's N enum: connectPortFailed=ECONNREFUSED,
+        // resolveHostFailed=ENOTFOUND, connectIpFailed=ETIMEDOUT,
+        // connectLanFailed=ELANREFUSED. Our richer kinds with no original
+        // counterpart must stay empty rather than claim a code.
+        let refused =
+            RequestError::classify("连接被拒绝：Connection refused".to_string(), "发送请求");
+        assert_eq!(refused.kind, "连接被拒绝");
+        assert_eq!(refused.code, "ECONNREFUSED");
+        assert_eq!(
+            RequestError::classify("域名解析失败：no such host".to_string(), "发送请求").code,
+            "ENOTFOUND"
+        );
+        assert_eq!(
+            RequestError::classify(
+                "请求超时：在 1000 ms 内没有收到响应".to_string(),
+                "发送请求"
+            )
+            .code,
+            "ETIMEDOUT"
+        );
+        assert_eq!(RequestError::code_for_kind("网络不可达"), "ELANREFUSED");
+        assert!(
+            RequestError::classify("TLS 握手失败：certificate".to_string(), "发送请求")
+                .code
+                .is_empty()
+        );
+        assert!(
+            RequestError::classify("请求地址为空".to_string(), "准备请求")
+                .code
+                .is_empty()
+        );
     }
 
     #[test]

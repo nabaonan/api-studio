@@ -149,6 +149,17 @@ pub enum ResponseTab {
     Tests,
 }
 
+/// The sections of one request history record. 请求历史 used to show only the
+/// address and the response body, so a failed send and its parameters were
+/// invisible; these tabs give the request the same detail as the 调试 page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HistoryTab {
+    Params,
+    Headers,
+    Body,
+    Response,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Dialog {
     None,
@@ -402,6 +413,8 @@ pub struct State {
     pub dirty: bool,
     pub last_saved: String,
     pub selected_history: Option<Id>,
+    /// The open section of the selected history record.
+    pub history_tab: HistoryTab,
     pub selected_suite: Option<Id>,
     pub sidebar_open: bool,
     pub screenshot_mode: bool,
@@ -557,6 +570,7 @@ impl State {
             dirty: false,
             last_saved: String::new(),
             selected_history: None,
+            history_tab: HistoryTab::Params,
             selected_suite: suite,
             sidebar_open: false,
             screenshot_mode,
@@ -1051,6 +1065,34 @@ impl State {
                 self.active = TabId::History;
                 self.rail = Rail::History;
                 self.selected_history = self.ws.history.first().map(|h| h.id);
+                // A failed record opens on 错误详情, a successful one on Body
+                // when it sent one (the original's tab rule), else 请求参数.
+                self.history_tab = match self.ws.history.first() {
+                    Some(entry) => history_initial_tab(entry),
+                    None => HistoryTab::Params,
+                };
+                // A development hook, like RUSTAPI_PREVIEW: open one history
+                // section so screenshots can check each tab.
+                if let Ok(tab) = std::env::var("RUSTAPI_HISTORY_TAB") {
+                    self.history_tab = match tab.as_str() {
+                        "headers" => HistoryTab::Headers,
+                        "body" => HistoryTab::Body,
+                        "response" => HistoryTab::Response,
+                        _ => HistoryTab::Params,
+                    };
+                }
+                // RUSTAPI_HISTORY_INDEX picks another record for screenshots.
+                if let Some(index) = std::env::var("RUSTAPI_HISTORY_INDEX")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                {
+                    if let Some(entry) = self.ws.history.get(index) {
+                        self.selected_history = Some(entry.id);
+                        if std::env::var("RUSTAPI_HISTORY_TAB").is_err() {
+                            self.history_tab = history_initial_tab(entry);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1618,7 +1660,11 @@ fn WorkspaceShell() -> impl IntoElement {
     // Screenshot-only previews of the response editor and its example dialog.
     let response_preview =
         preview == "responseedit" || preview == "responseexample" || preview == "responsedocs";
-    let preview_api = if response_preview {
+    // `responsecollapsed` is a development-only preview of the folded
+    // response, so the 40 px strip can be checked in a screenshot without
+    // depending on the saved tab.
+    let fold_preview = preview == "responsecollapsed";
+    let preview_api = if response_preview || fold_preview {
         state.with(|s| {
             s.ws.apis
                 .iter()
@@ -1638,7 +1684,7 @@ fn WorkspaceShell() -> impl IntoElement {
     } else {
         state.with(|s| s.active)
     });
-    let rail_sig = signal(if response_preview {
+    let rail_sig = signal(if response_preview || fold_preview {
         Rail::Apis
     } else if preview == "envpage" || preview == "envrowmenu" || preview == "envrename" {
         Rail::Env
@@ -1647,6 +1693,8 @@ fn WorkspaceShell() -> impl IntoElement {
     });
     let editor_tab = signal(if response_preview {
         EditorTab::Response
+    } else if fold_preview {
+        EditorTab::Params
     } else if preview == "globals" {
         EditorTab::Headers
     } else if preview == "globalscookies" {
@@ -1660,6 +1708,8 @@ fn WorkspaceShell() -> impl IntoElement {
         ApiMode::Docs
     } else if response_preview {
         ApiMode::Edit
+    } else if fold_preview {
+        ApiMode::Run
     } else if preview == "runmode" {
         ApiMode::Run
     } else if preview == "expectdrawer" || preview == "expectsaved" {
@@ -1749,7 +1799,11 @@ fn WorkspaceShell() -> impl IntoElement {
     });
     let sidebar_drag_from = signal(276.0_f32);
     let sidebar_dragging = signal(preview == "resize");
-    let response_h = signal(state.with(|s| s.ws.ui_response_height));
+    let response_h = signal(if preview == "responsecollapsed" {
+        RESPONSE_COLLAPSED_H
+    } else {
+        state.with(|s| s.ws.ui_response_height)
+    });
     let response_drag_from = signal(300.0_f32);
     // `responseresize` is a development-only preview of the divider while
     // it is held, so its grip and readout can be checked in a screenshot.
@@ -4352,8 +4406,10 @@ fn history_list(ctx: Ctx) -> Vec<AnyElement> {
         let name = entry.name.clone();
         let url = entry.url.clone();
         let at = entry.at.clone();
+        let time_ms = entry.time_ms;
         let status = entry.status;
-        let failed = entry.error.is_some();
+        let failed = history_error_line(entry).is_some();
+        let initial_tab = history_initial_tab(entry);
         out.push(
             view()
                 .px(px(8.0))
@@ -4371,6 +4427,10 @@ fn history_list(ctx: Ctx) -> Vec<AnyElement> {
                     ctx.state.with(|s| {
                         s.selected_history = Some(id);
                         s.rail = Rail::History;
+                        // Same opening tab as the deep link and the first
+                        // record: error detail for a failure, Body when the
+                        // request sent one, otherwise 请求参数.
+                        s.history_tab = initial_tab;
                     });
                     ctx.open_tab(TabId::History);
                 })
@@ -4392,19 +4452,32 @@ fn history_list(ctx: Ctx) -> Vec<AnyElement> {
                                 ui::badge(code.to_string(), ui::tok("success"))
                             }
                             Some(code) => ui::badge(code.to_string(), ui::tok("destructive")),
-                            None => ui::badge("ERR", ui::tok("destructive")),
+                            None => ui::badge("失败", ui::tok("destructive")),
                         }),
                 )
                 .child(
                     text(url)
                         .number_of_lines(1)
                         .text_size(px(ui::font(10.0)))
+                        .font_family(ui::mono())
                         .text_color(ui::muted()),
                 )
                 .child(
-                    text(at)
-                        .text_size(px(ui::font(9.5)))
-                        .text_color(ui::muted()),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            text(at)
+                                .flex_1()
+                                .text_size(px(ui::font(9.5)))
+                                .text_color(ui::muted()),
+                        )
+                        .child(
+                            text(format!("{time_ms} ms"))
+                                .text_size(px(ui::font(9.5)))
+                                .text_color(ui::muted()),
+                        ),
                 )
                 .into_element(),
         );
@@ -7398,9 +7471,99 @@ fn api_identity(ctx: Ctx, id: Id) -> AnyElement {
         .into_element()
 }
 
+/// What the address bar shows for one interface. The stored URL may be a
+/// relative path (the environment 前置 URL supplies the host) or, after an
+/// import whose OpenAPI server differs from the active environment, a whole
+/// absolute address. In both cases the bar shows only the path the person
+/// edits; for an absolute address `origin` keeps the server so changing the
+/// text does not silently move the request to the environment host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AddressPath {
+    path: String,
+    origin: Option<String>,
+    uses_prefix: bool,
+}
+
+fn address_path(url: &str, prefix: &str) -> AddressPath {
+    let parts = split_prefixed_url(url, prefix);
+    if !parts.uses_prefix {
+        if let Some((origin, path)) = split_absolute_address(&parts.path) {
+            return AddressPath {
+                path,
+                origin: Some(origin.to_string()),
+                uses_prefix: false,
+            };
+        }
+    }
+    AddressPath {
+        path: parts.path,
+        origin: None,
+        uses_prefix: parts.uses_prefix,
+    }
+}
+
+/// `http://host:8647/api/hermes/skills` -> (`http://host:8647`, `/api/hermes/skills`).
+/// The path keeps its query string and fragment, so the bar still shows the
+/// whole address after the host.
+fn split_absolute_address(url: &str) -> Option<(&str, String)> {
+    let scheme = ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .find(|scheme| url.starts_with(**scheme))?;
+    let after = scheme.len();
+    let rest = &url[after..];
+    let cut = rest.find(|c| c == '/' || c == '?' || c == '#');
+    match cut {
+        Some(index) => {
+            let origin_end = after + index;
+            let rest = &url[origin_end..];
+            let path = if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{rest}")
+            };
+            Some((&url[..origin_end], path))
+        }
+        None => Some((url, "/".to_string())),
+    }
+}
+
+/// Store what was typed into the address bar. A path keeps the imported
+/// origin, an absolute address is kept as typed, and a `{{variable}}` address
+/// is left for the variable resolver.
+fn store_address_path(text: &str, origin: Option<&str>, prefix: &str, uses_prefix: bool) -> String {
+    let text = text.trim();
+    if text.starts_with("http://")
+        || text.starts_with("https://")
+        || text.starts_with("ws://")
+        || text.starts_with("wss://")
+        || text.starts_with("{{")
+    {
+        return text.to_string();
+    }
+    let prefix = prefix.trim().trim_end_matches('/');
+    let text = if !prefix.is_empty() && text.starts_with(prefix) {
+        &text[prefix.len()..]
+    } else {
+        text
+    };
+    if let Some(origin) = origin {
+        let origin = origin.trim_end_matches('/');
+        if text.is_empty() {
+            return format!("{origin}/");
+        }
+        if text.starts_with('/') {
+            format!("{origin}{text}")
+        } else {
+            format!("{origin}/{text}")
+        }
+    } else {
+        join_prefixed_url(text, true, uses_prefix)
+    }
+}
+
 /// The one address bar, placed directly under the mode switch. 编辑 shows a
-/// path that can be changed; 调试 shows the full resolved URL and its own
-/// send/save actions; other views have no address bar at all.
+/// path that can be changed; 调试 shows the same path with its own send/save
+/// actions; other views have no address bar at all.
 fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
     let id = api.id;
     let method = api.method.clone();
@@ -7415,9 +7578,11 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
             .map(|e| e.base_url().to_string())
             .unwrap_or_default()
     });
-    let parts = split_prefixed_url(&api.url, &prefix);
-    let prefix_missing = parts.uses_prefix && prefix.trim().is_empty();
-    let path_uses_prefix = parts.uses_prefix;
+    let shown = address_path(&api.url, &prefix);
+    let prefix_missing = shown.uses_prefix && prefix.trim().is_empty();
+    let path_uses_prefix = shown.uses_prefix;
+    let origin_for_run = shown.origin.clone();
+    let origin_for_edit = shown.origin.clone();
     let prefix_for_edit = prefix.clone();
     let prefix_for_run = prefix.clone();
     let prefix_anchor = element_ref();
@@ -7557,15 +7722,12 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
                                     .unwrap_or_default(),
                             )
                         });
-                        split_prefixed_url(&url, &prefix).path
+                        address_path(&url, &prefix).path
                     })
                     .on_change(move |text: &str| {
                         let prefix = prefix_for_run.clone();
-                        let stored = if !prefix.is_empty() && text.starts_with(prefix.as_str()) {
-                            join_prefixed_url(&text[prefix.len()..], true, true)
-                        } else {
-                            join_prefixed_url(text, true, true)
-                        };
+                        let origin = origin_for_run.clone();
+                        let stored = store_address_path(text, origin.as_deref(), &prefix, true);
                         ctx.state.with(|s| {
                             if let Some(a) = s.ws.api_mut(id) {
                                 a.url = stored;
@@ -7628,15 +7790,13 @@ fn address_bar(ctx: Ctx, api: &ApiDef, debug: bool) -> impl IntoElement {
                                     .unwrap_or_default(),
                             )
                         });
-                        split_prefixed_url(&url, &prefix).path
+                        address_path(&url, &prefix).path
                     })
                     .on_change(move |text: &str| {
                         let prefix = prefix_for_edit.clone();
-                        let stored = if !prefix.is_empty() && text.starts_with(prefix.as_str()) {
-                            join_prefixed_url(&text[prefix.len()..], true, true)
-                        } else {
-                            join_prefixed_url(text, true, path_uses_prefix)
-                        };
+                        let origin = origin_for_edit.clone();
+                        let stored =
+                            store_address_path(text, origin.as_deref(), &prefix, path_uses_prefix);
                         ctx.state.with(|s| {
                             if let Some(a) = s.ws.api_mut(id) {
                                 a.url = stored;
@@ -11928,15 +12088,15 @@ fn render_api_docs(ctx: Ctx, id: Id) -> AnyElement {
             .map(|e| e.base_url().to_string())
             .unwrap_or_default()
     });
-    let parts = split_prefixed_url(&api.url, &prefix);
+    let shown = address_path(&api.url, &prefix);
     // The docs preview is read-only: it shows the path as text, never an
     // editable address field. Editing is done on the 编辑 page.
     let path_display = if api.kind == ApiKind::WebSocket {
         resolve_prefixed_url(&api.url, &prefix)
-    } else if parts.path.trim().is_empty() {
+    } else if shown.path.trim().is_empty() {
         "/".to_string()
     } else {
-        parts.path.clone()
+        shown.path.clone()
     };
     let folder_name = ctx.state.with(|s| {
         s.ws.folder(api.folder)
@@ -14710,6 +14870,8 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
     let id = api.id;
     let response = api.last_response.clone();
     let send_error = api.last_error.clone();
+    let send_failure = api.last_failure.clone();
+    let banner_failure = send_failure.clone();
     let in_flight = ctx.state.with(|s| s.is_sending(id));
     // How many enabled 全局参数 rode along with the last send. The chip is
     // the quick answer to "did my global headers go out?".
@@ -14756,91 +14918,114 @@ fn response_panel(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
             }
         })
         .bg(ui::card())
+        .child(response_collapsed_strip(ctx))
         .child(
             view()
-                .h(px(36.0))
-                .px(px(14.0))
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .border_b(px(1.0))
-                .border_b_color(ui::line())
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
+                .flex_col()
                 .child(
-                    text("响应")
-                        .text_size(px(ui::font(12.0)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ui::ink()),
-                )
-                .child(match &response {
-                    _ if in_flight => ui::badge("请求发送中…", ui::tok("info")),
-                    _ if send_error.is_some() => ui::badge("发送失败", ui::tok("destructive")),
-                    Some(resp) => ui::badge(
-                        format!("{} {}", resp.status, resp.status_text),
-                        if resp.status < 400 {
-                            ui::tok("success")
-                        } else {
-                            ui::tok("destructive")
-                        },
-                    ),
-                    None => ui::badge("未发送", ui::muted()),
-                })
-                .child(
-                    text(match &response {
-                        _ if in_flight => "正在等待响应…".to_string(),
-                        Some(resp) => format!("{} ms · {}", resp.time_ms, bytes(resp.size)),
-                        None => "点击发送运行这个请求".to_string(),
-                    })
-                    .text_size(px(ui::font(10.5)))
-                    .text_color(ui::muted()),
-                )
-                .child(view().flex_1())
-                .when(sent_globals > 0, move |v| {
-                    v.child(
-                        view()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(ui::round(5.0)))
-                            .bg(ui::primary().opacity(0.12))
-                            .hover(|s| s.bg(ui::primary().opacity(0.2)))
-                            .on_press(move || {
-                                ctx.response_tab.set(ResponseTab::Request);
-                                ctx.bump();
-                            })
-                            .child(
-                                text(format!("全局参数 {sent_globals} 项已带上"))
-                                    .text_size(px(ui::font(10.0)))
-                                    .text_color(ui::primary()),
+                    view()
+                        .h(px(36.0))
+                        .px(px(14.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .border_b(px(1.0))
+                        .border_b_color(ui::line())
+                        .child(
+                            text("响应")
+                                .text_size(px(ui::font(12.0)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::ink()),
+                        )
+                        .child(match &response {
+                            _ if in_flight => ui::badge("请求发送中…", ui::tok("info")),
+                            _ if send_error.is_some() => {
+                                ui::badge("发送失败", ui::tok("destructive"))
+                            }
+                            Some(resp) => ui::badge(
+                                format!("{} {}", resp.status, resp.status_text),
+                                if resp.status < 400 {
+                                    ui::tok("success")
+                                } else {
+                                    ui::tok("destructive")
+                                },
                             ),
-                    )
-                })
-                .child(match &response {
-                    Some(resp) if resp.is_json() => ui::badge("JSON", ui::tok("info")),
-                    Some(resp) => ui::badge(
-                        resp.content_type
-                            .split(';')
-                            .next()
-                            .unwrap_or("text")
-                            .to_string(),
-                        ui::muted(),
-                    ),
-                    None => ui::badge("—", ui::muted()),
-                }),
+                            None => ui::badge("未发送", ui::muted()),
+                        })
+                        .child(
+                            text(match &response {
+                                _ if in_flight => "正在等待响应…".to_string(),
+                                Some(resp) => format!("{} ms · {}", resp.time_ms, bytes(resp.size)),
+                                None => "点击发送运行这个请求".to_string(),
+                            })
+                            .text_size(px(ui::font(10.5)))
+                            .text_color(ui::muted()),
+                        )
+                        .child(view().flex_1())
+                        .when(sent_globals > 0, move |v| {
+                            v.child(
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(ui::round(5.0)))
+                                    .bg(ui::primary().opacity(0.12))
+                                    .hover(|s| s.bg(ui::primary().opacity(0.2)))
+                                    .on_press(move || {
+                                        ctx.response_tab.set(ResponseTab::Request);
+                                        ctx.bump();
+                                    })
+                                    .child(
+                                        text(format!("全局参数 {sent_globals} 项已带上"))
+                                            .text_size(px(ui::font(10.0)))
+                                            .text_color(ui::primary()),
+                                    ),
+                            )
+                        })
+                        .child(match &response {
+                            Some(resp) if resp.is_json() => ui::badge("JSON", ui::tok("info")),
+                            Some(resp) => ui::badge(
+                                resp.content_type
+                                    .split(';')
+                                    .next()
+                                    .unwrap_or("text")
+                                    .to_string(),
+                                ui::muted(),
+                            ),
+                            None => ui::badge("—", ui::muted()),
+                        }),
+                )
+                .child(
+                    when(send_error.is_some(), move || {
+                        let hint = banner_failure
+                            .as_ref()
+                            .map(|failure| failure.hint.clone())
+                            .unwrap_or_default();
+                        view()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .flex_col()
+                            .gap(px(2.0))
+                            .bg(ui::tok("destructive").opacity(0.08))
+                            .child(
+                                text(send_error.clone().unwrap_or_default())
+                                    .text_size(px(ui::font(11.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ui::tok("destructive")),
+                            )
+                            .child(
+                                text(hint)
+                                    .text_size(px(ui::font(10.5)))
+                                    .text_color(ui::ink()),
+                            )
+                    })
+                    .otherwise(move || Vec::<AnyElement>::new()),
+                )
+                .child(response_body(ctx, id, response, error, send_failure)),
         )
-        .child(
-            when(send_error.is_some(), move || {
-                view()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .bg(ui::tok("destructive").opacity(0.08))
-                    .child(
-                        text(send_error.clone().unwrap_or_default())
-                            .text_size(px(ui::font(11.5)))
-                            .text_color(ui::tok("destructive")),
-                    )
-            })
-            .otherwise(move || Vec::<AnyElement>::new()),
-        )
-        .child(response_body(ctx, id, response, error))
         .child(response_resizer(ctx))
         .child(when(
             move || ctx.response_dragging.get(),
@@ -14866,10 +15051,15 @@ fn response_height_badge(ctx: Ctx) -> impl IntoElement {
                 .rounded(px(ui::round(6.0)))
                 .bg(ui::primary())
                 .child(
-                    text(move || format!("响应区高度 {} px", response_height_clamped(ctx).round() as i32))
-                        .text_size(px(ui::font(10.0)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ui::tok("primary-foreground")),
+                    text(move || {
+                        format!(
+                            "响应区高度 {} px",
+                            response_height_clamped(ctx).round() as i32
+                        )
+                    })
+                    .text_size(px(ui::font(10.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::tok("primary-foreground")),
                 ),
         )
 }
@@ -14887,6 +15077,18 @@ fn response_height_badge(ctx: Ctx) -> impl IntoElement {
 /// 338 px.
 const RESPONSE_MIN_H: f32 = 338.0;
 const RESPONSE_INIT_PCT: f32 = 0.5;
+/// The original's `collapseSize` (`layoutInits` @ 37730 byte 2,821): a pane
+/// folded away keeps 40 px, enough for the strip that opens it again.
+const RESPONSE_COLLAPSED_H: f32 = 40.0;
+/// The share of a pane's minimum the pointer must travel past the clamped
+/// divider before the pane folds: `threshold: [.35, .5]` @ 37730 byte 2,821.
+/// The stacked pane uses `threshold[0]` (byte 6,459).
+const RESPONSE_COLLAPSE_PCT: f32 = 0.35;
+/// 338 × .35 = 118.3 px. The original compares the pointer's distance from
+/// the clamped divider with `threshold × minSize` (`s = b * z[0]`,
+/// `a = b * z[1]` @ 48579 byte 5,646); `h >= a` folds the right/bottom pane
+/// to `fixedSize[1]` (byte 6,148).
+const RESPONSE_COLLAPSE_AT: f32 = RESPONSE_MIN_H * RESPONSE_COLLAPSE_PCT;
 /// What the rebuild keeps for the address bar, tab strip and the top of the
 /// request editor. The original's request pane has its own 338 px minimum;
 /// this is the rebuild's own allowance for the chrome above it.
@@ -14905,17 +15107,66 @@ fn response_default_height(window_height: f32) -> f32 {
 
 /// A stored height, or the 50% default when the workspace has not stored one
 /// yet (`0.0`, and old workspaces whose fixed 300 px default is below the
-/// original's minimum are pulled up to it by the clamp).
+/// original's minimum are pulled up to it by the clamp). A saved 40 is the
+/// folded pane: the original's fold is view state (`fixedSide` is local
+/// state, not `apiRunner.lastTabPaneSize`), but if a workspace carries 40 it
+/// opens folded rather than jumping to 338.
 fn response_effective_height(stored: f32, window_height: f32) -> f32 {
     if stored <= 0.0 {
         response_default_height(window_height)
+    } else if response_collapsed(stored) {
+        RESPONSE_COLLAPSED_H
     } else {
         stored.clamp(RESPONSE_MIN_H, response_tallest(window_height))
     }
 }
 
+/// Whether `height` is the original's folded pane (`collapseSize` 40 px).
+fn response_collapsed(height: f32) -> bool {
+    height <= RESPONSE_COLLAPSED_H + 0.5
+}
+
+/// The response panel's height during a drag. `start` is the height the
+/// drag began at and `drag_by` how far the pointer has moved down since (up
+/// is negative).
+///
+/// The original's split pane sets the boundary to the pointer's position
+/// (`_ = l + (clientY - dividerTop)` @ 48579 byte 5,845): once the pane is
+/// clamped at `rowMinSize` 338, the pointer's distance from the clamped
+/// divider keeps growing. When that distance reaches
+/// `threshold[0] × rowMinSize` = 118.3 px, the pane folds to
+/// `collapseSize` 40 px (`h >= a` @ byte 6,148), and a folded pane reopens
+/// to the minimum when the pointer travels the same distance back up
+/// (`o < 0 && h >= a` @ byte 5,948).
 fn response_height_for(start: f32, drag_by: f32, window_height: f32) -> f32 {
-    (start - drag_by).clamp(RESPONSE_MIN_H, response_tallest(window_height))
+    let tallest = response_tallest(window_height);
+    if response_collapsed(start) {
+        if -drag_by >= RESPONSE_COLLAPSE_AT {
+            RESPONSE_MIN_H.min(tallest)
+        } else {
+            RESPONSE_COLLAPSED_H
+        }
+    } else {
+        let raw = start - drag_by;
+        if raw >= RESPONSE_MIN_H {
+            raw.min(tallest)
+        } else if RESPONSE_MIN_H - raw >= RESPONSE_COLLAPSE_AT {
+            RESPONSE_COLLAPSED_H
+        } else {
+            RESPONSE_MIN_H
+        }
+    }
+}
+
+/// What a drag end writes to the workspace. A folded panel stores the
+/// minimum, because the original's fold is view state rather than
+/// `apiRunner.lastTabPaneSize`; a restart then opens at 338 px.
+fn response_saved_height(height: f32) -> f32 {
+    if response_collapsed(height) {
+        RESPONSE_MIN_H
+    } else {
+        height
+    }
 }
 
 /// The height the response panel draws at: the person's saved height, kept
@@ -14930,10 +15181,11 @@ fn response_height_clamped(ctx: Ctx) -> f32 {
 /// downward offset, so the height moves the other way.
 ///
 /// The band is deliberately taller than the divider line and straddles it:
-/// a hairline is hard to hit with a mouse. A short grip sits on the line so
-/// the edge can be found before hovering, the whole line takes the accent
-/// colour on hover and while held, and a quick double click restores the
-/// default height.
+/// a hairline is hard to hit with a mouse. The original's debug page shows
+/// the dot style (`showResizerDot` default `true`, 79267 byte 28,981), so
+/// its divider is a 4 px body with 1 px padding and a three-dot grip; the
+/// body turns accent on hover or while held. A quick double click restores
+/// the default height.
 fn response_resizer(ctx: Ctx) -> impl IntoElement {
     resize_handle()
         .axis(nsh_core::geometry::Axis::Vertical)
@@ -14983,38 +15235,108 @@ fn response_resizer(ctx: Ctx) -> impl IntoElement {
                 ctx.response_last_click.set(0);
             }
             ctx.response_dragging.set(false);
-            let height = response_effective_height(
-                ctx.response_h.get_untracked(),
-                window().height.0,
-            );
+            let height =
+                response_effective_height(ctx.response_h.get_untracked(), window().height.0);
+            // The original's fold is view state (`fixedSide` is local state,
+            // not `apiRunner.lastTabPaneSize` @ 37730 byte 1,654), so a
+            // folded panel saves the minimum: a restart opens the response
+            // at 338 px instead of a 40 px sliver.
+            let saved = response_saved_height(height);
+            ctx.state.with(|s| {
+                s.ws.ui_response_height = saved;
+                s.dirty = true;
+            });
+            ctx.save();
+        })
+        .child(
+            // The original's dot style, inside the 9 px band `ResizeHandle`
+            // fixes: a 4 px body (`height:4px` @ CSS 20,544) with 1 px
+            // padding (CSS 19,491), carrying the three-dot grip (`display:
+            // inline` @ CSS 20,662).
+            view()
+                .w_full()
+                .h(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0))
+                        .bg(move || {
+                            if ctx.response_hover.get() || ctx.response_dragging.get() {
+                                ui::primary()
+                            } else {
+                                ui::line()
+                            }
+                        })
+                        .child(grip_dot(ctx))
+                        .child(grip_dot(ctx))
+                        .child(grip_dot(ctx)),
+                ),
+        )
+}
+
+/// One dot of the divider's three-dot grip: the original's
+/// `--ui-text-color-secondary` (CSS 20,662), turning the fixed `#d9d9d9`
+/// while the divider is hovered or held (CSS 19,874).
+fn grip_dot(ctx: Ctx) -> impl IntoElement {
+    view().w(px(2.0)).h(px(2.0)).rounded(px(1.0)).bg(move || {
+        if ctx.response_hover.get() || ctx.response_dragging.get() {
+            ui::tok("primary-foreground")
+        } else {
+            ui::muted()
+        }
+    })
+}
+
+/// The 40 px strip a folded response leaves (`collapseSize` @ 37730 byte
+/// 2,821). The original hides the folded pane and draws a clickable strip
+/// (its `collapsedCompRender` @ byte 3,706) that expands it to half the
+/// split area (`expand(i * .5)` @ byte 3,743).
+fn response_collapsed_strip(ctx: Ctx) -> impl IntoElement {
+    view()
+        .h(move || {
+            if response_collapsed(response_height_clamped(ctx)) {
+                px(RESPONSE_COLLAPSED_H)
+            } else {
+                px(0.0)
+            }
+        })
+        .w_full()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .cursor(Cursor::Pointer)
+        .hover(|s| s.bg(ui::tok("accent")))
+        .on_press(move || {
+            let height = response_default_height(window().height.0);
+            ctx.response_h.set(height);
             ctx.state.with(|s| {
                 s.ws.ui_response_height = height;
                 s.dirty = true;
             });
             ctx.save();
         })
+        .child(ui::icon(icons::ChevronUp, 13.0, ui::muted()))
         .child(
-            // A 9 px tall strip centred on the divider: 4 px reach into the
-            // request area above and 4 px into the response header below.
-            view()
-                .w_full()
-                .h(px(9.0))
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .pointer_events(PointerEvents::None)
-                .child(
-                    // The grip: a short, soft bar on the divider. It is
-                    // always faintly visible, so the edge reads as
-                    // draggable, and turns accent on hover or while held.
-                    view().w(px(64.0)).h(px(5.0)).rounded(px(3.0)).bg(
-                        if ctx.response_hover.get() || ctx.response_dragging.get() {
-                            ui::primary()
-                        } else {
-                            ui::primary().opacity(0.45)
-                        },
-                    ),
-                ),
+            text("响应")
+                .text_size(px(ui::font(11.5)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::ink()),
+        )
+        .child(
+            text("点击展开")
+                .text_size(px(ui::font(10.5)))
+                .text_color(ui::muted()),
         )
 }
 
@@ -15122,6 +15444,7 @@ fn response_body(
     id: Id,
     response: Option<ResponseData>,
     error: Option<String>,
+    failure: Option<RequestError>,
 ) -> AnyElement {
     let current = ctx.response_tab.get();
     let mut tabs = view()
@@ -15171,6 +15494,9 @@ fn response_body(
                 // show: the examples saved on the interface's responses. Show
                 // them here instead of only saying "还没有响应", so the
                 // response area never looks empty for a documented API.
+                None if failure.is_some() => {
+                    history_failure_view(failure.as_ref().expect("checked above"))
+                }
                 None if error.is_none() => saved_example_view(ctx, id),
                 None => text(
                     "还没有响应。\n\n发送请求后，这里会显示状态码、耗时、大小和格式化后的响应体。",
@@ -15238,6 +15564,14 @@ fn response_body(
                             "请求头 · {} 项（全局参数已合并）",
                             sent.headers.len()
                         )));
+                    if !sent.params.is_empty() {
+                        list = list
+                            .child(ui::caption(format!(
+                                "请求参数 · {} 项（已按环境变量替换）",
+                                sent.params.len()
+                            )))
+                            .child(history_params_view(Some(&sent)));
+                    }
                     for (key, value) in &sent.headers {
                         list = list.child(
                             view()
@@ -15639,6 +15973,53 @@ fn run_report_view(report: Option<RunReport>) -> AnyElement {
         .into_element()
 }
 
+/// The one-line failure shown in the history list and at the top of the
+/// record. Structured detail wins; older rows only have the saved sentence.
+fn history_error_line(entry: &HistoryEntry) -> Option<String> {
+    entry
+        .effective_error()
+        .map(|failure| failure.headline())
+        .filter(|line| !line.trim().is_empty())
+}
+
+/// Which tab a history record opens on. The original starts on 参数 and then
+/// switches to Body when the saved request has one (module 41314 @ 14,269,145:
+/// `r?.detail?.requestBody?.type && ... !== None && setActiveTab(Body)`).
+/// A failed record opens on its error detail instead: that is this rebuild's
+/// change for the person's report, not the original's tab rule.
+fn history_initial_tab(entry: &HistoryEntry) -> HistoryTab {
+    if history_error_line(entry).is_some() {
+        return HistoryTab::Response;
+    }
+    let has_body = entry
+        .sent
+        .as_ref()
+        .map(|sent| !sent.body.trim().is_empty() || sent.body_mode != "none")
+        .unwrap_or(false);
+    if has_body {
+        HistoryTab::Body
+    } else {
+        HistoryTab::Params
+    }
+}
+
+/// The monospace lines shown under 原始错误: the stored cause chain when there
+/// is one, otherwise the message itself. Kept separate so the history page's
+/// fallback for older records is testable.
+fn history_error_detail_lines(failure: &RequestError) -> Vec<String> {
+    let detail = failure.detail_lines();
+    if detail.is_empty() {
+        let message = failure.message.trim();
+        if message.is_empty() {
+            Vec::new()
+        } else {
+            vec![message.to_string()]
+        }
+    } else {
+        detail
+    }
+}
+
 fn render_history(ctx: Ctx) -> AnyElement {
     let entry = ctx.state.with(|s| {
         s.selected_history
@@ -15648,72 +16029,504 @@ fn render_history(ctx: Ctx) -> AnyElement {
     let Some(entry) = entry else {
         return empty_state("还没有请求历史", "发送一个请求后，这里会留下记录").into_element();
     };
-    view()
-        .flex_1()
+    let tab = ctx.state.with(|s| s.history_tab);
+    let failure = entry.effective_error();
+    let sent = entry.sent.clone();
+
+    // Header: what was called, against which environment, when and how fast.
+    let status = match (entry.status, failure.as_ref()) {
+        (Some(code), _) => ui::badge(
+            code.to_string(),
+            if code < 400 {
+                ui::tok("success")
+            } else {
+                ui::tok("destructive")
+            },
+        ),
+        (None, _) => ui::badge("发送失败", ui::tok("destructive")),
+    };
+    let env_label = sent
+        .as_ref()
+        .map(|sent| sent.env.clone())
+        .filter(|env| !env.trim().is_empty())
+        .unwrap_or_else(|| "未选择环境".to_string());
+    let mut header = view()
+        .p(px(18.0))
         .flex_col()
+        .gap(px(7.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line())
         .child(
             view()
-                .p(px(18.0))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .border_b(px(1.0))
-                .border_b_color(ui::line())
                 .child(ui::method_tag(&entry.method))
                 .child(
                     text(entry.name.clone())
                         .flex_1()
+                        .number_of_lines(1)
                         .text_size(px(ui::font(16.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ui::ink()),
                 )
-                .child(match entry.status {
-                    Some(code) => ui::badge(
-                        code.to_string(),
-                        if code < 400 {
-                            ui::tok("success")
-                        } else {
-                            ui::tok("destructive")
-                        },
-                    ),
-                    None => ui::badge("ERR", ui::tok("destructive")),
-                })
-                .child(ui::hint(format!("{} ms", entry.time_ms))),
+                .child(status)
+                .child(ui::hint(format!("{} ms", entry.time_ms)))
+                .child(ui::hint(format!("运行于 {}", entry.at))),
         )
         .child(
             view()
-                .p(px(18.0))
-                .flex_col()
-                .gap(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
                 .child(
                     text(entry.url.clone())
+                        .flex_1()
+                        .number_of_lines(1)
                         .text_size(px(ui::font(12.0)))
-                        .text_color(ui::muted()),
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
                 )
-                .child({
-                    // A run's response gets the same formatted, highlighted
-                    // JSON as the 调试 panel and the case drawer.
-                    let output: AnyElement = match &entry.response {
-                        Some(resp) if resp.is_json() => json_view(&resp.body).into_element(),
-                        Some(resp) => text(pretty_body(&resp.body))
-                            .text_size(px(ui::font(12.0)))
-                            .font_family(ui::mono())
-                            .text_color(ui::ink())
-                            .into_element(),
-                        None => text(
-                            entry
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| "没有响应".to_string()),
+                .child(ui::icon_button(icons::Copy, "复制完整地址", {
+                    let url = entry.url.clone();
+                    move || {
+                        let _ = set_clipboard(url.clone());
+                        ctx.toast("地址已复制", ToastKind::Success);
+                    }
+                })),
+        );
+    if let Some(sent) = &sent {
+        let mut meta = view().flex_row().items_center().gap(px(6.0));
+        meta = meta
+            .child(ui::caption("环境"))
+            .child(ui::badge(env_label, ui::primary()))
+            .child(view().w(px(10.0)))
+            .child(ui::caption("接口地址"))
+            .child(
+                text(sent.base_url.clone())
+                    .text_size(px(ui::font(11.0)))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted()),
+            )
+            .child(view().flex_1())
+            .child(ui::hint(format!("{} {}", entry.method, bytes(entry.size))));
+        header = header.child(meta);
+    }
+
+    // The error card is inside the scroll, above the section content, so the
+    // person sees the cause and the request parameters together. On the
+    // 错误详情 tab the full detail is the content, so the card would repeat it.
+    let mut scrolled = view().flex_col().gap(px(12.0));
+    if tab != HistoryTab::Response {
+        if let Some(failure) = &failure {
+            let mut card = view()
+                .p(px(12.0))
+                .flex_col()
+                .gap(px(6.0))
+                .rounded(px(ui::round(8.0)))
+                .bg(ui::tok("destructive").opacity(0.06))
+                .border(px(1.0))
+                .border_color(ui::tok("destructive").opacity(0.28))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(ui::icon(icons::Info, 14.0, ui::tok("destructive")))
+                        .child(
+                            text(failure.headline())
+                                .flex_1()
+                                .number_of_lines(2)
+                                .text_size(px(ui::font(12.5)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::tok("destructive")),
                         )
-                        .text_size(px(ui::font(12.0)))
-                        .text_color(ui::ink())
-                        .into_element(),
-                    };
-                    view().flex_1().child(scroll().flex_1().child(output))
-                }),
+                        .child(ui::badge(failure.phase.clone(), ui::tok("destructive")))
+                        .child(ui::hint(format!("{} ms", failure.elapsed_ms))),
+                )
+                .child(
+                    text(failure.hint.clone())
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(ui::ink()),
+                );
+            let lines = history_error_detail_lines(failure);
+            if !lines.is_empty() {
+                card = card.child(ui::caption("原始错误"));
+                for line in lines {
+                    card = card.child(
+                        text(line)
+                            .text_size(px(ui::font(11.0)))
+                            .font_family(ui::mono())
+                            .text_color(ui::muted()),
+                    );
+                }
+            }
+            scrolled = scrolled.child(card);
+        }
+    }
+    if sent.is_none() {
+        scrolled = scrolled.child(
+            view()
+                .p(px(10.0))
+                .rounded(px(ui::round(7.0)))
+                .bg(ui::tok("muted"))
+                .child(
+                    text("这条记录来自旧版本，只保存了地址和响应。重新发送一次后，这里会显示完整的请求参数、请求头、请求体与错误详情。")
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(ui::muted()),
+                ),
+        );
+    }
+
+    let param_count = sent.as_ref().map(|s| s.params.len()).unwrap_or(0);
+    let header_count = sent.as_ref().map(|s| s.headers.len()).unwrap_or(0);
+    let body_present = sent
+        .as_ref()
+        .map(|s| !s.body.trim().is_empty() || s.body_mode != "none")
+        .unwrap_or(false);
+    let mut tabs = view()
+        .h(px(35.0))
+        .px(px(14.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .border_b(px(1.0))
+        .border_b_color(ui::line())
+        .child(view().w(px(4.0)));
+    for (value, label) in [
+        (HistoryTab::Params, format!("请求参数 {param_count}")),
+        (HistoryTab::Headers, format!("请求头 {header_count}")),
+        (
+            HistoryTab::Body,
+            if body_present {
+                "请求体".to_string()
+            } else {
+                "请求体（空）".to_string()
+            },
+        ),
+        (
+            HistoryTab::Response,
+            match (&failure, &entry.response) {
+                (Some(_), _) => "错误详情".to_string(),
+                (None, Some(resp)) => format!("响应 {}", resp.status),
+                (None, None) => "响应".to_string(),
+            },
+        ),
+    ] {
+        let selected = tab == value;
+        tabs = tabs.child(
+            view()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(ui::round(5.0)))
+                .bg(if selected {
+                    ui::primary().opacity(0.12)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                })
+                .on_press(move || {
+                    ctx.state.with(|s| s.history_tab = value);
+                    ctx.bump();
+                })
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(if selected { ui::primary() } else { ui::muted() }),
+                ),
+        );
+    }
+
+    let content: AnyElement = match tab {
+        HistoryTab::Params => history_params_view(sent.as_ref()),
+        HistoryTab::Headers => history_headers_view(sent.as_ref()),
+        HistoryTab::Body => history_body_view(sent.as_ref()),
+        HistoryTab::Response => match (&failure, &entry.response) {
+            (Some(failure), _) => history_failure_view(failure),
+            (None, Some(response)) => history_response_view(response),
+            (None, None) => ui::hint("这次请求没有拿到响应。").into_element(),
+        },
+    };
+    scrolled = scrolled.child(content);
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .child(header)
+        .child(tabs)
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(14.0))
+                .child(scroll().flex_1().child(scrolled)),
         )
         .into_element()
+}
+
+fn history_params_view(sent: Option<&SentRequest>) -> AnyElement {
+    let params = sent.map(|sent| sent.params.as_slice()).unwrap_or(&[]);
+    if params.is_empty() {
+        return ui::hint(
+            "这次请求没有 Path 或 Query 参数。参数会在发送时记录实际值，包括环境变量替换后的结果。",
+        )
+        .into_element();
+    }
+    let mut table = view()
+        .flex_col()
+        .rounded(px(ui::round(7.0)))
+        .border(px(1.0))
+        .border_color(ui::line());
+    table = table.child(
+        view()
+            .h(px(28.0))
+            .px(px(9.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .bg(ui::tok("muted"))
+            .child(view().w(px(210.0)).child(ui::caption("参数名")))
+            .child(view().w(px(70.0)).child(ui::caption("位置")))
+            .child(view().flex_1().child(ui::caption("实际发送值"))),
+    );
+    for param in params {
+        table = table.child(
+            view()
+                .px(px(9.0))
+                .py(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_t(px(1.0))
+                .border_t_color(ui::line())
+                .child(
+                    text(param.name.clone())
+                        .w(px(210.0))
+                        .number_of_lines(1)
+                        .text_size(px(ui::font(11.5)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    view()
+                        .w(px(70.0))
+                        .child(ui::badge(param.location_label(), ui::tok("info"))),
+                )
+                .child(
+                    text(if param.value.is_empty() {
+                        "—".to_string()
+                    } else {
+                        param.value.clone()
+                    })
+                    .flex_1()
+                    .number_of_lines(3)
+                    .text_size(px(ui::font(11.5)))
+                    .font_family(ui::mono())
+                    .text_color(if param.value.is_empty() {
+                        ui::muted()
+                    } else {
+                        ui::ink()
+                    }),
+                ),
+        );
+    }
+    table.into_element()
+}
+
+fn history_headers_view(sent: Option<&SentRequest>) -> AnyElement {
+    let headers = sent.map(|sent| sent.headers.as_slice()).unwrap_or(&[]);
+    if headers.is_empty() {
+        return ui::hint("这次请求没有额外的请求头。").into_element();
+    }
+    let mut list = view().flex_col().gap(px(3.0));
+    list = list.child(
+        view()
+            .flex_row()
+            .gap(px(8.0))
+            .child(view().w(px(210.0)).child(ui::caption("名称")))
+            .child(view().flex_1().child(ui::caption("发送值（含全局参数）"))),
+    );
+    for (key, value) in headers {
+        list = list.child(
+            view()
+                .flex_row()
+                .gap(px(8.0))
+                .child(
+                    text(key.clone())
+                        .w(px(210.0))
+                        .number_of_lines(1)
+                        .text_size(px(ui::font(11.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(ui::mono())
+                        .text_color(ui::muted()),
+                )
+                .child(
+                    text(value.clone())
+                        .flex_1()
+                        .number_of_lines(3)
+                        .text_size(px(ui::font(11.5)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                ),
+        );
+    }
+    list.into_element()
+}
+
+fn history_body_view(sent: Option<&SentRequest>) -> AnyElement {
+    let Some(sent) = sent else {
+        return ui::hint("这条记录没有保存请求体。").into_element();
+    };
+    if sent.body.trim().is_empty() {
+        return ui::hint(format!(
+            "这次请求没有请求体（Body 类型：{}）。",
+            if sent.body_mode.trim().is_empty() {
+                "none"
+            } else {
+                &sent.body_mode
+            }
+        ))
+        .into_element();
+    }
+    let body: AnyElement = if serde_json::from_str::<serde_json::Value>(&sent.body).is_ok() {
+        json_view(&sent.body).into_element()
+    } else {
+        text(pretty_body(&sent.body))
+            .text_size(px(ui::font(11.5)))
+            .font_family(ui::mono())
+            .text_color(ui::ink())
+            .into_element()
+    };
+    view()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(ui::caption("Body 类型"))
+                .child(ui::badge(
+                    if sent.body_mode.trim().is_empty() {
+                        "none".to_string()
+                    } else {
+                        sent.body_mode.clone()
+                    },
+                    ui::primary(),
+                ))
+                .child(ui::hint("下面是实际发送的内容，变量已替换。")),
+        )
+        .child(body)
+        .into_element()
+}
+
+fn history_response_view(response: &ResponseData) -> AnyElement {
+    let mut list = view().flex_col().gap(px(8.0));
+    list = list
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(ui::badge(
+                    format!("{} {}", response.status, response.status_text),
+                    if response.status < 400 {
+                        ui::tok("success")
+                    } else {
+                        ui::tok("destructive")
+                    },
+                ))
+                .child(ui::hint(format!(
+                    "{} ms · {} · {}",
+                    response.time_ms,
+                    bytes(response.size),
+                    response.content_type
+                ))),
+        )
+        .child(ui::caption(format!(
+            "响应头 · {} 项",
+            response.headers.len()
+        )));
+    for (key, value) in &response.headers {
+        list = list.child(
+            view()
+                .flex_row()
+                .gap(px(8.0))
+                .child(
+                    text(key.clone())
+                        .w(px(210.0))
+                        .text_size(px(ui::font(11.0)))
+                        .font_family(ui::mono())
+                        .text_color(ui::muted()),
+                )
+                .child(
+                    text(value.clone())
+                        .flex_1()
+                        .text_size(px(ui::font(11.0)))
+                        .font_family(ui::mono())
+                        .text_color(ui::ink()),
+                ),
+        );
+    }
+    list = list
+        .child(ui::caption("响应体"))
+        .child(if response.is_json() {
+            json_view(&response.body).into_element()
+        } else {
+            text(pretty_body(&response.body))
+                .text_size(px(ui::font(11.5)))
+                .font_family(ui::mono())
+                .text_color(ui::ink())
+                .into_element()
+        });
+    list.into_element()
+}
+
+fn history_failure_view(failure: &RequestError) -> AnyElement {
+    let mut list = view().flex_col().gap(px(8.0));
+    let mut badges = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(ui::badge(failure.kind.clone(), ui::tok("destructive")))
+        .child(ui::badge(failure.phase.clone(), ui::muted()));
+    if !failure.code.trim().is_empty() {
+        // The original's own error type for this failure (module 99488), so a
+        // report can quote the same code the original's error panel uses.
+        badges = badges.child(ui::badge(
+            format!("错误码 {}", failure.code.trim()),
+            ui::muted(),
+        ));
+    }
+    list = list
+        .child(badges.child(ui::hint(format!("失败前等待 {} ms", failure.elapsed_ms))))
+        .child(
+            text(failure.message.clone())
+                .text_size(px(ui::font(12.0)))
+                .font_family(ui::mono())
+                .text_color(ui::ink()),
+        )
+        .child(ui::caption("怎么排查"))
+        .child(
+            text(failure.hint.clone())
+                .text_size(px(ui::font(11.5)))
+                .text_color(ui::ink()),
+        )
+        .child(ui::caption("原始错误链"));
+    let lines = history_error_detail_lines(failure);
+    if lines.is_empty() {
+        list = list.child(ui::hint("没有更详细的错误信息。"));
+    } else {
+        for line in lines {
+            list = list.child(
+                text(line)
+                    .text_size(px(ui::font(11.0)))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted()),
+            );
+        }
+    }
+    list.into_element()
 }
 
 fn render_mock(ctx: Ctx) -> AnyElement {
@@ -23758,34 +24571,46 @@ fn send_request(ctx: Ctx, id: Id) {
     let token = ctx.state.with(|s| s.begin_request(id, timeout_ms));
     ctx.bump();
     let request = crate::http::prepare_with(&api, env.as_ref(), &global_params);
-    // Remember what is about to go out so the 请求 tab can show the final
-    // address and headers, 全局参数 included.
-    if let Ok(prepared) = &request {
-        let sent = crate::model::SentRequest::from_prepared(prepared);
-        ctx.state.with(|s| {
-            if let Some(api) = s.ws.api_mut(id) {
-                api.last_sent = Some(sent);
-            }
-        });
-    }
+    // Snapshot the attempt before handing it to the worker. Prepared requests
+    // keep the actual headers and final address; a preparation failure still
+    // lists the parameters, headers and body the person meant to send, which
+    // is what makes the error understandable in 请求历史.
+    let sent = match &request {
+        Ok(prepared) => SentRequest::from_prepared(&api, env.as_ref(), &global_params, prepared),
+        Err(_) => SentRequest::from_api(&api, env.as_ref(), &global_params),
+    };
+    let name = api.name.clone();
+    let history_sent = sent.clone();
+    ctx.state.with(|s| {
+        if let Some(api) = s.ws.api_mut(id) {
+            api.last_sent = Some(sent);
+        }
+    });
     // The task is detached from the button that started it: a view that goes
     // away must not cancel the request and leave the interface stuck.
     Owner::detached().run(move || {
         spawn(async move {
-            let result = match request {
+            let attempt_started = Instant::now();
+            let result: Result<ResponseData, RequestError> = match request {
                 Ok(request) => {
                     let request_url = request.url.clone();
-                    match blocking(move || crate::http::send_prepared(&request)).await {
+                    match blocking(move || crate::http::send_prepared_detailed(&request)).await {
                         Ok(Ok(mut response)) => {
                             response.url = request_url;
                             Ok(response)
                         }
-                        Ok(Err(error)) => Err(error),
-                        Err(error) => Err(format!("请求任务失败：{error}")),
+                        Ok(Err(failure)) => Err(failure),
+                        Err(error) => {
+                            let mut failure =
+                                crate::http::failure_from_text(format!("请求任务失败：{error}"));
+                            failure.elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+                            Err(failure)
+                        }
                     }
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(crate::http::prepare_failure(error)),
             };
+            let mut history_saved = true;
             ctx.state.with(|s| {
                 // A newer send for this interface owns the response pane.
                 let newest = s.end_request(token);
@@ -23794,18 +24619,17 @@ fn send_request(ctx: Ctx, id: Id) {
                 }
                 match result {
                     Ok(response) => {
-                        let name = s.ws.api(id).map(|a| a.name.clone()).unwrap_or_default();
-                        let method = s.ws.api(id).map(|a| a.method.clone()).unwrap_or_default();
                         if let Some(api) = s.ws.api_mut(id) {
                             api.last_response = Some(response.clone());
                             api.last_error = None;
+                            api.last_failure = None;
                         }
                         let history_id = s.ws.alloc_id();
-                        s.ws.add_history(HistoryEntry {
+                        history_saved = s.ws.add_history(HistoryEntry {
                             id: history_id,
                             api_id: id,
                             name,
-                            method,
+                            method: history_sent.method.clone(),
                             url: response.url.clone(),
                             status: Some(response.status),
                             time_ms: response.time_ms,
@@ -23813,31 +24637,50 @@ fn send_request(ctx: Ctx, id: Id) {
                             at: now_label(),
                             error: None,
                             response: Some(response),
+                            sent: Some(history_sent),
+                            error_detail: None,
                         });
                         s.touch();
                     }
-                    Err(error) => {
+                    Err(failure) => {
+                        let headline = failure.headline();
                         if let Some(api) = s.ws.api_mut(id) {
-                            api.last_error = Some(error.clone());
+                            // The pane must describe this attempt, not the last
+                            // successful one: a stale body under a 发送失败
+                            // badge would hide the error the person is after.
+                            api.last_response = None;
+                            api.last_error = Some(headline.clone());
+                            api.last_failure = Some(failure.clone());
                         }
                         let history_id = s.ws.alloc_id();
                         s.ws.add_history(HistoryEntry {
                             id: history_id,
                             api_id: id,
-                            name: s.ws.api(id).map(|a| a.name.clone()).unwrap_or_default(),
-                            method: s.ws.api(id).map(|a| a.method.clone()).unwrap_or_default(),
-                            url: s.ws.api(id).map(|a| a.url.clone()).unwrap_or_default(),
+                            name,
+                            method: history_sent.method.clone(),
+                            url: history_sent.url.clone(),
                             status: None,
-                            time_ms: 0,
+                            time_ms: failure.elapsed_ms,
                             size: 0,
                             at: now_label(),
-                            error: Some(error.clone()),
+                            error: Some(headline),
                             response: None,
+                            sent: Some(history_sent),
+                            error_detail: Some(failure),
                         });
                         s.touch();
                     }
                 }
             });
+            if !history_saved {
+                // The original refuses to store a row over 2 MiB and tells the
+                // person (requestHistory.oversize); otherwise a very large
+                // response would silently vanish from 请求历史.
+                ctx.toast(
+                    "本次请求与响应内容过大，不会自动保存至「请求历史」中",
+                    ToastKind::Info,
+                );
+            }
             ctx.save();
             ctx.bump();
         });
@@ -23912,21 +24755,34 @@ fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
         .with(|s| s.begin_request(api_id, api.timeout_ms.max(1_000)));
     ctx.bump();
     let request = crate::http::prepare_with(&request_api, env.as_ref(), &global_params);
+    let sent = match &request {
+        Ok(prepared) => {
+            SentRequest::from_prepared(&request_api, env.as_ref(), &global_params, prepared)
+        }
+        Err(_) => SentRequest::from_api(&request_api, env.as_ref(), &global_params),
+    };
+    let interface_name = api.name.clone();
     Owner::detached().run(move || {
         spawn(async move {
-            let result = match request {
+            let attempt_started = Instant::now();
+            let result: Result<ResponseData, RequestError> = match request {
                 Ok(request) => {
                     let request_url = request.url.clone();
-                    match blocking(move || crate::http::send_prepared(&request)).await {
+                    match blocking(move || crate::http::send_prepared_detailed(&request)).await {
                         Ok(Ok(mut response)) => {
                             response.url = request_url;
                             Ok(response)
                         }
-                        Ok(Err(error)) => Err(error),
-                        Err(error) => Err(format!("请求任务失败：{error}")),
+                        Ok(Err(failure)) => Err(failure),
+                        Err(error) => {
+                            let mut failure =
+                                crate::http::failure_from_text(format!("请求任务失败：{error}"));
+                            failure.elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+                            Err(failure)
+                        }
                     }
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(crate::http::prepare_failure(error)),
             };
             ctx.state.with(|s| {
                 let newest = s.end_request(token);
@@ -23950,8 +24806,8 @@ fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
                         s.ws.add_history(HistoryEntry {
                             id: history_id,
                             api_id,
-                            name: s.ws.api(api_id).map(|a| a.name.clone()).unwrap_or_default(),
-                            method: api.method.clone(),
+                            name: interface_name,
+                            method: sent.method.clone(),
                             url: response.url.clone(),
                             status: Some(response.status),
                             time_ms: response.time_ms,
@@ -23959,19 +24815,38 @@ fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
                             at: now_label(),
                             error: None,
                             response: Some(response),
+                            sent: Some(sent),
+                            error_detail: None,
                         });
                         s.touch();
                     }
-                    Err(error) => {
+                    Err(failure) => {
+                        let headline = failure.headline();
                         if let Some(case) =
                             s.ws.api_mut(api_id)
                                 .and_then(|a| a.cases.iter_mut().find(|c| c.id == case_id))
                         {
+                            case.last_response = None;
                             case.last_passed = Some(false);
-                            case.last_checked = "请求失败".to_string();
+                            case.last_checked = format!("请求失败：{}", failure.kind);
                         }
+                        let history_id = s.ws.alloc_id();
+                        s.ws.add_history(HistoryEntry {
+                            id: history_id,
+                            api_id,
+                            name: interface_name,
+                            method: sent.method.clone(),
+                            url: sent.url.clone(),
+                            status: None,
+                            time_ms: failure.elapsed_ms,
+                            size: 0,
+                            at: now_label(),
+                            error: Some(headline),
+                            response: None,
+                            sent: Some(sent),
+                            error_detail: Some(failure),
+                        });
                         s.touch();
-                        let _ = error;
                     }
                 }
             });
@@ -24011,26 +24886,40 @@ fn run_all_cases(ctx: Ctx, api_id: Id) {
                 } else {
                     case.assertions.clone()
                 };
-                let request =
-                    match crate::http::prepare_with(&request_api, env.as_ref(), &global_params) {
-                        Ok(request) => request,
-                        Err(_) => {
-                            ctx.state.with(|s| {
-                                if let Some(case) =
-                                    s.ws.api_mut(api_id)
-                                        .and_then(|a| a.cases.iter_mut().find(|c| c.id == case.id))
-                                {
-                                    case.last_passed = Some(false);
-                                    case.last_checked = "请求失败".to_string();
-                                }
-                            });
-                            ctx.bump();
-                            continue;
+                let attempt_started = Instant::now();
+                let request = crate::http::prepare_with(&request_api, env.as_ref(), &global_params);
+                let sent = match &request {
+                    Ok(prepared) => SentRequest::from_prepared(
+                        &request_api,
+                        env.as_ref(),
+                        &global_params,
+                        prepared,
+                    ),
+                    Err(_) => SentRequest::from_api(&request_api, env.as_ref(), &global_params),
+                };
+                let result: Result<ResponseData, RequestError> = match request {
+                    Ok(request) => {
+                        let request_url = request.url.clone();
+                        match blocking(move || crate::http::send_prepared_detailed(&request)).await
+                        {
+                            Ok(Ok(mut response)) => {
+                                response.url = request_url;
+                                Ok(response)
+                            }
+                            Ok(Err(failure)) => Err(failure),
+                            Err(error) => {
+                                let mut failure = crate::http::failure_from_text(format!(
+                                    "请求任务失败：{error}"
+                                ));
+                                failure.elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+                                Err(failure)
+                            }
                         }
-                    };
-                let sent = blocking(move || crate::http::send_prepared(&request)).await;
-                match sent {
-                    Ok(Ok(response)) => {
+                    }
+                    Err(error) => Err(crate::http::prepare_failure(error)),
+                };
+                match result {
+                    Ok(response) => {
                         let checks: Vec<CheckResult> =
                             assertions.iter().map(|a| evaluate(a, &response)).collect();
                         let passed = checks.iter().all(|c| c.passed);
@@ -24048,7 +24937,7 @@ fn run_all_cases(ctx: Ctx, api_id: Id) {
                                 id: history_id,
                                 api_id,
                                 name: api.name.clone(),
-                                method: api.method.clone(),
+                                method: sent.method.clone(),
                                 url: response.url.clone(),
                                 status: Some(response.status),
                                 time_ms: response.time_ms,
@@ -24056,19 +24945,39 @@ fn run_all_cases(ctx: Ctx, api_id: Id) {
                                 at: now_label(),
                                 error: None,
                                 response: Some(response),
+                                sent: Some(sent),
+                                error_detail: None,
                             });
                             s.touch();
                         });
                     }
-                    _ => {
+                    Err(failure) => {
+                        let headline = failure.headline();
                         ctx.state.with(|s| {
                             if let Some(case) =
                                 s.ws.api_mut(api_id)
                                     .and_then(|a| a.cases.iter_mut().find(|c| c.id == case.id))
                             {
+                                case.last_response = None;
                                 case.last_passed = Some(false);
-                                case.last_checked = "请求失败".to_string();
+                                case.last_checked = format!("请求失败：{}", failure.kind);
                             }
+                            let history_id = s.ws.alloc_id();
+                            s.ws.add_history(HistoryEntry {
+                                id: history_id,
+                                api_id,
+                                name: api.name.clone(),
+                                method: sent.method.clone(),
+                                url: sent.url.clone(),
+                                status: None,
+                                time_ms: failure.elapsed_ms,
+                                size: 0,
+                                at: now_label(),
+                                error: Some(headline),
+                                response: None,
+                                sent: Some(sent),
+                                error_detail: Some(failure),
+                            });
                             s.touch();
                         });
                     }
@@ -24871,6 +25780,88 @@ mod tests {
     }
 
     #[test]
+    fn absolute_import_address_shows_only_the_interface_path() {
+        // attachments/picture-99.png and picture-100.png: the imported
+        // Hermes interface keeps http://127.0.0.1:8647, while the active
+        // environment is elsewhere. Both the 编辑 and 调试 bars must show the
+        // interface path, not the host.
+        let shown = address_path(
+            "http://127.0.0.1:8647/api/hermes/skills",
+            "http://192.168.5.9/agentic",
+        );
+        assert_eq!(shown.path, "/api/hermes/skills");
+        assert_eq!(shown.origin.as_deref(), Some("http://127.0.0.1:8647"));
+        assert!(!shown.uses_prefix);
+        assert!(!shown.path.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn absolute_import_address_keeps_its_query_in_the_shown_path() {
+        let shown = address_path(
+            "http://127.0.0.1:8647/api/hermes/skills?scope=market#top",
+            "",
+        );
+        assert_eq!(shown.path, "/api/hermes/skills?scope=market#top");
+        assert_eq!(shown.origin.as_deref(), Some("http://127.0.0.1:8647"));
+    }
+
+    #[test]
+    fn editing_the_shown_path_keeps_the_imported_server() {
+        let stored = store_address_path(
+            "/api/hermes/skills/other",
+            Some("http://127.0.0.1:8647"),
+            "http://192.168.5.9/agentic",
+            false,
+        );
+        assert_eq!(stored, "http://127.0.0.1:8647/api/hermes/skills/other");
+        // A pasted absolute address still wins over the stored origin.
+        assert_eq!(
+            store_address_path(
+                "https://other.test/v2/items",
+                Some("http://127.0.0.1:8647"),
+                "",
+                false
+            ),
+            "https://other.test/v2/items"
+        );
+        // Sending still goes to the imported server, not the environment
+        // prefix shown beside the path.
+        let mut env = crate::model::Environment {
+            id: 1,
+            name: "开发环境".to_string(),
+            vars: Vec::new(),
+        };
+        env.set_base_url("http://192.168.5.9/agentic");
+        assert_eq!(
+            crate::http::resolve_request_url(&stored, Some(&env)),
+            "http://127.0.0.1:8647/api/hermes/skills/other"
+        );
+    }
+
+    #[test]
+    fn editing_a_relative_address_still_uses_the_environment_prefix() {
+        assert_eq!(
+            store_address_path("/api/hermes/skills", None, "http://127.0.0.1:8647", true),
+            "{{baseUrl}}/api/hermes/skills"
+        );
+        let shown = address_path("{{baseUrl}}/v1/jobs", "https://api.test");
+        assert_eq!(shown.path, "/v1/jobs");
+        assert!(shown.origin.is_none());
+        assert!(shown.uses_prefix);
+    }
+
+    #[test]
+    fn environment_prefixed_absolute_address_loses_only_the_prefix() {
+        let shown = address_path(
+            "http://127.0.0.1:8647/api/hermes/skills",
+            "http://127.0.0.1:8647",
+        );
+        assert_eq!(shown.path, "/api/hermes/skills");
+        assert!(shown.origin.is_none());
+        assert!(shown.uses_prefix);
+    }
+
+    #[test]
     fn import_preview_can_add_to_an_existing_module_and_folder() {
         let mut ws = seed::demo_workspace();
         let (module, root) = ws.add_module("导入目标");
@@ -25090,6 +26081,67 @@ mod tests {
     }
 
     #[test]
+    fn the_seeded_failed_history_row_explains_itself() {
+        let ws = seed::demo_workspace();
+        let entry = ws.history.first().expect("seeded history");
+        let line = history_error_line(entry).expect("failed row has a headline");
+        assert!(line.contains("连接被拒绝"), "{line}");
+        assert_eq!(entry.status, None);
+        let failure = entry.error_detail.as_ref().expect("structured detail");
+        assert_eq!(failure.phase, "发送请求");
+        assert!(history_error_detail_lines(failure).len() >= 2);
+        assert!(failure.hint.contains("服务"), "{}", failure.hint);
+        let sent = entry.sent.as_ref().expect("request snapshot");
+        assert!(
+            sent.params
+                .iter()
+                .any(|param| param.name == "channel" && param.value == "web"),
+            "{:?}",
+            sent.params
+        );
+        assert!(sent.headers.iter().any(|(key, _)| key == "X-Request-Id"));
+        assert!(sent.body.contains("A-1024"));
+    }
+
+    #[test]
+    fn an_old_failed_row_falls_back_to_its_saved_message() {
+        let failure = RequestError {
+            message: "旧版只保存了这句话".to_string(),
+            ..RequestError::default()
+        };
+        assert_eq!(
+            history_error_detail_lines(&failure),
+            vec!["旧版只保存了这句话".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_history_record_opens_on_the_tab_the_original_selects() {
+        // Module 41314 @ 14,269,145: after loading a record the original moves
+        // from 参数 to Body when the saved request body's type is not None.
+        // A failed record opens on 错误详情 instead (this rebuild's change).
+        let ws = seed::demo_workspace();
+        let failed = ws.history.first().expect("seeded history");
+        assert_eq!(history_initial_tab(failed), HistoryTab::Response);
+
+        let mut ok = failed.clone();
+        ok.error = None;
+        ok.error_detail = None;
+        ok.sent = Some(SentRequest {
+            body_mode: "JSON".to_string(),
+            body: "{\"a\":1}".to_string(),
+            ..ok.sent.clone().expect("request snapshot")
+        });
+        assert_eq!(history_initial_tab(&ok), HistoryTab::Body);
+
+        if let Some(sent) = ok.sent.as_mut() {
+            sent.body_mode = "none".to_string();
+            sent.body.clear();
+        }
+        assert_eq!(history_initial_tab(&ok), HistoryTab::Params);
+    }
+
+    #[test]
     fn status_tone_keeps_five_hundred_and_up_red() {
         // The original's last numeric arm is `t >= 500` with no upper bound
         // (module 17951 function `f` at byte 115,752), so 6xx is red as well.
@@ -25136,9 +26188,13 @@ mod tests {
 
     #[test]
     fn the_response_divider_stops_at_its_limits() {
-        // A long downward drag cannot hide the panel: it keeps the
-        // original's rowMinSize, 338 px.
-        assert_eq!(response_height_for(300.0, 900.0, 987.0), 338.0);
+        // A downward drag that only just passes the minimum is clamped to
+        // the original's rowMinSize, 338 px.
+        assert_eq!(response_height_for(400.0, 100.0, 987.0), 338.0);
+        // A long downward drag folds the panel to collapseSize, 40 px: the
+        // pointer is 900 - 338 = 562 px past the clamped divider, well over
+        // threshold[0] (0.35) × 338 = 118.3 px.
+        assert_eq!(response_height_for(300.0, 900.0, 987.0), 40.0);
         // A long upward drag leaves room for the address bar and editor.
         assert_eq!(response_height_for(300.0, -2000.0, 987.0), 797.0);
         // A short window never produces a negative or too-small panel.
@@ -25146,6 +26202,25 @@ mod tests {
         // Starting from a stored height taller than the window shows is
         // pulled back to what fits before the first drag.
         assert_eq!(response_height_for(760.0, 0.0, 600.0), 410.0);
+    }
+
+    #[test]
+    fn the_response_folds_only_once_the_pointer_passes_the_original_threshold() {
+        // The original folds when the pointer is threshold[0] × rowMinSize
+        // = 118.3 px past the clamped divider (48579 byte 6,148). 100 px
+        // past the minimum is still 338.
+        assert_eq!(response_height_for(400.0, 162.0, 987.0), 338.0);
+        // 130 px past it folds to the 40 px collapse size.
+        assert_eq!(response_height_for(400.0, 192.0, 987.0), 40.0);
+        // A folded panel stays folded on a small lift and reopens to 338
+        // only after the same distance back up (byte 5,948).
+        assert_eq!(response_height_for(40.0, -50.0, 987.0), 40.0);
+        assert_eq!(response_height_for(40.0, -130.0, 987.0), 338.0);
+        // A saved 40 is drawn and read back as folded, and a fold saves the
+        // minimum rather than 40.
+        assert_eq!(response_effective_height(40.0, 987.0), 40.0);
+        assert_eq!(response_saved_height(40.0), 338.0);
+        assert_eq!(response_saved_height(398.5), 398.5);
     }
 
     #[test]

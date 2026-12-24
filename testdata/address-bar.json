@@ -1,0 +1,168 @@
+{
+ "version": 8,
+ "name": "Hermes 地址栏检查",
+ "project_id": "2243998-1198848-9353970",
+ "teams": [
+  {
+   "id": 496,
+   "name": "我的团队",
+   "description": "",
+   "created_at": ""
+  }
+ ],
+ "projects": [
+  {
+   "id": 501,
+   "team": 496,
+   "name": "Hermes 地址栏检查",
+   "description": "",
+   "favorite": true,
+   "updated_at": "",
+   "data": {}
+  }
+ ],
+ "active_team": 496,
+ "active_project": 501,
+ "modules": [
+  {
+   "id": 628,
+   "name": "hermes接口",
+   "mock_id": "5330463-4285361-2907907",
+   "expanded": true,
+   "description": "",
+   "root_folder": 629,
+   "show_apis": true,
+   "show_models": false,
+   "show_components": false
+  }
+ ],
+ "folders": [
+  {
+   "id": 629,
+   "name": "hermes接口",
+   "expanded": true,
+   "description": "",
+   "parent": null,
+   "module": 628
+  },
+  {
+   "id": 838,
+   "name": "Skills",
+   "expanded": true,
+   "description": "",
+   "parent": 629,
+   "module": 628
+  }
+ ],
+ "data_models": [],
+ "components": [],
+ "apis": [
+  {
+   "id": 839,
+   "name": "List installed skills（已安装技能列表）",
+   "folder": 838,
+   "kind": "Http",
+   "method": "GET",
+   "url": "http://127.0.0.1:8647/api/hermes/skills",
+   "description": "扫描当前 Profile 的 skills/，将 \"{name}\" 与 \"{name}_snapshot\" 合并为一行，并以扁平 skills[] 返回。",
+   "params": [
+    {
+     "enabled": true,
+     "key": "scope",
+     "value": "market",
+     "desc": "market（默认） | installed",
+     "kind": "string",
+     "required": false,
+     "children": []
+    }
+   ],
+   "headers": [],
+   "cookies": [],
+   "body_mode": "Json",
+   "body": "",
+   "body_rows": [],
+   "body_examples": [],
+   "selected_body_example": 0,
+   "auth": {
+    "kind": "None",
+    "token": "",
+    "username": "",
+    "password": "",
+    "key": "",
+    "value": "",
+    "add_to": "Header"
+   },
+   "tests": [],
+   "cases": [],
+   "response_example": "",
+   "responses": [
+    {
+     "status": 200,
+     "name": "成功",
+     "description": "",
+     "content_type": "application/json",
+     "headers": [],
+     "fields": [],
+     "examples": [],
+     "selected_example": 0
+    }
+   ],
+   "selected_response": 0,
+   "timeout_ms": 30000,
+   "mock_enabled": true,
+   "mock_status": 200,
+   "mock_body": "",
+   "mock_delay_ms": 0,
+   "mock_expectations": [],
+   "last_response": null,
+   "last_error": "",
+   "ws_messages": [],
+   "tags": []
+  }
+ ],
+ "environments": [
+  {
+   "id": 499,
+   "name": "开发环境",
+   "vars": [
+    {
+     "enabled": true,
+     "key": "baseUrl",
+     "value": "http://localhost:3000",
+     "desc": "接口根地址",
+     "kind": "string",
+     "required": false,
+     "children": []
+    }
+   ]
+  },
+  {
+   "id": 589,
+   "name": "开发环境",
+   "vars": [
+    {
+     "enabled": true,
+     "key": "baseUrl",
+     "value": "http://192.168.5.9/agentic",
+     "desc": "接口根地址",
+     "kind": "string",
+     "required": false,
+     "children": []
+    }
+   ]
+  }
+ ],
+ "global_vars": [],
+ "global_params": [],
+ "active_env": 589,
+ "suites": [],
+ "runs": [],
+ "history": [],
+ "next_id": 844,
+ "ui_sidebar_width": 291.89844,
+ "ui_response_height": 380.0,
+ "ui_theme_mode": "system",
+ "ui_theme_accent": "indigo",
+ "ui_theme_style": "default",
+ "ui_font_scale": 1.0
+}

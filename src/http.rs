@@ -10,8 +10,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Method;
 
 use crate::model::{
-    ApiDef, AuthAddTo, AuthKind, BodyMode, Environment, GlobalParam, KvRow, ResponseData,
-    SentRequest,
+    ApiDef, AuthAddTo, AuthKind, BodyMode, Environment, GlobalParam, KvRow, RequestError,
+    ResponseData, SentParam, SentRequest,
 };
 
 #[derive(Clone, Debug)]
@@ -157,31 +157,246 @@ fn row_wire_value(row: &KvRow) -> String {
 }
 
 impl SentRequest {
-    /// Describe a prepared request for the 请求 tab: the final address after
-    /// variables and global query parameters, every header that will be sent,
-    /// and the body as readable text.
-    pub fn from_prepared(req: &PreparedRequest) -> Self {
-        let body = match &req.body {
-            RequestBody::None => String::new(),
-            RequestBody::Raw(bytes) => String::from_utf8_lossy(bytes).to_string(),
-            RequestBody::Multipart(rows) => rows
-                .iter()
-                .map(|row| {
-                    if row.kind == "file" {
-                        format!("{} = 文件 {}", row.key, row.value)
-                    } else {
-                        format!("{} = {}", row.key, row_wire_value(row))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
-        Self {
-            method: req.method.clone(),
-            url: req.url.clone(),
-            headers: req.headers.clone(),
-            body,
+    /// Describe a prepared request for the 请求 tab and 请求历史: the final
+    /// address after variables and global query parameters, every header that
+    /// will be sent, the parameters split into path and query, and the body as
+    /// readable text.
+    pub fn from_prepared(
+        api: &ApiDef,
+        env: Option<&Environment>,
+        globals: &[GlobalParam],
+        req: &PreparedRequest,
+    ) -> Self {
+        let mut sent = Self::from_api(api, env, globals);
+        sent.method = req.method.clone();
+        sent.url = req.url.clone();
+        sent.headers = req.headers.clone();
+        sent.body = prepared_body_text(&req.body);
+        // The final address is the source of truth for query parameters: it
+        // already contains the interface's rows, 全局参数, the API-key query
+        // and anything the path placeholder resolved to.
+        sent.params.retain(|param| param.location == "path");
+        sent.params.extend(query_params_from_url(&req.url));
+        sent
+    }
+
+    /// Best-effort snapshot from the interface definition alone. Used when
+    /// preparing the request failed before a `PreparedRequest` existed: the
+    /// history row still lists the parameters and headers the person meant to
+    /// send, which is what makes the failure understandable.
+    pub fn from_api(api: &ApiDef, env: Option<&Environment>, globals: &[GlobalParam]) -> Self {
+        let url = resolve_request_url(api.url.trim(), env);
+        let mut params = path_params(api, env);
+        let from_url = query_params_from_url(&url);
+        if from_url.is_empty() {
+            params.extend(query_params_from_rows(api, env, globals));
+        } else {
+            params.extend(from_url);
         }
+        Self {
+            method: api.method.to_ascii_uppercase(),
+            url,
+            headers: intended_headers(api, env, globals),
+            body: body_text_for(api, env),
+            params,
+            cookies: resolved_rows(&api.cookies, env),
+            body_mode: api.body_mode.label().to_string(),
+            env: env.map(|env| env.name.clone()).unwrap_or_default(),
+            base_url: api.url.clone(),
+        }
+    }
+}
+
+fn prepared_body_text(body: &RequestBody) -> String {
+    match body {
+        RequestBody::None => String::new(),
+        RequestBody::Raw(bytes) => String::from_utf8_lossy(bytes).to_string(),
+        RequestBody::Multipart(rows) => rows
+            .iter()
+            .map(|row| {
+                if row.kind == "file" {
+                    format!("{} = 文件 {}", row.key, row.value)
+                } else {
+                    format!("{} = {}", row.key, row_wire_value(row))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// Enabled rows with their variables resolved, in declaration order.
+fn resolved_rows(rows: &[KvRow], env: Option<&Environment>) -> Vec<(String, String)> {
+    rows.iter()
+        .filter(|row| row.enabled && !row.key.trim().is_empty())
+        .map(|row| {
+            (
+                row.key.trim().to_string(),
+                resolve_vars(row.value.trim(), env),
+            )
+        })
+        .collect()
+}
+
+/// `{name}` placeholders that the interface fills from its 参数 table.
+fn path_params(api: &ApiDef, env: Option<&Environment>) -> Vec<SentParam> {
+    api.params
+        .iter()
+        .filter(|row| row.enabled && !row.key.trim().is_empty())
+        .filter(|row| api.url.contains(&format!("{{{}}}", row.key.trim())))
+        .map(|row| SentParam {
+            name: row.key.trim().to_string(),
+            value: resolve_vars(row.value.trim(), env),
+            location: "path".to_string(),
+        })
+        .collect()
+}
+
+/// Query parameters decoded from the final address, preserving their order.
+fn query_params_from_url(url: &str) -> Vec<SentParam> {
+    if let Ok(parsed) = url::Url::parse(url) {
+        return parsed
+            .query_pairs()
+            .map(|(name, value)| SentParam {
+                name: name.to_string(),
+                value: value.to_string(),
+                location: "query".to_string(),
+            })
+            .collect();
+    }
+    // A relative path that failed preparation still has a readable query.
+    match url.split_once('?') {
+        Some((_, query)) => url::form_urlencoded::parse(query.as_bytes())
+            .map(|(name, value)| SentParam {
+                name: name.to_string(),
+                value: value.to_string(),
+                location: "query".to_string(),
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Query parameters as defined on the interface plus the project's Query
+/// 全局参数, for an address that could not be parsed (usually a relative path
+/// that failed preparation).
+fn query_params_from_rows(
+    api: &ApiDef,
+    env: Option<&Environment>,
+    globals: &[GlobalParam],
+) -> Vec<SentParam> {
+    let mut out: Vec<SentParam> = api
+        .params
+        .iter()
+        .filter(|row| row.enabled && !row.key.trim().is_empty())
+        .filter(|row| !api.url.contains(&format!("{{{}}}", row.key.trim())))
+        .map(|row| SentParam {
+            name: row.key.trim().to_string(),
+            value: resolve_vars(row.value.trim(), env),
+            location: "query".to_string(),
+        })
+        .collect();
+    for global in effective_global_params(api, globals) {
+        if global.enabled && global.location.eq_ignore_ascii_case("Query") {
+            out.push(SentParam {
+                name: global.key.trim().to_string(),
+                value: resolve_vars(global.value.trim(), env),
+                location: "query".to_string(),
+            });
+        }
+    }
+    if api.auth.kind == AuthKind::ApiKey && api.auth.add_to == AuthAddTo::Query {
+        out.push(SentParam {
+            name: resolve_vars(&api.auth.key, env),
+            value: resolve_vars(&api.auth.value, env),
+            location: "query".to_string(),
+        });
+    }
+    out
+}
+
+/// The headers the interface intends to send, including Cookies, auth and
+/// 全局参数. Prepare failures often come from this list (an invalid name or
+/// value), so the history page shows it beside the error.
+fn intended_headers(
+    api: &ApiDef,
+    env: Option<&Environment>,
+    globals: &[GlobalParam],
+) -> Vec<(String, String)> {
+    let mut headers = resolved_rows(&api.headers, env);
+    let cookies = resolved_rows(&api.cookies, env);
+    if !cookies.is_empty() {
+        append_cookie_header(
+            &mut headers,
+            &cookies
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    let mut auth_header: Option<(String, String)> = None;
+    match api.auth.kind {
+        AuthKind::None => {}
+        AuthKind::Bearer => {
+            let token = resolve_vars(&api.auth.token, env);
+            if !token.is_empty() {
+                auth_header = Some(("Authorization".to_string(), format!("Bearer {token}")));
+            }
+        }
+        AuthKind::Basic => {
+            let user = resolve_vars(&api.auth.username, env);
+            let pass = resolve_vars(&api.auth.password, env);
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+            auth_header = Some(("Authorization".to_string(), format!("Basic {encoded}")));
+        }
+        AuthKind::ApiKey if api.auth.add_to == AuthAddTo::Header => {
+            let key = resolve_vars(&api.auth.key, env);
+            if !key.is_empty() {
+                auth_header = Some((key, resolve_vars(&api.auth.value, env)));
+            }
+        }
+        AuthKind::ApiKey => {}
+    }
+    if let Some((key, value)) = auth_header {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(&key));
+        headers.push((key, value));
+    }
+    // Header and Cookie 全局参数 are merged into this list. The scratch URL
+    // only exists because the same helper also merges Query rows, which the
+    // address snapshot already captures.
+    let mut scratch_url = resolve_request_url(api.url.trim(), env);
+    apply_global_params(
+        &mut scratch_url,
+        &mut headers,
+        &effective_global_params(api, globals),
+        env,
+    );
+    headers
+}
+
+fn body_text_for(api: &ApiDef, env: Option<&Environment>) -> String {
+    match api.body_mode {
+        BodyMode::None => String::new(),
+        BodyMode::FormUrlEncoded | BodyMode::Multipart if !api.body_rows.is_empty() => api
+            .body_rows
+            .iter()
+            .filter(|row| row.enabled && !row.key.trim().is_empty())
+            .map(|row| {
+                if row.kind == "file" {
+                    format!("{} = 文件 {}", row.key.trim(), row.value)
+                } else {
+                    format!(
+                        "{} = {}",
+                        row.key.trim(),
+                        resolve_vars(&row_wire_value(row), env)
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => resolve_vars(&api.body, env),
     }
 }
 
@@ -667,9 +882,19 @@ fn merge_global_form_body_params(
     }
 }
 
-pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
-    let method = Method::from_bytes(req.method.as_bytes())
-        .map_err(|_| format!("不支持的请求方法：{}", req.method))?;
+/// Send one prepared request and keep the failure's detail: the phase it
+/// failed in, the root cause from the error chain, and what to check. The
+/// history page stores all of it, which is what the person asked for after
+/// seeing only the address on a failed record.
+pub fn send_prepared_detailed(req: &PreparedRequest) -> Result<ResponseData, RequestError> {
+    let started = Instant::now();
+    let method = Method::from_bytes(req.method.as_bytes()).map_err(|_| {
+        classify_prepare(
+            format!("不支持的请求方法：{}", req.method),
+            "准备请求",
+            started,
+        )
+    })?;
 
     let mut builder: RequestBuilder = client()
         .request(method, &req.url)
@@ -677,14 +902,24 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
 
     let mut header_map = HeaderMap::new();
     for (k, v) in &req.headers {
-        let name = HeaderName::from_bytes(k.as_bytes())
-            .map_err(|_| format!("请求头名称不合法：{k}（只能包含字母、数字和 - _ . 等符号）"))?;
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+            classify_prepare(
+                format!("请求头名称不合法：{k}（只能包含字母、数字和 - _ . 等符号）"),
+                "准备请求",
+                started,
+            )
+        })?;
         // Write the value as UTF-8 bytes instead of `HeaderValue::from_str`,
         // which rejects everything above ASCII. A global header such as
         // `platform-user: 张三` used to be dropped here without any message,
         // so the request looked like it never carried the global parameters.
-        let value = HeaderValue::from_bytes(v.as_bytes())
-            .map_err(|_| format!("请求头 {k} 的值包含不能发送的字符：{v}"))?;
+        let value = HeaderValue::from_bytes(v.as_bytes()).map_err(|_| {
+            classify_prepare(
+                format!("请求头 {k} 的值包含不能发送的字符：{v}"),
+                "准备请求",
+                started,
+            )
+        })?;
         header_map.append(name, value);
     }
     builder = builder.headers(header_map);
@@ -698,7 +933,11 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
                 if row.kind == "file" && !row.value.trim().is_empty() {
                     let path = std::path::PathBuf::from(row.value.trim());
                     let bytes = std::fs::read(&path).map_err(|error| {
-                        format!("无法读取文件 {}：{error}", path.to_string_lossy())
+                        classify_prepare(
+                            format!("无法读取文件 {}：{error}", path.to_string_lossy()),
+                            "准备请求",
+                            started,
+                        )
                     })?;
                     let name = path
                         .file_name()
@@ -707,7 +946,13 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
                     let part = reqwest::blocking::multipart::Part::bytes(bytes)
                         .file_name(name)
                         .mime_str("application/octet-stream")
-                        .map_err(|error| format!("无法准备文件上传：{error}"))?;
+                        .map_err(|error| {
+                            classify_prepare(
+                                format!("无法准备文件上传：{error}"),
+                                "准备请求",
+                                started,
+                            )
+                        })?;
                     form = form.part(row.key.clone(), part);
                 } else {
                     form = form.text(row.key.clone(), row_wire_value(row));
@@ -717,8 +962,9 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
         }
     };
 
-    let started = Instant::now();
-    let resp = builder.send().map_err(|e| friendly_error(&e))?;
+    let resp = builder
+        .send()
+        .map_err(|e| send_failure(&e, req.timeout_ms, started))?;
     let elapsed = started.elapsed().as_millis() as u64;
 
     let status = resp.status();
@@ -737,9 +983,16 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
 
     let mut reader = resp.take(4 * 1024 * 1024);
     let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("读取响应失败：{e}"))?;
+    reader.read_to_end(&mut bytes).map_err(|e| RequestError {
+        kind: "读取响应失败".to_string(),
+        code: String::new(),
+        message: e.to_string(),
+        detail: format!("读取响应失败：{e}"),
+        hint: "响应已经开始返回，但读取中途断开。检查网络稳定性、服务端是否提前关闭连接，或调大超时时间后重试。"
+            .to_string(),
+        phase: "读取响应".to_string(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })?;
     let size = bytes.len() as u64;
     let mut body = String::from_utf8_lossy(&bytes).to_string();
     if body.len() > 1_500_000 {
@@ -763,16 +1016,148 @@ pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
     })
 }
 
-fn friendly_error(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        "请求超时，请检查服务是否可访问".to_string()
+/// The older entry point, kept for callers that only need a sentence.
+pub fn send_prepared(req: &PreparedRequest) -> Result<ResponseData, String> {
+    send_prepared_detailed(req).map_err(|failure| failure.headline())
+}
+
+/// Turn a message into a structured failure at 准备请求.
+pub fn prepare_failure(message: String) -> RequestError {
+    classify_prepare(message, "准备请求", Instant::now())
+}
+
+/// Turn a message that has no `reqwest::Error` behind it (a detached task
+/// that could not finish, for instance) into a structured failure.
+pub fn failure_from_text(message: String) -> RequestError {
+    classify_prepare(message, "发送请求", Instant::now())
+}
+
+fn classify_prepare(message: String, phase: &str, started: Instant) -> RequestError {
+    let mut failure = RequestError::classify(message, phase);
+    failure.elapsed_ms = started.elapsed().as_millis() as u64;
+    failure
+}
+
+/// Classify a send failure by its root cause, not only by
+/// `reqwest::Error::is_connect()`. Connection refused, DNS, TLS and an
+/// unreachable network are all "connect" errors to reqwest, yet they need
+/// very different advice.
+fn send_failure(e: &reqwest::Error, timeout_ms: u64, started: Instant) -> RequestError {
+    let causes = error_causes(e);
+    let detail = causes.join("\n");
+    let root = causes.last().cloned().unwrap_or_else(|| e.to_string());
+    let hay = causes.join(" ").to_lowercase();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    let (kind, message, hint): (&str, String, &str) = if e.is_timeout() || hay.contains("timed out")
+    {
+        (
+            "请求超时",
+            format!("在 {timeout_ms} ms 内没有收到响应"),
+            "服务可能较慢或网络不通。确认地址可访问后，可以在接口设置里调大超时时间再试。",
+        )
+    } else if hay.contains("connection refused") || hay.contains("os error 61") {
+        (
+            "连接被拒绝",
+            root,
+            "目标地址和端口没有服务在监听。确认服务已经启动，并检查地址、端口和当前环境的前置 URL。",
+        )
+    } else if hay.contains("dns")
+        || hay.contains("lookup address")
+        || hay.contains("nodename nor servname")
+        || hay.contains("name or service not known")
+        || hay.contains("no such host")
+    {
+        (
+            "域名解析失败",
+            root,
+            "域名没有解析到地址。检查域名拼写、网络和 DNS 设置，或先用 IP 地址试一次。",
+        )
+    } else if hay.contains("certificate")
+        || hay.contains("tls")
+        || hay.contains("handshake")
+        || hay.contains("ssl")
+    {
+        (
+            "TLS 握手失败",
+            root,
+            "证书校验或 TLS 握手没有通过。确认服务端证书有效、域名与证书一致；自签证书需要把根证书加入系统信任。",
+        )
+    } else if hay.contains("network is unreachable") || hay.contains("no route to host") {
+        (
+            "网络不可达",
+            root,
+            "当前网络到目标地址没有路由。检查代理、VPN 和网络环境后重试。",
+        )
+    } else if hay.contains("connection reset") || hay.contains("broken pipe") {
+        (
+            "连接被重置",
+            root,
+            "连接被对端中断。可能是服务端提前关闭连接、代理超时或网络抖动；稍后重试并查看服务端日志。",
+        )
+    } else if e.is_redirect() {
+        (
+            "重定向失败",
+            root,
+            "重定向次数过多或目标地址无效。检查服务端返回的 Location，或把地址改成最终地址。",
+        )
+    } else if e.is_body() {
+        (
+            "请求体发送失败",
+            root,
+            "请求体在发送过程中被中断。检查网络、文件上传大小和服务端的请求体限制。",
+        )
+    } else if e.is_decode() {
+        (
+            "响应解码失败",
+            root,
+            "服务端返回的内容无法按声明的编码读取。检查响应头里的 Content-Encoding 和服务端压缩设置。",
+        )
     } else if e.is_connect() {
-        format!("连接失败：{e}")
+        (
+            "连接失败",
+            root,
+            "无法建立连接。确认地址、端口、代理和网络都正确，并检查服务是否在运行。",
+        )
     } else if e.is_request() {
-        format!("请求无法发送：{e}")
+        (
+            "请求无法发送",
+            root,
+            "请求在发出前被拒绝。检查地址格式、请求头和请求体是否符合 HTTP 要求。",
+        )
     } else {
-        format!("请求失败：{e}")
+        (
+            "请求失败",
+            root,
+            "检查地址、网络和服务端状态；下面的原始错误给出了具体原因。",
+        )
+    };
+
+    RequestError {
+        kind: kind.to_string(),
+        code: RequestError::code_for_kind(kind).to_string(),
+        message,
+        detail,
+        hint: hint.to_string(),
+        phase: "发送请求".to_string(),
+        elapsed_ms,
     }
+}
+
+/// Every message in the error's `source()` chain, outermost first and without
+/// repeats. reqwest's Display often ends with the URL; the innermost cause is
+/// what actually explains a failure.
+fn error_causes(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = current {
+        let text = cause.to_string();
+        if !text.trim().is_empty() && !out.iter().any(|line| line == &text) {
+            out.push(text);
+        }
+        current = cause.source();
+    }
+    out
 }
 
 pub fn curl_command(req: &PreparedRequest) -> String {
@@ -1206,9 +1591,16 @@ mod tests {
             GlobalParam::new("Query", "source", "rustapi", ""),
         ];
         let req = prepare_with(&api, Some(&env), &params).unwrap();
-        let sent = SentRequest::from_prepared(&req);
+        let sent = SentRequest::from_prepared(&api, Some(&env), &params, &req);
         assert_eq!(sent.method, "GET");
         assert!(sent.url.contains("/users?source=rustapi"), "{}", sent.url);
+        assert!(
+            sent.params
+                .iter()
+                .any(|p| p.name == "source" && p.value == "rustapi" && p.location == "query"),
+            "{:?}",
+            sent.params
+        );
         let header = |name: &str| {
             sent.headers
                 .iter()
@@ -1231,6 +1623,127 @@ mod tests {
         };
         let error = send_prepared(&req).expect_err("a header name with Chinese is invalid");
         assert!(error.contains("请求头名称不合法"), "{error}");
+    }
+
+    #[test]
+    fn a_detailed_failure_names_the_phase_and_the_cause() {
+        let req = PreparedRequest {
+            method: "GET".to_string(),
+            url: "http://127.0.0.1:1/ping".to_string(),
+            headers: vec![("坏名字".to_string(), "value".to_string())],
+            body: RequestBody::None,
+            timeout_ms: 1_000,
+        };
+        let failure =
+            send_prepared_detailed(&req).expect_err("a header name with Chinese is invalid");
+        assert_eq!(failure.kind, "请求头不合法");
+        assert_eq!(failure.phase, "准备请求");
+        assert!(failure.hint.contains("请求头"), "{}", failure.hint);
+        assert!(failure.headline().contains("请求头名称不合法"));
+    }
+
+    #[test]
+    fn prepare_failures_are_classified_with_a_hint() {
+        let missing = prepare_failure("请求地址为空".to_string());
+        assert_eq!(missing.kind, "缺少请求地址");
+        assert!(!missing.hint.is_empty());
+        let bad = prepare_failure("地址需要以 http:// 或 https:// 开头：/x".to_string());
+        assert_eq!(bad.kind, "地址格式错误");
+        assert!(bad.hint.contains("前置 URL"), "{}", bad.hint);
+    }
+
+    #[test]
+    fn error_causes_reach_the_root_cause() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "error sending request")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let inner = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "Connection refused (os error 61)",
+        );
+        let causes = error_causes(&Outer(inner));
+        assert_eq!(
+            causes,
+            vec![
+                "error sending request".to_string(),
+                "Connection refused (os error 61)".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn sent_request_lists_path_and_query_parameters() {
+        let env = Environment {
+            vars: vec![KvRow::new("baseUrl", "https://api.test", "")],
+            ..env()
+        };
+        let mut api = ApiDef::empty(1, 1, "路径参数");
+        api.url = "{{baseUrl}}/users/{id}".to_string();
+        api.params = vec![KvRow::new("id", "42", ""), KvRow::new("limit", "10", "")];
+        let req = prepare_with(&api, Some(&env), &[]).unwrap();
+        let sent = SentRequest::from_prepared(&api, Some(&env), &[], &req);
+        let path = sent
+            .params
+            .iter()
+            .find(|p| p.name == "id")
+            .expect("path parameter");
+        assert_eq!(path.value, "42");
+        assert_eq!(path.location, "path");
+        let query = sent
+            .params
+            .iter()
+            .find(|p| p.name == "limit")
+            .expect("query parameter");
+        assert_eq!(query.value, "10");
+        assert_eq!(query.location, "query");
+        assert_eq!(sent.base_url, "{{baseUrl}}/users/{id}");
+    }
+
+    #[test]
+    fn a_failed_relative_address_still_lists_its_query() {
+        // Preparing this address fails (no scheme), so the history snapshot
+        // comes from the definition; its query must still be readable.
+        let mut api = ApiDef::empty(1, 1, "relative");
+        api.url = "/users?x=1".to_string();
+        let sent = SentRequest::from_api(&api, None, &[]);
+        assert_eq!(sent.url, "/users?x=1");
+        assert_eq!(sent.base_url, "/users?x=1");
+        assert!(
+            sent.params
+                .iter()
+                .any(|param| param.name == "x" && param.value == "1"),
+            "{:?}",
+            sent.params
+        );
+        assert_eq!(sent.method, "GET");
+    }
+
+    #[test]
+    fn a_refused_connection_is_named_with_a_hint() {
+        let req = PreparedRequest {
+            method: "GET".to_string(),
+            url: "http://127.0.0.1:1/ping".to_string(),
+            headers: Vec::new(),
+            body: RequestBody::None,
+            timeout_ms: 2_000,
+        };
+        let failure = send_prepared_detailed(&req).expect_err("nothing listens on port 1");
+        assert_eq!(failure.kind, "连接被拒绝", "{:?}", failure);
+        assert_eq!(failure.phase, "发送请求");
+        assert!(!failure.detail.is_empty());
+        assert!(failure.hint.contains("服务"), "{}", failure.hint);
+        assert!(failure.headline().contains("连接被拒绝"));
+        assert!(failure.elapsed_ms > 0);
     }
 
     #[test]

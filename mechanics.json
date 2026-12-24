@@ -678,11 +678,11 @@
       "source": "locale.zh-CN.afbdd220bc0b489d.js commonParameter.title.nameNotNull.message / positionWithNoRepeat; 15460.5fb9c7d4.async.js save validator @94,509"
     },
     {
-      "name": "上下分隔条命中带",
+      "name": "分隔条命中带",
       "group": "ui",
-      "value": "1 px 线 + 上下各 5 px，共 11 px；showResizerDot 时本体 4 px、padding 1px 0",
+      "value": "调试页点样式（默认 showResizerDot=true）：1 px padding + 4 px 本体 + 1 px padding = 6 px；关闭点样式时 5 px + 1 px + 5 px = 11 px",
       "unit": "px",
-      "source": "dist/renderer/75562.06930afc.css .split-pane__resizer--horizontal (padding:5px 0;top:-5px), .split-pane__resizer__body--horizontal (height:1px), --showDot (height:4px;padding:1px 0)"
+      "source": "dist/renderer/75562.06930afc.css .split-pane__resizer--horizontal @ 19320 (padding:5px 0), --showDot @ 19491 (padding:1px 0), body @ 20141 (height:1px), body--showDot @ 20544 (height:4px); debug call site dist/renderer/79267.4d713db6.async.js @ 28981 passes no showResizerDot"
     },
     {
       "name": "分隔条悬停/拖动色",
@@ -693,8 +693,128 @@
     {
       "name": "分隔条折叠",
       "group": "ui",
-      "value": "collapseSize 40 px；上下阈值 .35，并排阈值 .5",
-      "source": "dist/renderer/37730.9de4f892.async.js module 853241 layoutInits @ byte 2821; 48579.82db8387.async.js module 298158 collapse @ byte 5092, threshold @ 3830"
+      "value": "collapseSize 40 px；上下 threshold[0] .35、并排 .5；指针在被钳住的分隔线外再走 threshold×minSize（上下 118.3 px）时折叠到 40 px，反向同距离展开到 338 px，点占位条 expand(size×.5)",
+      "source": "dist/renderer/37730.9de4f892.async.js module 853241 layoutInits @ 2821 (collapseSize 40, threshold [.35,.5]), expand @ 3743; dist/renderer/48579.82db8387.async.js module 298158 threshold product @ 5646, pointer boundary @ 5845, left fold @ 6072, right fold @ 6148, reopen @ 5948, collapse @ 5092"
+    },
+    {
+      "name": "地址栏显示接口绝对地址",
+      "group": "ui",
+      "value": "编辑、调试与文档页都只显示接口路径（含 ?query 与 #fragment），不显示协议和主机前缀",
+      "source": "attachments/picture-99.png（调试栏 http://127.0.0.1:8647/api/hermes/skills）与 picture-100.png（编辑栏同一地址）；要求改为 /api/hermes/skills"
+    },
+    {
+      "name": "地址栏编辑保留导入主机",
+      "group": "ui",
+      "value": "改路径时保留导入时的协议+主机（http://127.0.0.1:8647），粘贴完整地址时以完整地址为准；发送目标不因显示而改变",
+      "source": "attachments/picture-99.png / picture-100.png；src/app.rs store_address_path；原版绝对地址不加环境前缀见 MECHANICS §2.12 getRequestBaseUrl"
+    },
+    {
+      "name": "地址栏显示绝对地址时的发送目标",
+      "group": "request",
+      "value": "仍使用接口自己的协议+主机；环境前置 URL 只用于相对路径",
+      "source": "MECHANICS §2.12 getRequestBaseUrl / getTargetFolderServerId；src/app.rs address_path 只改显示，src/http.rs resolve_request_url 对绝对地址不加前缀"
+    },
+    {
+      "name": "分隔条折叠触发距离",
+      "group": "ui",
+      "value": "338 × .35 = 118.3",
+      "unit": "px",
+      "source": "dist/renderer/48579.82db8387.async.js @ 5646 s=b*z[0],a=b*z[1]; @ 6148 y[1]&&!V&&o>0&&h>=a; z[1]=rowMinSize 338, b=threshold[0] .35 from 37730 @ 2821"
+    },
+    {
+      "name": "分隔条折叠尺寸",
+      "group": "ui",
+      "value": 40,
+      "unit": "px",
+      "source": "dist/renderer/37730.9de4f892.async.js @ 2821 collapseSize:40; @ 6572 fixedSize:P||[F.collapseSize,F.collapseSize]; 48579 @ 6148 folds to w[1]"
+    },
+    {
+      "name": "调试页分隔条配置",
+      "group": "ui",
+      "value": "showResizerDot 默认 true（调用点不覆盖）、fixedSize [40,40]、initFixedSide \"right\"、rowMinSize 338、initLastPaneSizePercentage .5",
+      "source": "dist/renderer/79267.4d713db6.async.js @ 28981 fixedSize:[40,40],isShowSplitBtn; @ 29054 initFixedSide:...:\"right\"; 37730 defaults @ 2706/2738/2821"
+    },
+    {
+      "name": "折叠后的占位条与展开",
+      "group": "ui",
+      "value": "40 px 可点击占位条（响应 · 点击展开），点击后 expand(size × .5) 回到分隔区 50%",
+      "source": "dist/renderer/37730.9de4f892.async.js @ 3706 collapsedCompRender/ea, @ 3743 n(i*M) expand(size*.5), @ 4211 writing-mode:vertical-rl, @ 4289 apiRunnerSplitPane.response"
+    },
+    {
+      "name": "折叠是否持久化",
+      "group": "ui",
+      "value": "原版折叠是组件本地状态，不写 apiRunner.lastTabPaneSize；重建版松手时保存 338 px，重开在 338 px",
+      "source": "dist/renderer/37730.9de4f892.async.js @ 1654 lastTabPaneSize; app/src/app.rs response_saved_height"
+    },
+    {
+      "name": "分隔条点样式",
+      "group": "ui",
+      "value": "4 px 本体 + 1 px padding；1em 三点图标（viewBox 0 0 1024 1024）；点静止 --ui-text-color-secondary，悬停/拖动 #d9d9d9",
+      "source": "dist/renderer/75562.06930afc.css @ 19527 padding:1px 0, @ 20544 height:4px, @ 20662 dot display:inline, @ 19874 color:#d9d9d9"
+    },
+    {
+      "name": "分隔条命中带（重建版）",
+      "group": "ui",
+      "value": 9,
+      "unit": "px",
+      "source": "nsh-base 0.7.2 src/resizable/resize_handle.rs HANDLE_PADDING=4, HANDLE_SIZE=1 (straddling band 1+4*2); the original dot style is 6 px (see 分隔条命中带)"
+    },
+    {
+      "name": "请求历史保存的内容",
+      "group": "history",
+      "value": "请求与响应：实际发送地址、Path/Query 参数（已替换变量）、请求头、Cookie、请求体，以及失败时的错误分类、阶段、根因链和排查建议",
+      "source": "app.asar zh-CN locale：保存请求结果到云端 @ 105752833；本次请求与响应内容过大，不会自动保存至“请求历史” @ 105753304；重建版 app/src/model.rs HistoryEntry.sent / error_detail"
+    },
+    {
+      "name": "请求历史保留条数",
+      "group": "history",
+      "value": 500,
+      "unit": "条",
+      "source": "app.asar dist/renderer/49490.15d6add6.async.js module 382812 createLocalRequestHistory @ 52008297：r.length>=500 时 c(r.slice(499).map(e=>e.id)) 再插入（slice(499) @ 52008479）；查询不带 projectId，所以是本机全部本地历史；重建版 app/src/model.rs MAX_LOCAL_HISTORY=500"
+    },
+    {
+      "name": "请求历史单条体积门槛",
+      "group": "history",
+      "value": 2097152,
+      "unit": "字节",
+      "source": "app.asar 49490.15d6add6.async.js createLocalRequestHistory @ 52008350：t>2097152||t+JSON.stringify(detail).length>2097152 就不保存（2 MiB）；重建版 app/src/model.rs HISTORY_MAX_BYTES / history_entry_fits"
+    },
+    {
+      "name": "请求历史过大提示",
+      "group": "history",
+      "value": "本次请求与响应内容过大，不会自动保存至「请求历史」中",
+      "source": "app.asar zh-CN locale requestHistory.oversize @ 105753304；单接口发送未保存时 app/src/app.rs ctx.toast(ToastKind::Info) 沿用同义文案"
+    },
+    {
+      "name": "请求失败的错误分类",
+      "group": "history",
+      "value": "连接被拒绝、域名解析失败、TLS 握手失败、网络不可达、连接被重置、请求超时、重定向失败、请求体发送失败、响应解码失败、请求头不合法、地址格式错误、文件读取失败、请求任务失败",
+      "source": "app/src/http.rs send_failure / model.rs RequestError::classify；结构参照原版错误详情（错误类型 @ 105554778、可能的原因 @ 105387865）"
+    },
+    {
+      "name": "请求历史列表的错误摘要",
+      "group": "history",
+      "value": "不显示；错误只在右侧详情页显示",
+      "unit": "行",
+      "source": "用户反馈 attachments/picture-102.png（OCR：左侧历史行两行“连接失败：error sending request for url …”把行撑高）：app/src/app.rs history_list 只保留方法/名称/状态/地址/时间/耗时"
+    },
+    {
+      "name": "请求历史详情页的默认页签",
+      "group": "history",
+      "value": "成功且保存的请求有请求体时打开“请求体”，否则打开“请求参数”；失败记录在重建版打开“错误详情”（有意差异）",
+      "source": "dist/renderer/49490.15d6add6.async.js module 41314 at asar 14,265,367: useState(ParameterTabs.Params) @ 14,268,010, requestBody.type!==None @ 14,269,881, setActiveTab(Body) @ 14,269,912"
+    },
+    {
+      "name": "请求历史详情页的头部",
+      "group": "history",
+      "value": "接口名（可点）、作者、运行于 {time}；重建版没有人名，显示“运行于 {时间}”",
+      "source": "module 41314: runningAt @ 14,278,605; locale requestHistory.runningAt = '{name}，运行于 {time}' @ 105,752,923 block"
+    },
+    {
+      "name": "请求历史失败的错误码",
+      "group": "history",
+      "value": "ECONNREFUSED / ENOTFOUND / ETIMEDOUT / ELANREFUSED；其它重建版分类留空，不伪造原版的 APP_BIZ_UNKNOWN_ERROR",
+      "source": "module 99488 @ asar 102,362,839 (enum values @ 102,362,907-102,363,470): connectPortFailed=ECONNREFUSED, resolveHostFailed=ENOTFOUND, connectIpFailed=ETIMEDOUT, connectLanFailed=ELANREFUSED"
     }
   ]
 }

@@ -834,23 +834,31 @@ About 组件，`checkingForUpdate` @ **97,596,120**、`AVAILABLE FOR DOWNLOAD` @
   `forceAutoUpdateVersion` / `meta.severity` 强制更新字段没有实现。
 
 
-### 2.15 调试页请求/响应分隔条（`apiRunnerSplitPane`，本轮按字节反编译）
+### 2.15 调试页请求/响应分隔条（apiRunnerSplitPane）
 
-原生主程序（§1.1）没有分隔条代码：10 个函数里只有 `entry` 和
-`sub_100000608` 有函数体，`native_strings_find` 对 setting / message /
-response / 高度 / 分隔 等均为 0 条。分隔条在渲染进程的两个 webpack chunk 里：
+原生主程序（§1.1）没有分隔条代码：本轮再次用 `core_target_open` 打开
+`/Applications/Apifox.app/Contents/MacOS/Apifox`（SHA-256
+`4fe2b060…54faa`，69,200 字节），`native_functions_list` 仍是 10 个函数，
+`native_function_pseudocode` 逐个读完仍只有 `entry` @0x1000005A8 与
+`sub_100000608` @0x100000608 有函数体；`native_strings_find` 对 setting /
+response / 分隔 均为 0 条。分隔条在渲染进程的 webpack chunk 里：
 
 | 东西 | 地址（文件 + chunk / 模块 + 字节） |
 | --- | --- |
 | 包装组件 `B`（导出 `Ay`） | `dist/renderer/37730.9de4f892.async.js`，chunk **37730**，module **853241**，函数体从 **1,158** 开始 |
-| 默认方向与 50% 初值 | 同文件 **2,706**：`initLastPaneSizePercentage:M=.5,showResizerDot:T=!0,...defaultDirection:B="horizontal"` |
+| 默认方向 / 50% / 点 | 同文件 **2,706**：`initLastPaneSizePercentage:M=.5,showResizerDot:T=!0,...defaultDirection:B="horizontal"` |
 | 布局初值 | 同文件 **2,821**：`layoutInits:F={colMinSize:100,rowMinSize:338,collapseSize:40,threshold:[.35,.5]}` |
 | 传给底层分隔组件的 `minSize` | 同文件 **6,501**：`minSize:y||($?[F.rowMinSize,F.rowMinSize]:[F.colMinSize,F.colMinSize])` |
+| 传给底层的折叠与阈值 | 同文件 **6,392** `collapse:[!0,!0]`、**6,459** `threshold:$?F.threshold[0]:F.threshold[1]`、**6,572** `fixedSize:P\|\|[F.collapseSize,F.collapseSize]` |
 | 方向持久化 | 同文件 **1,624 / 1,654 / 1,681**：`apiRunner.layoutDirection` 只接受 `["vertical","horizontal","none"]`；`apiRunner.lastTabPaneSize` 存数字，NaN 丢弃 |
+| 折叠后的占位条与展开 | 同文件 **3,706**（`collapsedCompRender` / 点击 `ea`）、**3,743** `n(i*M)` 即 `expand(size × .5)`、**4,211** `writing-mode:vertical-rl`、**4,289** `apiRunnerSplitPane.response` |
+| 调试页调用点 | `dist/renderer/79267.4d713db6.async.js` **28,981** `fixedSize:[40,40],isShowSplitBtn:!tI`、**29,054** `initFixedSide:id\|\|ts?void 0:"right"`；没有传 `showResizerDot`，所以用默认 **true**，也没有传 `layoutInits`**
 | 底层可拖分隔组件 | `dist/renderer/48579.82db8387.async.js`，chunk **48579**，module **298158**；`forwardRef` 从 **3,690** 起 |
 | 组件默认值 | 同文件 **3,739–3,830**：`initSize:d,minSize:z=[100,100],fixedSize:w=[50,50],collapse:y=[!1,!1],threshold:b=.5` |
-| 左右/上下尺寸钳制 | 同文件 **4,564 / 4,587**：先 `t=Y.current*e`，再 `t<z[0]&&(i=e-(t=z[0]))`、`i<z[1]&&(t=e-(i=z[1]))` |
-| 折叠与复位 | 同文件 **5,092** `collapse:e=>`、**5,262** `hidden:e=>`、**5,344** `reset:()=>` |
+| 拖动换算 `K` | 同文件 **5,590**；阈值乘积 **5,646** `s=b*z[0],a=b*z[1]`；边界换算 **5,845** `_+=p=…clientY-t.top`（把边界对到指针，而不是累加位移） |
+| 折叠与复位 | 同文件 **5,092** `collapse:e=>`、**5,226** `hidden:e=>`、**5,344** `reset:()=>`、**5,419** `expand:e=>` |
+| 两个方向的折叠判定 | 同文件 **6,072** `y[0]&&!V&&o<0&&h>=s`（折叠上/左）、**6,148** `y[1]&&!V&&o>0&&h>=a`（折叠下/右） |
+| 分隔条样式 | `dist/renderer/75562.06930afc.css`：`.split-pane__resizer--horizontal` @ **19,320**（`padding:5px 0;top:-5px`、`cursor:ns-resize`）、`--showDot` @ **19,491**（`padding:1px 0`）、本体 @ **20,141**（`height:1px`）、`--showDot` 本体 @ **20,544**（`height:4px`）、三点 @ **20,662**（`display:inline`）、悬停/拖动点色 @ **19,874**（`#d9d9d9`） |
 
 **真实数值与规则**
 
@@ -858,38 +866,169 @@ response / 高度 / 分隔 等均为 0 条。分隔条在渲染进程的两个 w
   （`vertical`）**338 px**（`rowMinSize`）。`minSize` 同时作用于两个窗格，所以
   上下布局时请求区和响应区都不能小于 338 px。
 - 初始大小：`initLastPaneSizePercentage: .5`，即分隔容器高度的 **50%**；没有
-  存过 `apiRunner.lastTabPaneSize` 时用它。这个比例在挂载后由
-  `V.current.size*i` 写入。
-- 折叠：`collapseSize: 40`，上下布局阈值 `threshold[0] = .35`、并排
-  `threshold[1] = .5`；拖到阈值以下时折叠成 40 px，双击/按钮复位。
-- 分隔条本身（`dist/renderer/75562.06930afc.css`）：
+  存过 `apiRunner.lastTabPaneSize` 时用它。
+- 折叠尺寸：`collapseSize: 40`。折叠不是“拖到阈值以下”就发生，而是比较
+  **指针离开被钳住的分隔线的距离**（`h=Math.abs(p)`，`p=clientY-t.top`）与
+  `threshold × minSize`：上下布局 `threshold[0] = .35`、`minSize 338`，即
+  **118.3 px**。指针在 338 px 下限之外再多走 **≥ 118.3 px** 时，被压缩的
+  那一侧直接变 **40 px**（`fixedSize`），并触发 `onFixedSideChange`。
+  重叠写法是 `_ = l + p`：边界跟着指针走，所以慢慢拖过下限后继续拖，
+  指针与边界的距离会一直累加，最终也会触发折叠。
+- 折叠后：包装组件把该窗格换成一个可点击的占位条（`collapsedCompRender`），
+  点击 `expand(size × .5)` 回到分隔区的 **50%**；折叠侧保存在组件本地状态
+  （`er`/`el`，`initFixedSide`），**不写** `apiRunner.lastTabPaneSize`。
+  从折叠条上继续拖：指针反向走满同一个 **118.3 px** 时展开到 **338 px**
+  （`o<0 && "right"===V && h>=a`）。
+- 分隔条本身（`75562.06930afc.css`）：
   - 上下布局 `.split-pane__resizer--horizontal`：`padding:5px 0; top:-5px`，
-    本体 `.split-pane__resizer__body--horizontal` **1 px** 高、100% 宽；命中
-    区共 **11 px**（5 + 1 + 5），跨在分隔线上。
-  - `showResizerDot` 时本体改为 **4 px** 高、`padding:1px 0`，并显示一个
-    **1em** 的三点拖拽图标（`viewBox 0 0 1024 1024`，模块 36414 / 210992），
-    拖动或悬停时颜色 `#d9d9d9`。
+    本体 1 px 高；命中区 **11 px**（5 + 1 + 5），跨在分隔线上。
+  - **调试页用的是点样式**：调用点没有传 `showResizerDot`，默认 `true`，
+    于是 resizer 变 `padding:1px 0`、本体 **4 px**，命中区 **6 px**
+    （1 + 4 + 1），并在本体里显示一个 **1em** 的三点拖拽图标（`viewBox
+    0 0 1024 1024`，模块 36414 / 210992）；点静止色
+    `var(--ui-text-color-secondary)`，悬停/拖动 `#d9d9d9`。
   - 静止色 `var(--ui-table-border-color)`，悬停/拖动 `var(--ui-primary-base)`；
     `z-index:11`，悬停/拖动 `12`。
   - 并排布局是镜像：`width:1px; padding:0 5px; left:-5px`，光标 `ew-resize`。
 - 方向默认 `horizontal`，但可切换 `vertical` / `none` 并持久化；`none` 时不再
   分栏，两段纵向排列。
 
-**重建版据此改了什么（本轮）**
+> 更正：上一轮把“11 px”当成调试页的命中带。11 px 是 **关闭点样式**时的值；
+> 调试页（79267）没有覆盖 `showResizerDot`，实际是 **6 px 命中带 + 4 px 本体 +
+> 三点图标**。本轮按这一条改了实现与文档。
 
-- `RESPONSE_MIN_H` 从实现值 **120** 改为原版上下布局的 `rowMinSize`
-  **338 px**。
-- 新增 `RESPONSE_INIT_PCT = 0.5` 与 `response_default_height()`：没有存过高度
-  的 workspace（`ui_response_height = 0`）按分隔区高度的 **50%** 打开；旧的
-  固定 300 px 会被 `clamp` 拉到 338。
-- `response_effective_height()` 统一“0 → 50%、否则 clamp 到 [338, 窗口可容纳]”；
-  拖动起点、松手保存、双击复位、拖动读数都走同一条公式。
-- 新建 workspace / 演示数据 / seed 的 `ui_response_height` 改成 **0**（自动
-  50%），旧存档保留原值并按 338 下限修正。
-- 保留的差异：重建版用 `nsh_base::ResizeHandle`，命中带固定 **9 px**（4 + 1
-  + 4）而不是原版的 11 px；可见拖拽件是 **64×5 px** 圆角条而不是原版的 4 px
-  本体 + 三点图标；原版的 40 px 折叠和 `.35/.5` 阈值尚未实现；`RESPONSE_CHROME_H
-  = 190` 是重建版为地址栏/标签栏留的自身值，不是原版数值。
+**重建版据此改了什么**
+
+- `RESPONSE_MIN_H` = 原版上下布局的 `rowMinSize` **338 px**；
+  `RESPONSE_INIT_PCT = 0.5`。
+- 新增 `RESPONSE_COLLAPSED_H = 40`（`collapseSize`）、
+  `RESPONSE_COLLAPSE_PCT = 0.35`、`RESPONSE_COLLAPSE_AT = 338 × .35 = 118.3`
+  （阈值乘积）。
+- `response_height_for()` 完全按原版的判定：指针越过 338 px 后，超出部分
+  **≥ 118.3 px** 才折叠到 **40 px**；折叠状态下反向拖 **≥ 118.3 px** 展开到
+  **338 px**；其余情况钳在 338 px。拖动起点、松手保存、双击复位都走这条公式。
+- 折叠时不再画响应内容，改为 **40 px** 的「响应 · 点击展开」条；点击它按
+  `expand(size × .5)` 回到 **50%**。折叠是临时视图状态：松手保存的是
+  **338 px**（原版不写 `lastTabPaneSize`），重开应用不会停在 40 px 的缝里。
+- 分隔条外观改成调试页的点样式：**4 px 本体 + 三点手柄**，静止用
+  `--ui-table-border-color`，悬停/拖动本体用主色、点用 `#d9d9d9`。
+- 保留的差异：`nsh_base::ResizeHandle` 的命中带固定 **9 px**（1 + 4×2），
+  不能做成原版的 **6 px**（点样式）或 **11 px**（关点样式），所以命中带比
+  点样式宽 3 px；拖动换算是 `start - drag_by`（累积位移），与原版“边界跟
+  指针”在越过 338 px 之后等价，但没有实现“请求区也 338 px 下限”和向上
+  折叠请求区；`RESPONSE_CHROME_H = 190` 是重建版给地址栏/标签栏留的自身值。
+
+### 2.16 请求历史的本地保存上限与体积门槛（模块 382812）
+
+原版把一条请求结果写进本地历史时走 `createLocalRequestHistory`：
+`dist/renderer/49490.15d6add6.async.js` 模块 **382812**，函数名 @ asar 字节
+**52,008,297**，`responseSize||0` @ **52,008,350**，`slice(499)` @ **52,008,479**。
+按原始字节取出后用 `core_text_read` 复核（见 §4 本轮记录），源码是：
+
+```js
+async createLocalRequestHistory(e){
+  let t=e.result.response.responseSize||0;
+  if(t>2097152||t+JSON.stringify(e.detail).length>2097152)return!1;
+  let r=await s();
+  return r.length>=500&&await c(r.slice(499).map(e=>e.id)),
+         await n(q(e)),!0
+}
+```
+
+- **体积门槛 2 MiB**：`2097152` = 2 × 1024 × 1024。响应字节数
+  `responseSize` 超过 2 MiB，或响应字节数 + 请求详情 JSON 的字符数超过
+  2 MiB，就**不写**历史并返回 `false`；原版 UI 用 `requestHistory.oversize`
+  （@ 105,753,304）提示“本次请求与响应内容过大，不会自动保存至‘请求历史’中”。
+- **保留 500 条**：写入前若已有 `r.length >= 500` 条，先
+  `bulkDelete(r.slice(499).map(e=>e.id))`，即删掉第 500 条及更旧的，再插入新行。
+  列表查询 `queryLocalRequestHistoryList` 用 `.reverse().toArray()`，最新在前，
+  所以稳定保持 **500** 条。
+- 查询 `s()` 不带 `projectId`，所以这 500 条是**本机全部本地历史**的上限，
+  不是每个项目各 500 条；团队历史另走服务端 `teamRequestHistoryList`。
+- 历史只保存小于门槛的内容，避免本地库被大响应撑大。
+
+**重建版据此改了什么**（本轮）：
+
+- `src/model.rs` 新增 `MAX_LOCAL_HISTORY = 500`、`HISTORY_MAX_BYTES = 2_097_152`
+  与 `history_entry_fits(entry)`：响应字节数 `entry.size`（即
+  `ResponseData.size`）加 `sent` 快照 JSON 的字节数，超过 2 MiB 即拒绝。
+- `State::add_history` 改为返回 `bool`：不满足体积门槛时不插入；插入后
+  `truncate(500)`。原来是硬编码 `truncate(80)`，且没有体积门槛。
+- 单接口发送完成但历史未保存时，调试页弹出与原版同义的提示
+  “本次请求与响应内容过大，不会自动保存至「请求历史」中”（`ToastKind::Info`）。
+- 用例/套件运行仍走同一个 `add_history` 门槛，但不额外弹提示，避免连续运行时
+  盖住“测试用例运行完成”。
+
+### 2.17 请求历史详情页：结构、默认页签与错误码（模块 41314 / 99488）
+
+本轮先按地址重读了原生主程序（§1.1），再顺引用到渲染进程的请求历史详情页：
+`dist/renderer/49490.15d6add6.async.js` 模块 **41314** 在 asar 字节
+**14,265,367**（`default` 导出组件 `eG` @ **14,282,715**）；打开这个页签的
+入口在模块 **752160** @ **51,929,220**（`n.bind(n,41314)` @ **51,929,192**，
+`openTab` 的 key 由 `requestHistory` 加记录 id 组成）。
+
+页面结构（按字节读出的 JSX）：
+
+- **加载**：`await tu(a)`（本地）@ **14,269,596**、`await td(a,t)`（团队）
+  @ **14,269,608**；把 `detail.url / detail.method / detail.responseId /
+  detail.commonParameters / detail.parameterGroup / detail.securityScheme`
+  写回表单 @ **14,269,702**，所以一条记录能完整复现当时的请求。
+- **默认页签**：先 `useState(M.ParameterTabs.Params)` @ **14,268,010**；
+  加载后若 `detail.requestBody.type` 存在且不为 `None`
+  （`requestBody.type!==ee.yA.None` @ **14,269,881**），执行
+  `tt(M.ParameterTabs.Body)` @ **14,269,912**。GET/无请求体停在参数页。
+- **失败记录**：`tn({requestError:e})` @ **14,270,273** 把错误放进响应面板
+  并清空 `e9`，响应面板显示错误而不是响应体。
+- **头部**：接口名（有 `apiDetailId` 时是可点链接）、作者头像与名字、
+  `runningAt` 文案（`{name}，运行于 {time}`，locale 区块 @ 105,752,923 的
+  `requestHistory.runningAt`）与时间，时间读 `e3.runningAt`
+  @ **14,278,605**。
+- **分隔**：`fixedSize:[40,40]` @ **14,279,009**，与调试页共用
+  `apiRunnerSplitPane` 的 338 px 下限和 50% 初始高度（§2.15）。
+- **响应区**：记录未加载完时整块不渲染（`t2!==ei||!t1` @ **14,281,109**；
+  `ei` 是“未加载”哨兵），加载完把保存的 `result` 交给响应面板（模块 711862）；
+  请求错误由同一个面板的“请求错误”视图显示。响应面板“实际请求”页签的文案
+  在 locale @ **105,369,999**。
+
+**错误类型枚举**：模块 **99488** @ asar 字节 **102,362,839**（导出 `N`），
+把错误类型映射成错误码（枚举值 @ **102,362,907–102,363,470**）：
+
+| 类型 | 码 |
+| --- | --- |
+| connectAgentServerFailed | AGENT_SERVER_UNREACHABLE |
+| resolveHostFailed | ENOTFOUND |
+| connectLanFailed | ELANREFUSED |
+| connectIpFailed | ETIMEDOUT |
+| connectPortFailed | ECONNREFUSED |
+| connectSystemProxyFailed | APP_BIZ_SYSTEM_PROXY_ERROR |
+| connectCustomProxyFailed | APP_BIZ_CUSTOM_PROXY_ERROR |
+| connectLocalMockFailed | CONNECT_LOCAL_MOCK_ERROR |
+| cannotHasBodyInGetOrHead | CANNOT_HAS_BODY_IN_GET_OR_HEAD |
+| chromeExpansionNotFound | CHROME_EXPANSION_NOT_FOUND |
+| maxBodyLengthLimit | MAX_BODY_LENGTH_LIMIT |
+| unknown | APP_BIZ_UNKNOWN_ERROR |
+| cors | ERR_PM_CORS |
+| mixedContent | ERR_PM_MIXED_CONTENT |
+
+错误面板下方是 `apiText.response.error.help`“查看可能的原因及解决方案”
+@ **105,380,455**，说明正文按类型取
+`apiText.response.error.message.<CODE>`；面板标题是 `message.requestError`
+“请求错误”。
+
+**重建版据此改了什么**（本轮）：
+
+- `RequestError` 新增 `code`（`#[serde(default)]`）：`code_for_kind` 只把有
+  精确对应的四类映射成 `ECONNREFUSED` / `ENOTFOUND` / `ETIMEDOUT` /
+  `ELANREFUSED`；TLS、连接重置、准备失败等重建版更细的分类留空，不冒充原版
+  没有产生过的码（原版对不认识的类型才落到 `APP_BIZ_UNKNOWN_ERROR`）。
+  发送失败与旧记录派生都会写入该字段。
+- 历史详情头部改成“运行于 {时间}”，与原版 `requestHistory.runningAt` 一致
+  （不带人名：重建版没有成员体系）。
+- 打开一条成功记录时，若当时有请求体，默认落在“请求体”页签（原版
+  `requestBody.type !== None → Body`）；没有请求体才落“请求参数”。失败记录
+  仍默认“错误详情”，这是上一轮按用户反馈保留的有意差异。
+- 错误详情页在分类、阶段旁边显示“错误码 ECONNREFUSED”等徽标，便于对照原版
+  错误面板与文档。
 
 ## 3. 重建版据此做的改动
 
@@ -1226,8 +1365,123 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 - 结论：自动保存照常每 5 秒写盘，只是不再重绘页面；“已保存”时间等下次真实
   交互时刷新。这不是原版行为，而是重建版对 NSH 重建模型的处理（§4 记录）。
 
+### 3.13 请求历史的请求快照与错误详情（本轮修复）
+
+**问题**：历史行只保存了方法、地址、状态、耗时和一句 `error`。发送失败时详情页只剩地址；
+准备阶段的失败（地址为空、地址格式、请求头非法）连实际参数都没有，无法判断当时发出去的是什么。
+
+**原版证据**（`/Applications/Apifox.app/Contents/Resources/app.asar`，zh-CN locale，静态读取，未运行原版）：
+
+- 一条历史同时保存请求和响应：`requestHistory.share.description` @ **105,752,833**
+  （“保存请求结果到云端”）；`requestHistory.oversize` @ **105,753,304**
+  （“本次请求与响应内容过大，不会自动保存至‘请求历史’中”）。
+- 本地上限 500 条：`requestHistory.guideTips` @ **105,753,537**
+  （“我的请求历史会保留在本地，同一产品端最近发起的 500 条单接口请求记录会自动保存”）。
+- 记录在详情页查看：`requestHistory.selectTips` @ **105,753,468**。
+- 原版错误面板按“错误类型 / 可能的原因 / 解决方案”分段：`team.runner.detect.errorType`
+  @ **105,554,778**、`possibleCauses` @ **105,387,865**。重建版沿用同样的信息层次
+  （分类、根因链、排查建议），文案是重建版自拟，不是原版逐字文本。
+- “请求参数”标签在 `app.asar` @ **105,372,210**、**105,376,515**。
+
+**实现**（`src/model.rs` / `src/http.rs` / `src/app.rs`）：
+
+- `model::SentRequest` 增加 `params: Vec<SentParam>`（`name`、`value`、`location=path|query`）、
+  `cookies`、`body_mode`、`env`、`base_url`；`HistoryEntry` 增加 `sent` 与
+  `error_detail: RequestError{kind,message,detail,hint,phase,elapsed_ms}`，都带
+  `#[serde(default)]`，旧存档缺字段仍能读。
+- `http::SentRequest::from_prepared(api, env, globals, req)`：Path 值取 `api.params` 中
+  `{name}` 占位符并按环境变量替换；Query 以最终 URL 的 query 为准，因此全局参数、
+  API-Key query 和路径替换后的结果都在里面。`from_api` 在准备失败、还没有
+  `PreparedRequest` 时给出“本来要发”的参数/请求头/请求体快照。
+- `http::send_prepared_detailed` 返回结构化 `RequestError`；旧的 `send_prepared` 保留原签名
+  （返回 `headline()`），现有调用和测试不受影响。准备阶段错误经
+  `RequestError::classify` 按文案归类；网络错误由 `send_failure` 按
+  `reqwest::Error::source()` 链的根因归类，`detail` 保存整条链（逐行、去重），
+  `message` 取链尾根因。
+- 分类：连接被拒绝、域名解析失败、TLS 握手失败、网络不可达、连接被重置、请求超时、
+  重定向失败、请求体发送失败、响应解码失败、请求头不合法、地址格式错误、
+  缺少请求地址、文件读取失败、文件上传准备失败、请求任务失败。
+- UI：历史列表只显示方法、名称、状态、地址与耗时，**不显示错误摘要**（§6 按附件
+  截图修正）；详情页固定头部（方法/名称/状态/耗时/时间/最终 URL/环境/接口地址），页签
+  **请求参数 / 请求头 / 请求体 / 错误详情**。失败记录点开默认进“错误详情”，
+  成功记录默认进“请求参数”；在其他页签上方保留错误卡片（进入错误详情时不重复）。
+  旧记录没有 `sent`/`error_detail` 时，从保存的 `error` 文案派生分类与建议，
+  并明确提示“重新发送一次后可见完整内容”。
+- 调试页“请求”页签也增加参数表；发送失败时“响应体”页签显示同一错误详情。
+
+**常量与限制**：
+
+- 历史上限已按 §2.16 的 `MAX_LOCAL_HISTORY` 改为 **500 条**（本机全部本地历史，
+  与原版一致）；超过 **2 MiB** 的响应（响应字节 + 请求快照 JSON）不写入，
+  单接口发送时提示“本次请求与响应内容过大…”。
+- 单次响应最多读 4 MiB、展示截断 1.5 MiB（原有）。
+- 错误分类依据错误链文本匹配，不是原版枚举；提示文案为重建版自拟。
+- 旧记录只能从一句话派生，无法恢复当时真实的请求参数；页面会说明这一点。
+
+**测试**：
+
+- `http::tests::a_detailed_failure_names_the_phase_and_the_cause`
+- `http::tests::prepare_failures_are_classified_with_a_hint`
+- `http::tests::a_refused_connection_is_named_with_a_hint`
+- `http::tests::error_causes_reach_the_root_cause`
+- `http::tests::sent_request_lists_path_and_query_parameters`
+- `http::tests::a_failed_relative_address_still_lists_its_query`
+- `model::tests::an_old_history_row_reads_without_the_new_request_snapshot`
+- `model::tests::an_old_failed_row_still_gets_a_kind_and_a_hint`
+- `model::tests::a_failed_history_row_keeps_parameters_and_the_error_chain`
+- `model::tests::the_history_store_keeps_the_newest_500_rows`
+- `model::tests::a_row_over_two_mebibytes_is_not_saved`
+- `model::tests::the_request_snapshot_counts_towards_the_two_mebibyte_limit`
+- `app::tests::the_seeded_failed_history_row_explains_itself`
+- `app::tests::an_old_failed_row_falls_back_to_its_saved_message`
+- `app::tests::a_history_record_opens_on_the_tab_the_original_selects`
+- `model::tests::a_failure_carries_the_originals_error_code_when_one_matches`
+
+**本轮补充**（§2.17）：成功记录有请求体时默认打开「请求体」，没有才打开
+「请求参数」；失败记录的 `RequestError.code` 按模块 99488 的枚举只映射四类，
+错误详情显示“错误码 …”，头部时间改为“运行于 …”。
+
 ## 4. 验证
 
+- 本轮（请求历史详情页）反编译复核：`core_target_open` 重开 SHA-256
+  **4fe2b060…54faa** 的 `/Applications/Apifox.app/Contents/MacOS/Apifox`
+  （69,200 字节），`native_functions_list` 仍为 **10** 个函数；
+  `native_function_pseudocode` 逐个读完 10 个地址（`entry` @ **0x1000005A8**、
+  `sub_100000608` @ **0x100000608** 有真实函数体，其余 7 个是 12 字节导入桩），
+  `native_strings_find` 对 `apifox|setting|message` **0 条**，原生层没有历史
+  逻辑。顺引用到详情页模块 **41314** @ asar **14,265,367** 与错误枚举模块
+  **99488** @ **102,362,839**，并用原始字节复核了 §2.17 的地址（Params
+  **14,268,010**、Body **14,269,912**、`runningAt` **14,278,605**、
+  `fixedSize` **14,279,009**、响应区 **14,281,109**、错误码
+  **102,362,907–102,363,470**）。
+- 改动后 `cargo fmt`、`cargo build` 通过；`cargo test` **190** 项库测试 +
+  7 个集成测试二进制全过（新增
+  `app::tests::a_history_record_opens_on_the_tab_the_original_selects` 与
+  `model::tests::a_failure_carries_the_originals_error_code_when_one_matches`）。
+- 截图核对（macOS Vision OCR）：`RUSTAPI_PREVIEW=history RUSTAPI_HISTORY_INDEX=0`
+  显示“运行于 12-11 22:06:41”和“发送请求 错误码 ECONNREFUSED”；索引 4
+  （POST 创建用户）默认落在“请求体”，索引 1（GET 获取用户列表）默认落在
+  “请求参数”并列出 3 个 Query 参数。
+- `rebuild_check`：build passed，app-screenshot passed（2782×1694，约 68% 相似），
+  mechanics passed（132 个值，132 有来源，1 个估算）。
+
+- 本轮（请求历史上限）反编译复核：`core_target_open` 重开 SHA-256
+  **4fe2b060…54faa** 的 `/Applications/Apifox.app/Contents/MacOS/Apifox`（69,200
+  字节），`native_functions_list` 仍为 **10** 个函数；用
+  `native_function_pseudocode` 逐个读完 10 个地址（`entry` @ **0x1000005A8**、
+  `sub_100000608` @ **0x100000608** 有真实函数体，其余 7 个是 12 字节导入桩，
+  `__mh_execute_header` 是头部符号），`native_strings_find` 对
+  `response|status|mock|setting|message|port|http|history|example` **0 条**，
+  `native_strings_browse` 全文件仍只有 `ELECTRON_RUN_AS_NODE` @
+  **0x1000007C4** 与 `/dev/null` @ **0x1000007D9**，所以历史规则不在原生层。
+- 顺引用到渲染进程本地历史 store：`dist/renderer/49490.15d6add6.async.js`
+  模块 **382812**，`createLocalRequestHistory` @ asar **52,008,297**、
+  `responseSize||0` @ **52,008,350**、`slice(499)` @ **52,008,479**；
+  从 asar 原字节 `dd` 出 900 字节（`/tmp/apifox-history-store-snippet.txt`，
+  SHA-256 `2c95e756…29d4`）后用 `core_text_read` 复核，得到 §2.16 的两个值：
+  **500 条**与 **2,097,152 字节**。
+- 本轮改动后 `cargo fmt`、`cargo build` 通过；`cargo test --lib` **188 项**
+  全过（含新增 3 项历史门槛测试）。
 - 本轮更新器反编译：`core_target_open` 重开 SHA-256 **4fe2b060…54faa** 的
   `/Applications/Apifox.app/Contents/MacOS/Apifox`；`native_functions_list`
   仍为 **10** 个函数，`native_strings_find` 对 `update`、`version`、`release`、
@@ -1466,14 +1720,115 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 | 最小高度 | **338 px**（原版上下布局 `rowMinSize`） | `RESPONSE_MIN_H`；§2.15，37730 module 853241 @ 2,821 / 6,501 |
 | 初始/复位高度 | 分隔区高度的 **50%**，且不低于 338 px | `response_default_height`；§2.15，37730 @ 2,706（`initLastPaneSizePercentage: .5`） |
 | 为地址栏和请求编辑器预留 | **190 px**（900 pt 窗口最高 710 px） | `RESPONSE_CHROME_H`（重建版自身值） |
-| 抓握条 | **64 × 5 px**，圆角 3 px；静止时主题色 45% 透明度，悬停/拖动实色 | `response_resizer` 的 grip（与原版 4 px 本体 + 三点图标不同，见 §2.15） |
+| 抓握条 | 调试页点样式：**4 px 本体 + 三点手柄**（每点 2 px），本体静止主题线色、悬停/拖动主色 | `response_resizer` / `grip_dot`；§2.15，CSS 20,544 / 20,662 / 19,874、79267 调用点未关点样式 |
 | 双击恢复默认 | 位移 < **3 px** 且两次点击间隔 < **350 ms** | `on_drag_end` |
 
 本轮在渲染 bundle 里定位到了原来的分隔条组件（§2.15）：上下布局的
 `rowMinSize` 是 **338 px**、初始比例 **50%**、折叠尺寸 **40 px**、阈值
-**.35/.5**，命中带 **11 px**（1 px 线 + 5 px 两侧）。因此 120 / 300 不再是
-estimated，已按 338 / 50% 改写；`RESPONSE_CHROME_H = 190` 仍是重建版自己为
-地址栏和请求编辑器留的高度，不是原版数值。原版的 40 px 折叠与 11 px 命中带
-尚未实现，README/§2.15 记为差异。
-本轮 `mechanics.json` 的 3 条 estimated 分隔条记录已替换为有来源的 338 / 50%
-数值；`cargo test --lib` 与 `rebuild_check` 的结果见本轮构建记录。
+**.35/.5**。上一轮把命中带写成 **11 px**（1 px 线 + 5 px 两侧），那是
+`showResizerDot=false` 的值；调试页调用点（79267）没有覆盖该属性，默认
+`true`，实际命中带是 **6 px**（1 px padding + 4 px 本体 + 1 px padding）
+并显示三点图标。`RESPONSE_CHROME_H = 190` 仍是重建版自己为地址栏和请求
+编辑器留的高度，不是原版数值。
+
+### 4.1 40 px 折叠与点样式（2026-12-22，按 §2.15 落地）
+
+上一轮只做了 338 px 下限和 50% 初值，原版的 **40 px 折叠**、**118.3 px
+折叠阈值**和**三点手柄**没有实现。本轮按地址重读了原生程序（仍只有
+`entry` 与 `sub_100000608` 有函数体）和渲染 bundle，补上：
+
+| 规则 | 值 | 来源 |
+| --- | --- | --- |
+| 折叠尺寸 | **40 px** | `RESPONSE_COLLAPSED_H`；37730 @ 2,821 `collapseSize:40` |
+| 折叠阈值 | `threshold[0] .35 × rowMinSize 338` = **118.3 px** | `RESPONSE_COLLAPSE_AT`；48579 @ 5,646 `s=b*z[0],a=b*z[1]`、@ 6,148 `h>=a` |
+| 折叠判定 | 指针在 338 px 下限外再走 **≥ 118.3 px** → 40 px | `response_height_for`；48579 @ 5,845 边界跟指针 |
+| 折叠后展开 | 反向拖 **≥ 118.3 px** → 338 px；点占位条 → **50%** | 48579 @ 5,948；37730 @ 3,743 `expand(size × .5)` |
+| 折叠条 | **40 px** 高，内容「响应 · 点击展开」 | `response_collapsed_strip`；37730 @ 3,706 |
+| 折叠持久化 | 折叠是视图状态，保存 **338 px** | `response_saved_height`；37730 @ 1,654 只存 `lastTabPaneSize` |
+| 手柄 | **4 px 本体 + 三点**；静止线色，悬停/拖动主色 / `#d9d9d9` | `response_resizer` / `grip_dot`；79267 @ 28,981（点样式默认开）、CSS 20,544 / 20,662 / 19,874 |
+| 命中带 | `ResizeHandle` 固定 **9 px**，原版点样式 **6 px**、关点样式 **11 px** | 差异保留（§2.15） |
+
+单元测试：`the_response_divider_stops_at_its_limits`（长距离下拖变成 40）、
+`the_response_folds_only_once_the_pointer_passes_the_original_threshold`
+（100 px 不折、130 px 折、折叠后 50 px 不展、130 px 展开）、
+`the_response_panel_opens_at_half_the_split_area`（保存的 40 读回折叠、
+折叠保存 338）。`cargo test --lib` 通过 173 项；截图预览
+`RUSTAPI_PREVIEW=responsecollapsed` 实际渲染出 40 px 的占位条，
+`responseresize` 渲染出 4 px 主色本体与三个白点。
+
+上一轮 `mechanics.json` 的 3 条 estimated 分隔条记录已替换为有来源的 338 /
+50% 数值；本轮再修正命中带并新增折叠触发距离、折叠条、调试页配置等条目。
+
+## 5. 地址栏只显示接口路径（2026-12-24，按附件截图修正）
+
+附件 `attachments/picture-99.png`（调试）与 `attachments/picture-100.png`（编辑）
+是重建版的真实截图，OCR 读数：
+
+| 页面 | 修改前地址栏 | 依据 |
+| --- | --- | --- |
+| 调试 | 前缀芯片 `http://192.168.5.9/agentic`，输入框 `http://127.0.0.1:8647/api/hermes/skills` | picture-99，地址栏 y≈0.850 |
+| 编辑 | 输入框 `http://127.0.0.1:8647/api/hermes/skills`，无前缀芯片 | picture-100，地址栏 y≈0.783 |
+
+要求：调试时输入框不应再显示 `127.0.0.1` 前缀，而应直接显示接口地址
+`/api/hermes/skills`；编辑模式也不要显示环境的前缀信息。
+
+规则（`app/src/app.rs`）：
+
+| 规则 | 值 | 来源 |
+| --- | --- | --- |
+| 显示的地址 | 绝对地址只显示 scheme/host 之后的路径，含 `?query` 与 `#fragment` | `address_path` / `split_absolute_address` |
+| 调试页环境芯片 | 保留，仍显示当前环境的前置 URL（照片里是 `http://192.168.5.9/agentic`） | `address_bar` 的 `prefix_display` |
+| 编辑页 | 没有环境芯片，只有 `/api/hermes/skills` | `address_bar` 的 `else` 分支 |
+| 文档页路径行 | 与地址栏一致，只显示路径 | `render_api_docs` 的 `path_display` |
+| 改路径后的存储 | 保留导入时的协议 + 主机，只替换路径（`http://127.0.0.1:8647/api/hermes/skills/other`） | `store_address_path` |
+| 粘贴完整地址 | 以粘贴的绝对地址为准 | `store_address_path` 的首个分支 |
+| `{{变量}}` 地址 | 原样保存，交给变量解析 | 同上 |
+| 发送目标 | 不变：绝对地址仍直接请求它自己的主机；环境前缀只用于相对路径 | `http.rs::resolve_request_url`（§2.12） |
+
+这是重建版自己的显示适配：原版把接口只存成路径（§2.12），而重建版在导入的
+OpenAPI server 与当前环境不同的时候会保留完整地址（
+`import_keeps_its_own_server_when_the_environment_is_elsewhere`）。因此地址栏
+把这段完整地址折回路径显示，编辑时再把原主机接回去。
+
+验证：
+
+- `cargo test --lib`：172 项通过，其中新增 5 项地址栏测试；
+- `editing_the_shown_path_keeps_the_imported_server` 同时断言发送仍解析为
+  `http://127.0.0.1:8647/api/hermes/skills/other`，不会改用环境前缀；
+- 用 `testdata/address-bar.json`（Hermes 接口 + 192.168 环境前缀）分别以
+  `RUSTAPI_PREVIEW=runmode`、`params` 截图：调试栏显示
+  `http://192.168.5.9/agentic` 芯片 + `/api/hermes/skills`，编辑栏只显示
+  `/api/hermes/skills`。
+
+发送目标按原版的服务选择规则保持不变：原版按接口/目录的 `serverId` 选服务
+（§2.12 `getTargetFolderServerId`），导入文档的服务器与当前环境不同时，请求
+仍走该服务器；重建版用绝对地址代替这条固定服务。因此本次只改显示，环境
+前置 URL 只对相对路径生效。
+
+## 6. 请求历史左侧不再显示错误详情（2026-12-24，按附件截图修正）
+
+附件 `attachments/picture-102.png` 是重建版的真实截图。OCR 读数（左栏 x≈0.09–0.28）：
+
+| 位置 | 修改前 | 依据 |
+| --- | --- | --- |
+| 左侧历史行 | 方法 + 名称 + 状态，地址下一行再显示 2 行红色 `× 连接失败：error sending request for url …`，然后才是时间与耗时 | picture-102，行高被错误文本撑成 4 行（y≈0.745 / 0.736 / 0.722） |
+| 右侧详情 | 已完整显示「错误详情」页签、分类、排查建议、原始错误链 | picture-102，x≈0.30–0.75，y≈0.78–0.56 |
+
+要求：左侧列表不要显示详细错误信息，错误只在右侧详情显示。
+
+实现（`app/src/app.rs::history_list`）：
+
+- 删除列表行的错误块（`history_error_line` 的 2 行红色文本与 `icons::Close` 图标）；
+- 行内保留 **方法标签、接口名称、失败/状态码徽标、地址、时间、耗时**，失败行仍有红色
+  「失败」徽标，一眼可分辨；
+- 右侧 `render_history` 完全保留错误卡片、`错误详情` 页签与 `history_failure_view` 的
+  分类 / 排查建议 / 原始错误链；失败记录点开仍默认进「错误详情」；
+- `history_error_line` 仍用于默认页签与详情页标题，不再参与列表绘制。
+
+验证：
+
+- `cargo build` 通过；
+- `RUSTAPI_PREVIEW=history RUSTAPI_HISTORY_TAB=params` 截图
+  `app/shots/history-left-clean.png`，OCR 左栏只剩方法、名称、地址、状态与时间，
+  不含任何 `连接失败` / `error sending request` 文本；右栏仍有完整错误详情；
+- `cargo test --lib` 全部通过（列表行为不加单元断言，避免把 UI 布局写死）。

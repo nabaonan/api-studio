@@ -5,8 +5,8 @@ use serde_json::json;
 use crate::model::{
     evaluate, now_label, ApiCase, ApiDef, ApiKind, AssertKind, Assertion, Auth, AuthKind, BodyMode,
     CheckResult, ComponentDef, DataModel, Environment, Folder, GlobalParam, HistoryEntry, KvRow,
-    ModelField, ResponseData, ResponseDefinition, ResponseHeader, RunReport, RunStatus, StepResult,
-    TestSuite, Workspace,
+    ModelField, RequestError, ResponseData, ResponseDefinition, ResponseHeader, RunReport,
+    RunStatus, SentParam, SentRequest, StepResult, TestSuite, Workspace,
 };
 
 fn resp(status: u16, text: &str, body: serde_json::Value, time_ms: u64) -> ResponseData {
@@ -741,39 +741,100 @@ pub fn demo_workspace() -> Workspace {
     ws.runs.push(failed_run);
 
     // -- history ------------------------------------------------------------
-    for (i, (api_id, method, url, status, ms, size)) in [
-        (
-            list_id,
-            "GET",
-            "{{baseUrl}}/users?_limit=10",
-            200,
-            128,
-            1034,
-        ),
-        (detail_id, "GET", "{{baseUrl}}/users/1", 200, 84, 402),
-        (posts_id, "GET", "{{baseUrl}}/posts?_limit=6", 200, 112, 618),
-        (create_id, "POST", "{{baseUrl}}/users", 201, 96, 118),
+    let history_env = ws.request_environment();
+    let history_globals = ws.global_params.clone();
+    for (i, (api_id, method, status, ms, size)) in [
+        (list_id, "GET", 200, 128, 1034),
+        (detail_id, "GET", 200, 84, 402),
+        (posts_id, "GET", 200, 112, 618),
+        (create_id, "POST", 201, 96, 118),
     ]
     .iter()
     .enumerate()
     {
         let history_id = ws.alloc_id();
         let api = ws.api(*api_id).unwrap();
+        let sent = SentRequest::from_api(api, history_env.as_ref(), &history_globals);
         let response = api.last_response.clone();
         ws.history.push(HistoryEntry {
             id: history_id,
             api_id: *api_id,
             name: api.name.clone(),
             method: method.to_string(),
-            url: url.to_string(),
+            url: sent.url.clone(),
             status: Some(*status),
             time_ms: *ms,
             size: *size,
             at: format!("12-11 2{}:{:02}:{:02}", 1 + i, 36 - i * 4, 12 + i * 7),
             error: None,
             response,
+            sent: Some(sent),
+            error_detail: None,
         });
     }
+    // One failed record on top: 请求历史 must explain *why* a send failed and
+    // list the parameters that went with it, not only the address. This is
+    // the same shape a real failed send writes.
+    let failed_sent = SentRequest {
+        method: "POST".to_string(),
+        url: "http://127.0.0.1:8647/api/orders?channel=web&sign=9f2c41".to_string(),
+        headers: vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-Request-Id".to_string(), "req_7f31a9".to_string()),
+        ],
+        body: "{\n  \"sku\": \"A-1024\",\n  \"quantity\": 2\n}".to_string(),
+        params: vec![
+            SentParam {
+                name: "channel".to_string(),
+                value: "web".to_string(),
+                location: "query".to_string(),
+            },
+            SentParam {
+                name: "sign".to_string(),
+                value: "9f2c41".to_string(),
+                location: "query".to_string(),
+            },
+        ],
+        cookies: vec![("session".to_string(), "abc123".to_string())],
+        body_mode: "JSON".to_string(),
+        env: history_env
+            .as_ref()
+            .map(|env| env.name.clone())
+            .unwrap_or_default(),
+        base_url: "http://127.0.0.1:8647/api/orders".to_string(),
+    };
+    let failed_history_id = ws.alloc_id();
+    ws.history.insert(
+        0,
+        HistoryEntry {
+            id: failed_history_id,
+            api_id: create_id,
+            name: "创建订单".to_string(),
+            method: "POST".to_string(),
+            url: failed_sent.url.clone(),
+            status: None,
+            time_ms: 14,
+            size: 0,
+            at: "12-11 22:06:41".to_string(),
+            error: Some("连接被拒绝：tcp connect error: Connection refused (os error 61)".to_string()),
+            response: None,
+            sent: Some(failed_sent),
+            error_detail: Some(RequestError {
+                kind: "连接被拒绝".to_string(),
+                code: "ECONNREFUSED".to_string(),
+                message: "tcp connect error: Connection refused (os error 61)".to_string(),
+                detail: "error sending request for url (http://127.0.0.1:8647/api/orders?channel=web&sign=9f2c41)\n\
+                         error trying to connect: tcp connect error: Connection refused (os error 61)\n\
+                         tcp connect error: Connection refused (os error 61)\n\
+                         Connection refused (os error 61)"
+                    .to_string(),
+                hint: "目标地址和端口没有服务在监听。确认服务已经启动，并检查地址、端口和当前环境的前置 URL。"
+                    .to_string(),
+                phase: "发送请求".to_string(),
+                elapsed_ms: 14,
+            }),
+        },
+    );
 
     // Every demo interface is Mock-addressable; ones without a saved body
     // return generated sample data.
