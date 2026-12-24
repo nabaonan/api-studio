@@ -100,6 +100,10 @@ pub fn blank_workspace() -> Workspace {
         ui_theme_accent: "blue".to_string(),
         ui_theme_style: "default".to_string(),
         ui_font_scale: 1.0,
+        request_timeout_ms: 0,
+        ssl_validate: false,
+        follow_redirects: true,
+        send_no_cache: false,
     }
 }
 

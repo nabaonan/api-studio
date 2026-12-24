@@ -1156,6 +1156,58 @@ O = isDesktop && (response.responseSize || 0) > A.Y && !buffer;
 大小显示 `0`），正文读取上限提到 **52,428,800 字节**，超过时不显示正文并显示
 原版文案“返回响应超过 50MB 不显示”，见 §3.14。
 
+### 2.20 通用设置 → 请求：超时、SSL 验证、重定向与无缓存头
+
+原版主程序仍然只有 10 个函数、0 条 `setting`/`ssl`/`timeout` 字符串，
+所以这些设置同样在渲染进程。桌面端与离线端（`dist/offline/renderer`）
+各有一份同构的 zustand 存储，值一致，只是 key 前缀不同。
+
+**存储与默认值**
+
+| 设置 | 存储 key | 默认 | 位置（字节偏移） |
+| --- | --- | --- | --- |
+| 自动跟随重定向 | `GeneralOptions.followRedirects` | **true** | `92801.9aa60961.async.js` 模块 **856294** @ **466,686**，对象 @ **466,747**；离线 `index.d18a5355.js` @ **57,260/57,333** |
+| 发送无缓存头 | `GeneralOptions.implicitCacheControl` | **false** | 同上 @ **466,747** |
+| SSL 证书验证（运行器） | `LocalCertificate.EnabledSSLValidate` | **false** | `92801` 模块 **899473** @ **466,029**，键名 @ **466,153**，getter `l` @ **466,408**（`!!e&&JSON.parse(e)`，缺省 false）；离线 @ **57,949/58,388** |
+| 请求超时时间 | `timeout`（桌面）/`common.timeout`（离线） | **空对象 `{}`** | `index.0bd97205c9f6a349.js` 模块 **496411** @ **510,323**，`P="timeout"` @ **511,797**，读写 `eq`/`eW` @ **516,460/516,523**；离线 @ **59,662/59,732** |
+
+**设置页表单**（`9995.26ac0519.async.js` 的通用设置组件，@ **31,754**
+的 `initialValues:{timeout:(0,eX.uN)(),requester:d}`）：
+
+- 超时输入：`style:{width:155}`、`min:0`、**`max:0x7606924` = 123,758,884**、
+  `placeholder:"300000"`、`addonAfter:"毫秒"`（@ **32,456**）。
+- 校验：`isNumber(t) && t<=5e3 && 0!==t` 时把输入框标成 warning，提示
+  **“请求超时时间设置过短”**（@ **32,269**）。它是警告，不阻止保存。
+- 提示文案 **“0 为不限制超时时间，默认 300000 毫秒”**（@ **32,022**）。
+- 四个开关就是上表的四个值；`发送无缓存头` 绑定
+  `requester.implicitCacheControl`，`自动跟随重定向` 绑定
+  `requester.followRedirects`。
+
+**实际发送时**（`dist/offline/main/runner.js`）：
+
+- 超时：`timeout:i.min([i.get(e,"timeout.request"),i.get(e,"timeout.global")])`
+  @ **1,986,580**。`0` 表示不限制；两边都未设置时 `min` 得到
+  `undefined`，也就是**不设超时**。这正是“提示写默认 300000、实际默认不限”
+  的原因：`uN()` 从未写入过时返回空对象，表单只是显示 placeholder。
+- 重定向：`followRedirects:i.get(e,"requester.followRedirects",!0)`
+  @ **1,987,428**。
+- 无缓存头：`t.implicitCacheControl||(j["cache-control"]=!0)`
+  @ **1,979,663**。`j` 是“禁用的系统头”表；系统头清单在 @ **1,976,431**
+  的 `[{key:"Accept",…},{key:"Cache-Control",value:"no-cache"},…]`，
+  真正写入在 @ **1,984,910** 的 `o&&E(r,"Cache-Control","no-cache")`。
+  所以打开时请求带 **`Cache-Control: no-cache`**，关闭时不带；
+  用户自己写的同名头优先。
+- SSL：应用层把 `strictSSL:(0,a.kx)()` 传给运行器（`92801` @ **1,480,677**），
+  缺省 false 即**不校验证书**；设置页里显示“开”是另一个 key
+  `enabledSSLCertificate`（`index` 模块 **496411** @ **518,269** 的 `tu`），
+  两处默认并不一致，运行器以 `EnabledSSLValidate` 为准。
+- 超时对象的来源：`timeout:(0,I.uN)()` @ **1,480,954**。
+
+**易混点**：表单字段名是 `["timeout","request"]`（`9995` @ **31,754**
+与离线 `172.aabe7f0f.js` @ **9,462**），所以“请求超时时间”存的是
+`timeout.request`；运行器再与 `timeout.global`（场景/运行级覆盖）取较小值。
+
+
 ## 3. 重建版据此做的改动
 
 ### 3.1 颜色令牌（`theme.json`）
@@ -1591,8 +1643,67 @@ macOS 从 Finder 启动、没有终端时正是这种“描述符已关闭”的
 - 更新器下载的 `human_size()` 保持原样：那是下载进度条，不是响应摘要，
   没有跟着改成响应单位。
 
+### 3.15 通用设置 → 请求真正生效（本轮）
+
+按 §2.20 落地：
+
+- `src/model.rs` 的 `Workspace` 新增四个带 serde 默认值的字段：
+  `request_timeout_ms`（默认 **0 = 不限制**，与运行器的空 `timeout` 对象一致）、
+  `ssl_validate`（默认 **false**）、`follow_redirects`（默认 **true**）、
+  `send_no_cache`（默认 **false**）。旧工作区缺少这些键时按原版默认补齐。
+  接口自己的 `timeout_ms` 默认从 30,000 改为 **0**，表示“跟随通用设置”。
+- `src/http.rs` 新增 `RequestSettings`（从 `Workspace` 读取）和
+  `effective_timeout(api_ms, settings_ms)`：两边都设置时取较小值，`0`
+  表示不限制（对应运行器的 `_.min([timeout.request, timeout.global])`）。
+  `PreparedRequest::with_settings` 把超时、重定向、SSL、无缓存头带进请求。
+- 客户端按（是否跟随重定向，是否校验 SSL）缓存：`client_with(follow, ssl)`
+  用 `Policy::limited(10)` 或 `Policy::none()`，并用
+  `danger_accept_invalid_certs(!ssl)`。更新检查仍用永远校验、永远跟随的
+  `client()`。
+- `send_prepared_detailed` 在 `timeout_ms == 0` 时不调用 `.timeout(...)`
+  （真正的“不限制”），`send_no_cache` 时在请求头没有 `Cache-Control`
+  的情况下补上 `Cache-Control: no-cache`。
+- `src/app.rs` 的“设置 → 通用”把原来的只读摘要换成四个真实控件：
+  超时输入框（占位 300000、只收数字、上限 123,758,884、1–5000 ms 显示
+  “请求超时时间设置过短”）、SSL 证书验证、自动跟随重定向、发送无缓存头。
+  改动即时写入工作区，随 5 秒自动保存落盘。调试页右上角的“N ms 超时”
+  也改为显示与通用设置合并后的有效值（0 时显示“不限制超时”）。
+- UI 的请求等待上限 `request_guard_ms`：有超时时仍是“超时 + 8 秒”，
+  不限制时放宽到 10 分钟，避免任务丢失后永远显示“发送中”。
+- 未设置超时（0）时如果 10 秒建连上限触发，失败文案改为
+  “在 10 秒内没有建立连接（请求未设置超时时间）”，排查建议指向
+  “设置 → 通用 → 请求超时时间”，不再显示“在 0 ms 内…”。
+- 测试：`tests/request_settings_live.rs` 真起本地服务验证
+  （1）默认跟随 302、（2）关掉后拿到 302 本身、（3）打开后只有
+  `Cache-Control: no-cache`、（4）手写同名头优先、（5）250 ms 超时真的
+  超时；`http.rs` 的单元测试钉住 `effective_timeout` 的三种组合和客户端缓存。
+
+
 ## 4. 验证
 
+- 本轮（通用设置 → 请求）反编译复核：`core_target_open` 重开 SHA-256
+  **4fe2b060…54faa**、**69,200** 字节的 Apifox 主程序，
+  `native_functions_list` 仍是 **10** 个函数，`native_strings_find` 对
+  `setting|name|message` **0 条**；`native_function_pseudocode` 逐个读完
+  **10** 个地址，仍只有 `entry` @ **0x1000005A8** 与 `sub_100000608`
+  @ **0x100000608** 有函数体（其余 7 个是 12 字节导入桩，
+  `__mh_execute_header` 是头符号）。所以设置规则在渲染进程：按引用定位到
+  `92801.9aa60961.async.js` 的模块 **856294/899473**（`GeneralOptions`
+  @ **466,747**、`LocalCertificate.EnabledSSLValidate` @ **466,153**，
+  运行器 `strictSSL` @ **1,480,677**、`timeout` @ **1,480,954**）、
+  `9995.26ac0519.async.js` 的表单（初始值 @ **31,754**、提示 @ **32,022**、
+  警告 @ **32,269**、`max:0x7606924` @ **32,456**）、
+  `index.0bd97205c9f6a349.js` 模块 **496411**（`P="timeout"` @ **511,797**）
+  以及 `dist/offline/main/runner.js` 的
+  `_.min([timeout.request, timeout.global])` @ **1,986,580**、
+  `implicitCacheControl` 默认 @ **1,987,428**、系统
+  `Cache-Control: no-cache` @ **1,976,431/1,984,910**。
+- `cargo test`：**199** 项库测试 + 各集成测试通过（含新增
+  `request_settings_live` 的 4 项：跟随/不跟随 302、无缓存头开关、
+  手写同名头优先、250 ms 超时）；`--screenshot` 用
+  `RUSTAPI_PREVIEW=settingsgeneral` 生成 3014×1974 的
+  `shots/settings-general.png`，OCR 确认“请求超时时间 / 300000 / 毫秒 /
+  SSL 证书验证 / 自动跟随重定向 / 发送无缓存头”与两条提示文案都在页面上。
 - 本轮（响应摘要的耗时/大小与 50 MB 上限）反编译复核：`core_target_open`
   重开 SHA-256 **4fe2b060…54faa** 的
   `/Applications/Apifox.app/Contents/MacOS/Apifox`（**69,200** 字节），

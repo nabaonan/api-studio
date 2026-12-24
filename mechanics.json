@@ -877,6 +877,48 @@
       "group": "theme",
       "value": "#ECEDF1",
       "source": "reference/picture-3.jpg 左栏均值 (236,237,241)"
+    },
+    {
+      "name": "通用设置的默认请求选项",
+      "group": "settings",
+      "value": "followRedirects=true, implicitCacheControl=false (发送无缓存头关闭), SSL 证书验证=false, 请求超时未设置=不限制",
+      "source": "dist/renderer/92801.9aa60961.async.js module 856294 @ 466,686, object @ 466,747 (`{followRedirects:!0,implicitCacheControl:!1}`), key GeneralOptions @ 466,801; module 899473 @ 466,029, `LocalCertificate.EnabledSSLValidate` @ 466,153, getter default false @ 466,408; runtime strictSSL @ 1,480,677; offline `dist/offline/renderer/static/js/index.d18a5355.js` @ 57,260/57,333 and @ 57,949/58,388"
+    },
+    {
+      "name": "请求超时时间的输入范围",
+      "group": "settings",
+      "value": "0–123758884 ms (0x7606924), input width 155, placeholder 300000, unit 毫秒",
+      "source": "dist/renderer/9995.26ac0519.async.js @ 32,456 `min:0,max:0x7606924`, `style:{width:155}`, placeholder/addonAfter from locale app.setting.menu.general.request.timeout.placeholder/addonAfter"
+    },
+    {
+      "name": "请求超时时间过短的判定",
+      "group": "settings",
+      "value": "0 < timeout <= 5000 ms 时显示 warning “请求超时时间设置过短”（不阻止保存）；0 表示不限制",
+      "source": "dist/renderer/9995.26ac0519.async.js @ 32,269 `(0,eQ.isNumber)(t)&&t<=5e3&&0!==t`; locale app.setting.menu.general.request.timeout.tooShort; tips @ 32,022 “0 为不限制超时时间，默认 300000 毫秒”"
+    },
+    {
+      "name": "请求超时时间的实际默认",
+      "group": "settings",
+      "value": "未设置（timeout 存空对象 {}，运行器 `timeout:t.timeout??{}`），实际发送不设超时；表单只显示 300000 占位符",
+      "source": "dist/offline/renderer/static/js/index.d18a5355.js `common.timeout` default `{}` @ 59,662/59,732; form initialValues @ 172.aabe7f0f.js 8,950; runner `timeout:t.timeout??{}` @ 15,589,371; desktop key `timeout` @ index 511,797"
+    },
+    {
+      "name": "请求超时的合并公式",
+      "group": "settings",
+      "value": "effective = min(timeout.request, timeout.global)；一边未设置时取另一边；两边都没有则不设超时；0=不限制",
+      "source": "dist/offline/main/runner.js @ 1,986,580 `timeout:i.min([i.get(e,\"timeout.request\"),i.get(e,\"timeout.global\")])`; form field name [\"timeout\",\"request\"] @ 9995 31,754 / 172.aabe7f0f.js 9,462"
+    },
+    {
+      "name": "发送无缓存头的真实请求头",
+      "group": "settings",
+      "value": "打开时发送系统头 `Cache-Control: no-cache`；关闭时不发；用户自己写的同名头优先",
+      "source": "dist/offline/main/runner.js system header list @ 1,976,431 `{key:\"Cache-Control\",value:\"no-cache\"}`; write @ 1,984,910 `o&&E(r,\"Cache-Control\",\"no-cache\")`; disable @ 1,979,663 `t.implicitCacheControl||(j[\"cache-control\"]=!0)`; app passes default false @ 15,589,482"
+    },
+    {
+      "name": "自动跟随重定向的默认值与上限",
+      "group": "settings",
+      "value": "默认跟随 HTTP 3xx；最多 10 次（重建版），关闭后直接返回 3xx 响应",
+      "source": "dist/renderer/92801.9aa60961.async.js GeneralOptions followRedirects:true @ 466,747; runner default @ 1,987,428 `followRedirects:i.get(e,\"requester.followRedirects\",!0)`; app/src/http.rs client_with Policy::limited(10)"
     }
   ]
 }

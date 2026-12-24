@@ -779,8 +779,11 @@ pub struct ApiDef {
 fn default_body_mode() -> BodyMode {
     BodyMode::None
 }
+/// The interface-level timeout override. `0` means “follow 通用设置 →
+/// 请求超时时间”; the original has no per-interface timeout field, so a
+/// fresh interface inherits the documented 300000 ms default.
 fn default_timeout() -> u64 {
-    30_000
+    0
 }
 fn default_mock_status() -> u16 {
     200
@@ -896,7 +899,7 @@ impl ApiDef {
             response_example: String::new(),
             responses: Vec::new(),
             selected_response: 0,
-            timeout_ms: 30_000,
+            timeout_ms: 0,
             mock_enabled: true,
             mock_status: 200,
             mock_body: String::new(),
@@ -1888,6 +1891,25 @@ pub struct Workspace {
     /// Text size relative to the default.
     #[serde(default = "default_ui_font_scale")]
     pub ui_font_scale: f32,
+    /// 通用设置 → 请求超时时间, in milliseconds. `0` means no limit. The
+    /// original stores it under `timeout.request` and its locale says
+    /// “0 为不限制超时时间，默认 300000 毫秒”; the input's placeholder is
+    /// 300000 and its bounds are 0…123,758,884 (`0x7606924`).
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    /// 通用设置 → SSL 证书验证. The original's runner takes `strictSSL`
+    /// from `LocalCertificate.EnabledSSLValidate`, whose getter returns
+    /// false when the key is missing — so verification is off by default.
+    #[serde(default)]
+    pub ssl_validate: bool,
+    /// 通用设置 → 自动跟随重定向. `GeneralOptions` defaults it to true.
+    #[serde(default = "default_true")]
+    pub follow_redirects: bool,
+    /// 通用设置 → 发送无缓存头 (`implicitCacheControl`). Off by default;
+    /// when on, the request carries the system header `Cache-Control:
+    /// no-cache` (runner.js @ 19,796,431 and @ 19,849,010).
+    #[serde(default)]
+    pub send_no_cache: bool,
 }
 
 fn default_theme_mode() -> String {
@@ -1904,6 +1926,23 @@ fn default_theme_style() -> String {
 
 fn default_ui_font_scale() -> f32 {
     1.0
+}
+
+/// 通用 → 请求超时时间 has no stored value until the person sets one.
+///
+/// The form's placeholder and tips say 300000 ms, but the settings store
+/// starts empty (`timeoutOptions` defaults to `{}` in
+/// `dist/offline/renderer/static/js/index.d18a5355.js` @ 20,773, and the form
+/// seeds the field from it at `172.aabe7f0f.js` @ 8,760), and the runner
+/// applies `timeout: t.timeout ?? {}` — so an untouched install sends with no
+/// timeout at all. The rebuild keeps that truthfully: 0 = 不限制.
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 0;
+
+/// The timeout input's placeholder, kept for the field's hint.
+pub const TIMEOUT_PLACEHOLDER_MS: u64 = 300_000;
+
+fn default_request_timeout_ms() -> u64 {
+    DEFAULT_REQUEST_TIMEOUT_MS
 }
 
 fn default_version() -> u32 {
@@ -2940,6 +2979,40 @@ mod tests {
     }
 
     #[test]
+    fn request_settings_survive_a_round_trip_and_default_for_old_files() {
+        let mut ws = crate::seed::blank_workspace();
+        ws.request_timeout_ms = 12_000;
+        ws.ssl_validate = true;
+        ws.follow_redirects = false;
+        ws.send_no_cache = true;
+        let text = serde_json::to_string(&ws).unwrap();
+        let back: Workspace = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.request_timeout_ms, 12_000);
+        assert!(back.ssl_validate);
+        assert!(!back.follow_redirects);
+        assert!(back.send_no_cache);
+
+        // A workspace saved before 通用设置 existed keeps the original's
+        // request defaults: no timeout, SSL validation off, redirects on,
+        // no implicit Cache-Control.
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for key in [
+            "request_timeout_ms",
+            "ssl_validate",
+            "follow_redirects",
+            "send_no_cache",
+        ] {
+            object.remove(key);
+        }
+        let old: Workspace = serde_json::from_value(value).unwrap();
+        assert_eq!(old.request_timeout_ms, 0);
+        assert!(!old.ssl_validate);
+        assert!(old.follow_redirects);
+        assert!(!old.send_no_cache);
+    }
+
+    #[test]
     fn flat_workspace_migrates_to_modules_and_nested_dirs() {
         let mut ws = Workspace {
             version: 2,
@@ -2985,6 +3058,10 @@ mod tests {
             ui_theme_accent: "blue".to_string(),
             ui_theme_style: "default".to_string(),
             ui_font_scale: 1.0,
+            request_timeout_ms: 0,
+            ssl_validate: false,
+            follow_redirects: true,
+            send_no_cache: false,
         };
         ws.migrate();
         assert_eq!(ws.modules.len(), 2);
@@ -3112,6 +3189,10 @@ mod tests {
             ui_theme_accent: "blue".to_string(),
             ui_theme_style: "default".to_string(),
             ui_font_scale: 1.0,
+            request_timeout_ms: 0,
+            ssl_validate: false,
+            follow_redirects: true,
+            send_no_cache: false,
         };
         ws.adopt_common_prefix();
         assert_eq!(ws.env(9).unwrap().base_url(), "http://localhost:8648");

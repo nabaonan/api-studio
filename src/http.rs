@@ -81,18 +81,111 @@ pub struct PreparedRequest {
     pub headers: Vec<(String, String)>,
     pub body: RequestBody,
     pub timeout_ms: u64,
+    pub follow_redirects: bool,
+    pub ssl_validate: bool,
+    pub send_no_cache: bool,
 }
 
-pub fn client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
+/// 通用设置 → 请求, as the original applies it to one send.
+///
+/// Sources: `GeneralOptions` in `92801.9aa60961.async.js` module 856294 @
+/// byte 466,747 (`{followRedirects:!0,implicitCacheControl:!1}`); the SSL
+/// getter `l` in module 899473 @ byte 466,408 (`LocalCertificate.
+/// EnabledSSLValidate`, false when missing); the timeout input in
+/// `9995.26ac0519.async.js` @ byte 32,456 (min 0, max 0x7606924) and its
+/// tips @ byte 32,022 (“0 为不限制超时时间，默认 300000 毫秒”).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestSettings {
+    pub timeout_ms: u64,
+    pub follow_redirects: bool,
+    pub ssl_validate: bool,
+    pub send_no_cache: bool,
+}
+
+impl Default for RequestSettings {
+    fn default() -> Self {
+        Self {
+            timeout_ms: crate::model::DEFAULT_REQUEST_TIMEOUT_MS,
+            follow_redirects: true,
+            ssl_validate: false,
+            send_no_cache: false,
+        }
+    }
+}
+
+impl RequestSettings {
+    /// The settings saved with a workspace.
+    pub fn from_workspace(ws: &crate::model::Workspace) -> Self {
+        Self {
+            timeout_ms: ws.request_timeout_ms,
+            follow_redirects: ws.follow_redirects,
+            ssl_validate: ws.ssl_validate,
+            send_no_cache: ws.send_no_cache,
+        }
+    }
+}
+
+/// The timeout one send uses: the interface's own value when it has one,
+/// otherwise 通用设置, and the smaller of the two when both are set. This is
+/// the runner's `timeout: _.min([timeout.request, timeout.global])`
+/// (`dist/offline/main/runner.js` @ byte 1,986,580); `0` means no limit.
+pub fn effective_timeout(api_ms: u64, settings_ms: u64) -> u64 {
+    match (api_ms, settings_ms) {
+        (0, global) => global,
+        (api, 0) => api,
+        (api, global) => api.min(global),
+    }
+}
+
+impl PreparedRequest {
+    /// Apply 通用设置 to a prepared request. The timeout is combined with the
+    /// interface's own value, and the redirect/TLS/cache choices are carried
+    /// to the client and the header map.
+    pub fn with_settings(mut self, settings: &RequestSettings) -> Self {
+        self.timeout_ms = effective_timeout(self.timeout_ms, settings.timeout_ms);
+        self.follow_redirects = settings.follow_redirects;
+        self.ssl_validate = settings.ssl_validate;
+        self.send_no_cache = settings.send_no_cache;
+        self
+    }
+}
+
+/// The client for 通用设置's redirect and TLS choices. Clients are shared per
+/// combination because building one is expensive and its policy is fixed.
+pub fn client_with(follow_redirects: bool, ssl_validate: bool) -> &'static Client {
+    static CLIENTS: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(bool, bool), &'static Client>>,
+    > = OnceLock::new();
+    let cache = CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut clients = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(client) = clients.get(&(follow_redirects, ssl_validate)) {
+        return client;
+    }
+    let redirect = if follow_redirects {
+        reqwest::redirect::Policy::limited(10)
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    let client: &'static Client = Box::leak(Box::new(
         Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(redirect)
+            // The original's strictSSL defaults to false.
+            .danger_accept_invalid_certs(!ssl_validate)
             .gzip(true)
             .build()
-            .expect("build HTTP client")
-    })
+            .expect("build HTTP client"),
+    ));
+    clients.insert((follow_redirects, ssl_validate), client);
+    client
+}
+
+/// The client for everything that must always verify TLS and follow
+/// redirects (the update check and download).
+pub fn client() -> &'static Client {
+    client_with(true, true)
 }
 
 /// Replace `{{variable}}` with environment values and built-in dynamic values.
@@ -769,7 +862,10 @@ pub fn prepare_with(
         url,
         headers,
         body,
-        timeout_ms: api.timeout_ms.max(1000),
+        timeout_ms: api.timeout_ms,
+        follow_redirects: true,
+        ssl_validate: true,
+        send_no_cache: false,
     })
 }
 
@@ -949,9 +1045,13 @@ pub fn send_prepared_detailed(req: &PreparedRequest) -> Result<ResponseData, Req
         )
     })?;
 
-    let mut builder: RequestBuilder = client()
-        .request(method, &req.url)
-        .timeout(Duration::from_millis(req.timeout_ms));
+    let mut builder: RequestBuilder =
+        client_with(req.follow_redirects, req.ssl_validate).request(method, &req.url);
+    // 0 为不限制超时时间 (the original's tips string); reqwest has no
+    // “no timeout” duration, so the call is simply left unset.
+    if req.timeout_ms > 0 {
+        builder = builder.timeout(Duration::from_millis(req.timeout_ms));
+    }
 
     let mut header_map = HeaderMap::new();
     for (k, v) in &req.headers {
@@ -974,6 +1074,14 @@ pub fn send_prepared_detailed(req: &PreparedRequest) -> Result<ResponseData, Req
             )
         })?;
         header_map.append(name, value);
+    }
+    // 发送无缓存头: the original's system header is `Cache-Control: no-cache`
+    // (runner.js @ byte 19,796,431), and a header the person typed wins.
+    if req.send_no_cache && !header_map.contains_key(reqwest::header::CACHE_CONTROL) {
+        header_map.insert(
+            reqwest::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
     }
     builder = builder.headers(header_map);
 
@@ -1118,8 +1226,13 @@ fn send_failure(e: &reqwest::Error, timeout_ms: u64, started: Instant) -> Reques
     {
         (
             "请求超时",
-            format!("在 {timeout_ms} ms 内没有收到响应"),
-            "服务可能较慢或网络不通。确认地址可访问后，可以在接口设置里调大超时时间再试。",
+            if timeout_ms == 0 {
+                // 通用设置未填超时时间时，唯一会超时的是 10 秒的建连上限。
+                "在 10 秒内没有建立连接（请求未设置超时时间）".to_string()
+            } else {
+                format!("在 {timeout_ms} ms 内没有收到响应")
+            },
+            "服务可能较慢或网络不通。确认地址可访问后，可以在「设置 → 通用 → 请求超时时间」调整超时再试。",
         )
     } else if hay.contains("connection refused") || hay.contains("os error 61") {
         (
@@ -1729,6 +1842,9 @@ mod tests {
             headers: vec![("坏名字".to_string(), "value".to_string())],
             body: RequestBody::None,
             timeout_ms: 1_000,
+            follow_redirects: true,
+            ssl_validate: true,
+            send_no_cache: false,
         };
         let error = send_prepared(&req).expect_err("a header name with Chinese is invalid");
         assert!(error.contains("请求头名称不合法"), "{error}");
@@ -1742,6 +1858,9 @@ mod tests {
             headers: vec![("坏名字".to_string(), "value".to_string())],
             body: RequestBody::None,
             timeout_ms: 1_000,
+            follow_redirects: true,
+            ssl_validate: true,
+            send_no_cache: false,
         };
         let failure =
             send_prepared_detailed(&req).expect_err("a header name with Chinese is invalid");
@@ -1845,6 +1964,9 @@ mod tests {
             headers: Vec::new(),
             body: RequestBody::None,
             timeout_ms: 2_000,
+            follow_redirects: true,
+            ssl_validate: true,
+            send_no_cache: false,
         };
         let failure = send_prepared_detailed(&req).expect_err("nothing listens on port 1");
         assert_eq!(failure.kind, "连接被拒绝", "{:?}", failure);
@@ -2272,6 +2394,49 @@ mod tests {
             panic!("expected the global field to create a body");
         };
         assert_eq!(String::from_utf8_lossy(bytes), "tenant=acme");
+    }
+
+    #[test]
+    fn timeout_is_the_smaller_of_the_interface_and_the_setting() {
+        // runner.js @ 1,986,580: timeout = _.min([request, global]); 0 means
+        // no limit, so the other side wins instead of collapsing to 0.
+        assert_eq!(effective_timeout(0, 300_000), 300_000);
+        assert_eq!(effective_timeout(30_000, 300_000), 30_000);
+        assert_eq!(effective_timeout(90_000, 300_000), 90_000);
+        assert_eq!(effective_timeout(0, 0), 0);
+        assert_eq!(effective_timeout(1_000, 0), 1_000);
+    }
+
+    #[test]
+    fn general_settings_reach_a_prepared_request() {
+        let mut api = ApiDef::empty(1, 1, "settings");
+        api.url = "https://example.test/users".to_string();
+        api.timeout_ms = 0;
+        let settings = RequestSettings {
+            timeout_ms: 300_000,
+            follow_redirects: false,
+            ssl_validate: true,
+            send_no_cache: true,
+        };
+        let req = prepare(&api, None).unwrap().with_settings(&settings);
+        assert_eq!(req.timeout_ms, 300_000);
+        assert!(!req.follow_redirects);
+        assert!(req.ssl_validate);
+        assert!(req.send_no_cache);
+
+        api.timeout_ms = 5_000;
+        let req = prepare(&api, None).unwrap().with_settings(&settings);
+        assert_eq!(req.timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn a_client_is_shared_per_redirect_and_tls_choice() {
+        // Building a client is expensive; the same choice must return the
+        // same client, and each combination must be buildable.
+        let plain = client_with(true, false);
+        assert!(std::ptr::eq(plain, client_with(true, false)));
+        let strict = client_with(false, true);
+        assert!(!std::ptr::eq(plain, strict));
     }
 
     #[test]

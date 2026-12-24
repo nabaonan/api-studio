@@ -1203,7 +1203,9 @@ impl State {
 
     /// Start a request and return its token. The request's own timeout plus a
     /// grace period is how long the UI waits before clearing a task that was
-    /// cancelled before it could report back.
+    /// cancelled before it could report back. A request with no limit (0)
+    /// still gets a generous guard so a dropped task cannot stay “sending”
+    /// for ever.
     pub fn begin_request(&mut self, api: Id, timeout_ms: u64) -> u64 {
         self.request_seq = self.request_seq.wrapping_add(1);
         let token = self.request_seq;
@@ -1212,7 +1214,7 @@ impl State {
             token,
             api,
             started: Instant::now(),
-            limit: Duration::from_millis(timeout_ms.max(1_000) + 8_000),
+            limit: Duration::from_millis(request_guard_ms(timeout_ms)),
         });
         token
     }
@@ -1444,6 +1446,16 @@ pub struct Ctx {
     /// The About page's update state: idle, checking, a newer release, the
     /// live download progress, or an error.
     pub update_view: Signal<crate::update::UpdateView>,
+}
+
+/// The UI's guard for one request: its timeout plus a grace period, or ten
+/// minutes when 通用设置 says 0 (不限制).
+fn request_guard_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 {
+        600_000
+    } else {
+        timeout_ms.max(1_000) + 8_000
+    }
 }
 
 impl Ctx {
@@ -8390,8 +8402,17 @@ fn editor_tabs(ctx: Ctx, api: &ApiDef) -> impl IntoElement {
     }
     row = row.child(view().flex_1());
     if window().width.0 >= 820.0 {
+        let timeout_ms = crate::http::effective_timeout(
+            api.timeout_ms,
+            ctx.state.with(|s| s.ws.request_timeout_ms),
+        );
+        let label = if timeout_ms == 0 {
+            "不限制超时".to_string()
+        } else {
+            format!("{timeout_ms} ms 超时")
+        };
         row = row.child(
-            text(format!("{} ms 超时", api.timeout_ms))
+            text(label)
                 .text_size(px(ui::font(10.5)))
                 .text_color(ui::muted()),
         );
@@ -18245,8 +18266,9 @@ fn general_settings(ctx: Ctx, prefs: &ThemePrefs) -> AnyElement {
                         ),
                     ],
                 ))
+                .child(settings_section("请求", request_settings_rows(ctx)))
                 .child(settings_section(
-                    "请求",
+                    "当前项目",
                     vec![
                         settings_line("自动保存", "修改后 5 秒写入本地", Some("已开启")),
                         settings_line("当前环境", env_name, None),
@@ -18254,7 +18276,7 @@ fn general_settings(ctx: Ctx, prefs: &ThemePrefs) -> AnyElement {
                     ],
                 ))
                 .child(settings_section(
-                    "数据",
+                    "工作区",
                     vec![
                         settings_line("工作区文件", workspace, None),
                         settings_line("备份", "导出 OpenAPI 到剪贴板", None),
@@ -18286,6 +18308,172 @@ fn general_settings(ctx: Ctx, prefs: &ThemePrefs) -> AnyElement {
                 ),
         )
         .into_element()
+}
+
+/// 通用设置 → 请求, with the original's four request options. Values and
+/// messages come from `dist/renderer/locale.zh-CN…js` (`app.setting.menu.
+/// general.request.*` / `.headers.*`) and the form in `9995.26ac0519.async.
+/// js` (timeout input @ 32,456, max 0x7606924; warning `t<=5e3 && 0!==t`
+/// @ 32,269).
+fn request_settings_rows(ctx: Ctx) -> Vec<View> {
+    let (timeout, ssl_validate, follow_redirects, send_no_cache) = ctx.state.with(|s| {
+        (
+            s.ws.request_timeout_ms,
+            s.ws.ssl_validate,
+            s.ws.follow_redirects,
+            s.ws.send_no_cache,
+        )
+    });
+    let too_short = timeout > 0 && timeout <= 5_000;
+    let warning = if too_short {
+        "请求超时时间设置过短"
+    } else {
+        ""
+    };
+    let tips = if timeout == 0 {
+        "0 为不限制超时时间，默认 300000 毫秒（当前不限制）"
+    } else {
+        "0 为不限制超时时间，默认 300000 毫秒"
+    };
+    let field = input()
+        .w(px(132.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(ui::round(5.0)))
+        .bg(ui::card())
+        .border(px(1.0))
+        .border_color(if too_short {
+            ui::tok("warning")
+        } else {
+            ui::tok("input")
+        })
+        .text_size(px(ui::font(12.0)))
+        .text_color(ui::ink())
+        .placeholder("300000")
+        .value(move || {
+            if timeout == 0 {
+                String::new()
+            } else {
+                timeout.to_string()
+            }
+        })
+        .on_change(move |text: &str| {
+            // Digits only, bounded by the original input's 0…0x7606924.
+            let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+            let value: u64 = digits.parse().unwrap_or(0).min(0x760_6924);
+            ctx.state.with(|s| {
+                s.ws.request_timeout_ms = value;
+                s.touch();
+            });
+            ctx.save();
+        });
+    vec![
+        view()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text("请求超时时间")
+                            .w(px(130.0))
+                            .text_size(px(ui::font(11.5)))
+                            .text_color(ui::ink()),
+                    )
+                    .child(field)
+                    .child(
+                        text("毫秒")
+                            .text_size(px(ui::font(11.0)))
+                            .text_color(ui::muted()),
+                    )
+                    .child(view().flex_1())
+                    .child(
+                        text(warning)
+                            .text_size(px(ui::font(10.5)))
+                            .text_color(ui::tok("warning")),
+                    ),
+            )
+            .child(
+                text(tips)
+                    .text_size(px(ui::font(10.5)))
+                    .text_color(ui::muted()),
+            ),
+        settings_switch(
+            ctx,
+            "SSL 证书验证",
+            "发送请求时验证 SSL 证书，验证失败将导致请求中止",
+            ssl_validate,
+            move || {
+                ctx.state.with(|s| {
+                    s.ws.ssl_validate = !s.ws.ssl_validate;
+                    s.touch();
+                });
+                ctx.save();
+                ctx.bump();
+            },
+        ),
+        settings_switch(
+            ctx,
+            "自动跟随重定向",
+            "跟随 HTTP 3xx 响应重定向",
+            follow_redirects,
+            move || {
+                ctx.state.with(|s| {
+                    s.ws.follow_redirects = !s.ws.follow_redirects;
+                    s.touch();
+                });
+                ctx.save();
+                ctx.bump();
+            },
+        ),
+        settings_switch(
+            ctx,
+            "发送无缓存头",
+            "打开后请求带上 Cache-Control: no-cache",
+            send_no_cache,
+            move || {
+                ctx.state.with(|s| {
+                    s.ws.send_no_cache = !s.ws.send_no_cache;
+                    s.touch();
+                });
+                ctx.save();
+                ctx.bump();
+            },
+        ),
+    ]
+}
+
+/// One switch row: label, explanation, and a checkbox on the right.
+fn settings_switch(
+    ctx: Ctx,
+    label: &'static str,
+    detail: &'static str,
+    checked: bool,
+    toggle: impl Fn() + 'static,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    text(label)
+                        .text_size(px(ui::font(11.5)))
+                        .text_color(ui::ink()),
+                )
+                .child(
+                    text(detail)
+                        .text_size(px(ui::font(10.5)))
+                        .text_color(ui::muted()),
+                ),
+        )
+        .child(required_checkbox(ctx, checked, toggle))
 }
 
 fn about_settings(ctx: Ctx) -> AnyElement {
@@ -24582,18 +24770,20 @@ fn toast_host(ctx: Ctx) -> impl IntoElement {
 // ---------------------------------------------------------------------------
 
 fn send_request(ctx: Ctx, id: Id) {
-    let (api, env, global_params) = ctx.state.with(|s| {
+    let (api, env, global_params, settings) = ctx.state.with(|s| {
         (
             s.ws.api(id).cloned(),
             s.ws.request_environment(),
             s.ws.global_params.clone(),
+            crate::http::RequestSettings::from_workspace(&s.ws),
         )
     });
     let Some(api) = api else { return };
-    let timeout_ms = api.timeout_ms.max(1_000);
+    let timeout_ms = crate::http::effective_timeout(api.timeout_ms, settings.timeout_ms);
     let token = ctx.state.with(|s| s.begin_request(id, timeout_ms));
     ctx.bump();
-    let request = crate::http::prepare_with(&api, env.as_ref(), &global_params);
+    let request = crate::http::prepare_with(&api, env.as_ref(), &global_params)
+        .map(|request| request.with_settings(&settings));
     // Snapshot the attempt before handing it to the worker. Prepared requests
     // keep the actual headers and final address; a preparation failure still
     // lists the parameters, headers and body the person meant to send, which
@@ -24755,7 +24945,7 @@ fn case_api(api: &ApiDef, case: &ApiCase) -> ApiDef {
 }
 
 fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
-    let Some((api, case, env, global_params)) = ctx.state.with(|s| {
+    let Some((api, case, env, global_params, settings)) = ctx.state.with(|s| {
         let api = s.ws.api(api_id).cloned()?;
         let case = api.cases.iter().find(|c| c.id == case_id).cloned()?;
         Some((
@@ -24763,6 +24953,7 @@ fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
             case,
             s.ws.request_environment(),
             s.ws.global_params.clone(),
+            crate::http::RequestSettings::from_workspace(&s.ws),
         ))
     }) else {
         return;
@@ -24773,11 +24964,11 @@ fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
     } else {
         case.assertions.clone()
     };
-    let token = ctx
-        .state
-        .with(|s| s.begin_request(api_id, api.timeout_ms.max(1_000)));
+    let case_timeout = crate::http::effective_timeout(request_api.timeout_ms, settings.timeout_ms);
+    let token = ctx.state.with(|s| s.begin_request(api_id, case_timeout));
     ctx.bump();
-    let request = crate::http::prepare_with(&request_api, env.as_ref(), &global_params);
+    let request = crate::http::prepare_with(&request_api, env.as_ref(), &global_params)
+        .map(|request| request.with_settings(&settings));
     let sent = match &request {
         Ok(prepared) => {
             SentRequest::from_prepared(&request_api, env.as_ref(), &global_params, prepared)
@@ -24880,7 +25071,7 @@ fn run_case(ctx: Ctx, api_id: Id, case_id: Id) {
 }
 
 fn run_all_cases(ctx: Ctx, api_id: Id) {
-    let Some((api, cases, env, global_params)) = ctx.state.with(|s| {
+    let Some((api, cases, env, global_params, settings)) = ctx.state.with(|s| {
         let api = s.ws.api(api_id).cloned()?;
         let cases = api.cases.clone();
         Some((
@@ -24888,6 +25079,7 @@ fn run_all_cases(ctx: Ctx, api_id: Id) {
             cases,
             s.ws.request_environment(),
             s.ws.global_params.clone(),
+            crate::http::RequestSettings::from_workspace(&s.ws),
         ))
     }) else {
         return;
@@ -24896,7 +25088,13 @@ fn run_all_cases(ctx: Ctx, api_id: Id) {
         ctx.toast("还没有测试用例", ToastKind::Info);
         return;
     }
-    let timeout = api.timeout_ms.max(1_000) * cases.len() as u64 + 30_000;
+    let per_case = crate::http::effective_timeout(api.timeout_ms, settings.timeout_ms);
+    let timeout = if per_case == 0 {
+        600_000
+    } else {
+        per_case.max(1_000)
+    } * cases.len() as u64
+        + 30_000;
     let token = ctx.state.with(|s| s.begin_request(api_id, timeout));
     ctx.toast(format!("开始运行 {} 个用例", cases.len()), ToastKind::Info);
     ctx.bump();
@@ -24910,7 +25108,8 @@ fn run_all_cases(ctx: Ctx, api_id: Id) {
                     case.assertions.clone()
                 };
                 let attempt_started = Instant::now();
-                let request = crate::http::prepare_with(&request_api, env.as_ref(), &global_params);
+                let request = crate::http::prepare_with(&request_api, env.as_ref(), &global_params)
+                    .map(|request| request.with_settings(&settings));
                 let sent = match &request {
                     Ok(prepared) => SentRequest::from_prepared(
                         &request_api,
@@ -25022,7 +25221,7 @@ fn run_suite(ctx: Ctx, suite_id: Id) {
         ctx.toast("已有测试正在运行", ToastKind::Info);
         return;
     }
-    let (suite, apis, env, global_params) = ctx.state.with(|s| {
+    let (suite, apis, env, global_params, settings) = ctx.state.with(|s| {
         let suite = s.ws.suite(suite_id).cloned();
         let apis = suite
             .as_ref()
@@ -25039,6 +25238,7 @@ fn run_suite(ctx: Ctx, suite_id: Id) {
             apis,
             s.ws.request_environment(),
             s.ws.global_params.clone(),
+            crate::http::RequestSettings::from_workspace(&s.ws),
         )
     });
     let (Some(suite), global_params) = (suite, global_params) else {
@@ -25088,7 +25288,9 @@ fn run_suite(ctx: Ctx, suite_id: Id) {
                 checks: Vec::new(),
                 response: None,
             };
-            match crate::http::prepare_with(&api, env.as_ref(), &global_params) {
+            match crate::http::prepare_with(&api, env.as_ref(), &global_params)
+                .map(|request| request.with_settings(&settings))
+            {
                 Ok(request) => {
                     result.url = request.url.clone();
                     let sent = blocking(move || crate::http::send_prepared(&request)).await;
