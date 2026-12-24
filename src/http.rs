@@ -1743,7 +1743,9 @@ mod tests {
         assert!(!failure.detail.is_empty());
         assert!(failure.hint.contains("服务"), "{}", failure.hint);
         assert!(failure.headline().contains("连接被拒绝"));
-        assert!(failure.elapsed_ms > 0);
+        // A refused localhost connection can finish inside one millisecond, so
+        // the recorded time may legitimately be 0 on a fast Linux runner.
+        assert!(failure.elapsed_ms <= 2_000);
     }
 
     #[test]
