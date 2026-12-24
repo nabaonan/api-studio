@@ -5,7 +5,7 @@
       "radius": "0.5rem"
     },
     "light": {
-      "background": "#F6F7F9",
+      "background": "#FAFAFC",
       "foreground": "#1D2129",
       "card": "#FFFFFF",
       "card-foreground": "#1D2129",
@@ -23,7 +23,7 @@
       "border": "#E5E7EB",
       "input": "#E0E3E8",
       "ring": "#2F6BFF",
-      "sidebar": "#FBFBFC",
+      "sidebar": "#ECEDF1",
       "sidebar-foreground": "#1D2129",
       "sidebar-primary": "#2F6BFF",
       "sidebar-primary-foreground": "#FFFFFF",

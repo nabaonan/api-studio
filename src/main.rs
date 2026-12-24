@@ -94,6 +94,10 @@ fn main() -> impl std::process::Termination {
     guard_closed_stdio();
 
     let shot = screenshot_arg();
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    if let Some(path) = shot.as_deref() {
+        ensure_screenshot_dir(path);
+    }
     #[cfg(target_os = "macos")]
     if let Some(path) = shot.clone() {
         schedule_shot(path);
@@ -155,6 +159,21 @@ fn screenshot_arg() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+/// Make the folder the picture will be written into. `writeToFile` (and the
+/// equivalents on the other platforms) does not create missing parents, so a
+/// path such as `shots/today/now.png` used to fail after the window had
+/// already drawn — the app said it saved, and no file existed.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn ensure_screenshot_dir(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                eprintln!("screenshot folder {}: {error}", parent.display());
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

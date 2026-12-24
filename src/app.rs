@@ -2335,7 +2335,7 @@ fn rail_item(
 
 fn rail(ctx: Ctx) -> impl IntoElement {
     view()
-        .w(px(104.0))
+        .w(px(137.0))
         .h_full()
         .flex_shrink_0()
         .items_center()

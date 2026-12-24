@@ -851,6 +851,32 @@
       "group": "response",
       "value": "0B / 1.23M / 1.23K / 1.23s / 123ms, no space before unit; used only by the api-test report",
       "source": "dist/renderer/58688.b772290c.async.js module 433758 at 6,827: size @ 16,115, time @ 16,245"
+    },
+    {
+      "name": "左侧导航栏宽度",
+      "group": "layout",
+      "value": 137,
+      "unit": "px",
+      "source": "reference/picture-3.jpg 列边界检测 x=137（3014 px 图，2× 截屏）"
+    },
+    {
+      "name": "目录树宽度",
+      "group": "layout",
+      "value": 276,
+      "unit": "px",
+      "source": "reference/picture-3.jpg 列边界 137 / 408；重建版 sidebar 默认 276"
+    },
+    {
+      "name": "浅色画布底色",
+      "group": "theme",
+      "value": "#FAFAFC",
+      "source": "reference/picture-3.jpg 内容区均值 (250,250,252)"
+    },
+    {
+      "name": "浅色导航栏底色",
+      "group": "theme",
+      "value": "#ECEDF1",
+      "source": "reference/picture-3.jpg 左栏均值 (236,237,241)"
     }
   ]
 }
