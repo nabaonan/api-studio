@@ -919,6 +919,54 @@
       "group": "settings",
       "value": "默认跟随 HTTP 3xx；最多 10 次（重建版），关闭后直接返回 3xx 响应",
       "source": "dist/renderer/92801.9aa60961.async.js GeneralOptions followRedirects:true @ 466,747; runner default @ 1,987,428 `followRedirects:i.get(e,\"requester.followRedirects\",!0)`; app/src/http.rs client_with Policy::limited(10)"
+    },
+    {
+      "name": "代理模式的默认值",
+      "group": "update",
+      "value": "\"none\"（不使用代理）；设置页说明却写“默认使用系统代理配置”，两处矛盾",
+      "source": "dist/renderer/index.0bd97205c9f6a349.js 模块 496411 函数 eT @ 102,264,592；{type:\"none\" 默认对象 @ 102,264,750；apiRequest configType:\"default\" 同样 type:\"none\" @ 102,264,958"
+    },
+    {
+      "name": "代理模式的选项与自定义字段",
+      "group": "update",
+      "value": "system 使用系统代理 / none 不使用代理 / custom 自定义；custom 默认 protocol \"http\"、protocols [\"http\",\"https\"]、host \"\"、port undefined、bypass \"\"，可填认证用户名与密码",
+      "source": "dist/renderer/9995 代理表单 proxyMode @ 97,579,837、applyProxyEnvVar 复选框 @ 97,580,349；默认对象 system/custom @ 102,264,794–102,265,039；locale app.setting.menu.proxy.proxyMode 代理模式 @ 105,231,938、使用系统代理 @ 105,231,985、不使用代理 @ 105,232,036"
+    },
+    {
+      "name": "默认代理配置的说明文案",
+      "group": "update",
+      "value": "“默认代理配置”应用于所有联网服务，包括连接 Apifox 服务器和发送接口请求",
+      "source": "locale.zh-CN app.setting.menu.proxy.defaultProxy @ 105,233,169；defaultProxyTips @ 105,233,232；英文 Default Proxy Configuration @ 104,408,770 / Use System Proxy @ 104,407,556"
+    },
+    {
+      "name": "环境变量代理的优先项",
+      "group": "update",
+      "value": "system 模式有“使用 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY 环境变量”复选框；主进程代理读取只认 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY",
+      "source": "locale app.setting.menu.proxy.useServerEnvVar @ 105,233,887（use HTTP_PROXY… @ 104,409,600）；dist/main/vendors.js ov=\"HTTPS_PROXY\" @ 195,694,872、NO_PROXY @ 195,694,924、oT() 读 process.env @ 195,694,974"
+    },
+    {
+      "name": "检查更新与下载使用的代理",
+      "group": "update",
+      "value": "优先系统代理：macOS 读 scutil --proxy 的 HTTPSProxy:HTTPSPort（其次 HTTP），Windows 读 Internet Settings 的 ProxyEnable/ProxyServer，环境变量优先；没有代理时直连；检查与下载共用同一条路由",
+      "source": "用户 2026-12-25 的要求；app/src/proxy.rs for_url/parse_scutil/parse_reg_query；app/src/update.rs update_client；tests/update_system_proxy_live.rs 实测无环境变量时经系统代理 127.0.0.1:7897 检查 v1.0.18 并下载 29,935,048 字节、sha256 校验通过"
+    },
+    {
+      "name": "关于页显示的更新代理路由",
+      "group": "update",
+      "value": "有代理：检查更新与下载通过系统代理 {host:port} 连接；无代理：未检测到系统代理，检查更新与下载直连 GitHub",
+      "source": "app/src/app.rs update_route_hint（Idle 时也显示）；app/src/update.rs UpdateView::new 启动时读取；shots/proxy-about.png OCR“检查更新与下载通过系统代理 127.0.0.1:7897 连接”；本机 scutil --proxy HTTPSEnable=1 HTTPSProxy=127.0.0.1 HTTPSPort=7897"
+    },
+    {
+      "name": "代理要求认证时的错误",
+      "group": "update",
+      "value": "HTTP 407 显示“系统代理 … 要求身份验证，请先在系统代理中允许本应用通过”；连接失败/超时在错误后附实际代理",
+      "source": "app/src/update.rs proxy_auth_error / network_error"
+    },
+    {
+      "name": "更新代理未覆盖的系统代理形态",
+      "group": "update",
+      "value": "PAC 只识别但不做 JavaScript 求值；SOCKS-only 不使用；系统代理认证不读钥匙串（只报 407）",
+      "source": "app/src/proxy.rs 注释与 parse_scutil 分支；reqwest 依赖未启用 socks 传输"
     }
   ]
 }

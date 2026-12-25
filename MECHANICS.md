@@ -1208,6 +1208,92 @@ O = isDesktop && (response.responseSize || 0) > A.Y && !buffer;
 `timeout.request`；运行器再与 `timeout.global`（场景/运行级覆盖）取较小值。
 
 
+### 2.21 代理设置与「检查更新 / 下载」走系统代理（2026-12-25）
+
+本轮按要求先复核原生主程序：`core_target_open` 打开
+`/Applications/Apifox.app/Contents/MacOS/Apifox`（SHA-256
+`4fe2b060…54faa`，69,200 字节），`native_functions_list` 仍是 **10** 个函数；
+`native_strings_find` 对 `proxy|Proxy|update|download|更新|代理` **0 命中**，
+`native_function_pseudocode` 读完后仍只有 `entry` @ **0x1000005A8** 与
+`sub_100000608` @ **0x100000608** 有函数体。代理与更新同样不在原生层。
+
+**原版代理设置的真实值**（渲染进程 `index.0bd97205c9f6a349.js` 模块
+**496411**，函数 `eT` @ **102,264,592**）：
+
+| 项 | 真实值 | 字节偏移 |
+| --- | --- | --- |
+| 存储 key | `proxySetting` / `proxySettingV2` | **102,264,592 / 102,264,676** |
+| 默认 `default.type` | **`"none"`（不使用代理）** | `{type:"none"` @ **102,264,750** |
+| 默认 `apiRequest` | `configType:"default"`，`type:"none"` | **102,264,958** |
+| `system` 默认 | `authenticate:false, username:"", password:"", applyProxyEnvVar:false` | **102,264,794–102,264,890** |
+| `custom` 默认 | `protocol:"http", protocols:["http","https"], host:"", port:undefined, bypass:""` | **102,264,890–102,265,039** |
+| 代理模式选项 | `system` / `none` / `custom` | 表单 @ **97,579,837**；`applyProxyEnvVar` 复选框 @ **97,580,349** |
+| 中文文案 | **代理模式** @ **105,231,938**、**使用系统代理** @ **105,231,985**、**不使用代理** @ **105,232,036**、**自定义**（同段） | locale.zh-CN |
+| 默认代理配置说明 | **默认代理配置** @ **105,233,169**；“应用于所有联网服务，包括连接 Apifox 服务器和发送接口请求” @ **105,233,232** | locale.zh-CN |
+| 环境变量优先项 | **使用 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY 环境变量** @ **105,233,887** | locale.zh-CN |
+| 英文对照 | Use System Proxy @ **104,407,556**、Default Proxy Configuration @ **104,408,770**、Using HTTP_PROXY… @ **104,409,600** | locale.en |
+
+注意原版有一处自相矛盾：表单说明写“默认使用系统代理配置”，但 `eT()` 的
+缺省对象实际是 `type:"none"`。重建版没有接口请求的代理设置，行为等同
+`none`（直连），与原版缺省一致；**检查更新与下载**则按本次要求单独走
+系统代理，不受这个缺省影响。
+
+**原版更新下载为什么绕过系统代理**：更新器在 `dist/main/vendors.js`
+（electron-updater），不在原生层。主进程 bundle 里的代理读取代码只认环境变量
+`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（`ov="HTTPS_PROXY"` @ **195,694,872**，`NO_PROXY` @ **195,694,924**，
+`oT()` 读 `process.env` @ **195,694,974/195,694,996**），并不读 macOS 的 SystemConfiguration 代理字典。系统级代理
+（例如 127.0.0.1:7897）没有对应的环境变量时，检查可能因 Electron 的 net 栈
+走系统代理而成功，下载却由 Node 的 http/https 直连而失败——与本次反馈
+“检查到更新，下载就报错”一致。重建版不再重复这条链路。
+
+**重建版实现**（`src/proxy.rs` + `src/update.rs`）：
+
+1. `proxy::for_url(url)` 按目标 scheme 取代理：
+   - 先读环境变量：HTTPS 用 `HTTPS_PROXY`/`https_proxy`，再 `ALL_PROXY`；
+     HTTP 用 `HTTP_PROXY`/`http_proxy`，再 `ALL_PROXY`；
+   - macOS 用 `/usr/sbin/scutil --proxy` 解析系统字典：HTTPS 取
+     `HTTPSEnable/HTTPSProxy/HTTPSPort`，HTTP 取 `HTTPEnable/HTTPProxy/HTTPPort`；
+   - Windows 解析 `reg query HKCU\…\Internet Settings` 的
+     `ProxyEnable`/`ProxyServer`（支持 `https=…;http=…` 分协议写法）；
+   - Linux 与 reqwest 的约定一致，只认环境变量。
+2. `update_client(url)` 每次请求按 URL 建客户端：有代理就
+   `reqwest::Proxy::all(proxy.url)`，没有就 `.no_proxy()` 直连；不再依赖
+   reqwest 的隐式系统代理开关。检查（`check_latest`）与下载
+   （`download_inner`）都走这一个函数，所以两条路一定一致。
+3. 代理返回 **407** 时给出“系统代理要求身份验证”的明确错误；连接失败/超时
+   的错误里带上实际使用的代理（例如“已通过系统代理 127.0.0.1:7897 连接”）。
+4. 关于页的更新面板新增一行路由说明：有系统代理时显示
+   **“检查更新与下载通过系统代理 127.0.0.1:7897 连接”**，没有时显示
+   “未检测到系统代理，检查更新与下载直连 GitHub”。这行由
+   `update_route_hint()` 生成，值来自 `proxy_label()`。
+
+**验证**：
+
+1. `tests/update_proxy_live.rs`：起一个只监听本机端口的 HTTP 代理，把更新
+   接口指向 `http://update.test/v1`（该域名不可解析），发布 JSON 里的下载
+   地址指向 `http://update.test/asset`。只有真正经过代理，检查和下载才能
+   拿到 `v9.9.9` 与资产字节；测试同时断言代理确实收到了 `/v1` 与 `/asset`
+   两个请求。`cargo test --all-targets` 全部通过。
+2. `tests/update_system_proxy_live.rs`（`#[ignore]`，需联网）：**不设置任何
+   代理环境变量**，只依赖本机系统代理。运行结果路由为
+   `系统代理 127.0.0.1:7897`，检查到 `v1.0.18`，下载
+   `RustAPI-Studio-1.0.18-macOS-universal.dmg` 共 **29,935,048** 字节，
+   并与 GitHub 发布的 `sha256:fef9c35c…ee76` 校验一致，5.1 s 完成。这正是
+   本次反馈“能检查到、下载报错”的链路，现在两步都走同一条系统代理。
+3. 界面：`shots/proxy-about.png` 的 OCR 读到“检查更新与下载通过系统代理
+   127.0.0.1:7897 连接”，且同一张图已是“新版本已下载完成，可以打开安装包”
+   状态（真实下载完成后的面板），与本机 `scutil --proxy` 的 HTTPS 设置一致。
+4. 还没检查过时（Idle）状态面板不展开，关于页在版本说明下也显示同一行路由，
+   不用先点“检查更新”就能确认下一次检查与下载走的是哪条路；`UpdateView::new()`
+   在启动时读一次系统代理，每次检查/下载结束再读一次，运行中改系统代理无需
+   重启。
+
+**仍未覆盖**：macOS 的 PAC（`ProxyAutoConfigEnable`）没有做 JavaScript
+求值，PAC-only 配置会按“无代理”直连；SOCKS-only 的系统配置也不使用
+（reqwest 未启用 SOCKS 传输）；系统代理需要认证时没有读取钥匙串凭据，只报
+407。这三项都写在 `src/proxy.rs` 的注释里，没有用猜测值补齐。
+
+
 ## 3. 重建版据此做的改动
 
 ### 3.1 颜色令牌（`theme.json`）

@@ -18519,6 +18519,11 @@ fn about_settings(ctx: Ctx) -> AnyElement {
 
     if let Some(panel) = update_panel(ctx, &update, bar_w) {
         content = content.child(panel);
+    } else {
+        // Before the first check the status panel is absent; still name the
+        // route the next check and download will take, so the person can see
+        // that the system proxy is in use without waiting for a result.
+        content = content.child(ui::hint(update_route_hint(&update)));
     }
 
     content = content
@@ -18775,7 +18780,20 @@ fn update_panel(ctx: Ctx, state: &crate::update::UpdateView, bar_w: f32) -> Opti
             );
         }
     }
+    panel = panel.child(ui::hint(update_route_hint(state)));
     Some(panel.into_element())
+}
+
+/// The route line under the update state: which system proxy (if any) the
+/// check and download take. The person asked for updates to go through the
+/// system proxy, so the About page names the route instead of leaving a
+/// failure to guesswork.
+fn update_route_hint(state: &crate::update::UpdateView) -> String {
+    if state.proxy.trim().is_empty() {
+        "未检测到系统代理，检查更新与下载直连 GitHub".to_string()
+    } else {
+        format!("检查更新与下载通过{} 连接", state.proxy)
+    }
 }
 
 fn update_status_row(icon: nsh_icon::Icon, color: AdaptiveColor, message: String) -> View {
@@ -18806,6 +18824,7 @@ fn start_update_check(ctx: Ctx) {
     let checking = crate::update::UpdateView {
         phase: crate::update::Phase::Checking,
         current: crate::update::VERSION.to_string(),
+        proxy: crate::update::proxy_label().unwrap_or_default(),
         ..Default::default()
     };
     ctx.update_view.set(checking);
@@ -18822,12 +18841,15 @@ fn start_update_check(ctx: Ctx) {
                 Ok(result) => result,
                 Err(error) => Err(format!("检查更新任务失败：{error}")),
             };
-            let view = match result {
+            let mut view = match result {
                 Ok((release, asset)) => {
                     crate::update::view_for(release, asset, crate::update::VERSION)
                 }
                 Err(error) => crate::update::UpdateView::failed(error),
             };
+            // Record the route this attempt used, for the About page. The
+            // download builds its own client from the same system lookup.
+            view.proxy = crate::update::proxy_label().unwrap_or_default();
             let download_now = view.phase == crate::update::Phase::Available
                 && std::env::var("RUSTAPI_UPDATE_AUTODOWNLOAD").is_ok();
             ctx.update_view.set(view);
@@ -18920,6 +18942,7 @@ fn update_preview(name: &str) -> Option<crate::update::UpdateView> {
     };
     let mut view = crate::update::UpdateView::new();
     view.current = version.clone();
+    view.proxy = crate::update::proxy_label().unwrap_or_default();
     match name {
         "checking" => view.phase = crate::update::Phase::Checking,
         "uptodate" => {

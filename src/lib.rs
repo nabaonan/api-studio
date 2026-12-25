@@ -11,6 +11,7 @@ pub mod http;
 pub mod importer;
 pub mod mock;
 pub mod model;
+pub mod proxy;
 pub mod seed;
 pub mod syntax;
 pub mod theme;

@@ -9,6 +9,7 @@
 //! opened (or revealed) for the person, which is what the original's
 //! "去下载" manual fallback does as well.
 
+use reqwest::blocking::Client;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -236,13 +237,13 @@ pub fn parse_release(body: &str, platform: Platform) -> Result<(Release, Option<
 /// Ask GitHub for the latest release. Runs on a blocking thread.
 pub fn check_latest(repo: &str) -> Result<(Release, Option<Asset>), String> {
     let url = api_url(repo);
-    let response = crate::http::client()
+    let response = update_client(&url)
         .get(&url)
         .header("User-Agent", user_agent())
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(20))
         .send()
-        .map_err(|error| network_error(&error))?;
+        .map_err(|error| network_error(&error, &url))?;
     let status = response.status().as_u16();
     let body = response
         .text()
@@ -251,18 +252,64 @@ pub fn check_latest(repo: &str) -> Result<(Release, Option<Asset>), String> {
         200 => parse_release(&body, Platform::current()),
         404 => Err("GitHub 上还没有发布版本，或仓库地址不可访问".to_string()),
         403 | 429 => Err("GitHub 暂时限制了检查请求（触发频率限制），请稍后再试".to_string()),
+        407 => Err(proxy_auth_error(&url)),
         _ => Err(format!("检查更新失败（GitHub 返回 HTTP {status}）")),
     }
 }
 
-fn network_error(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
+/// The proxy that checking and downloading use, as the About page shows it.
+pub fn proxy_label() -> Option<String> {
+    crate::proxy::description_for("https://github.com")
+}
+
+/// The update client: always verifies TLS and follows redirects, and takes
+/// the system proxy when the OS has one. It is built per request because the
+/// proxy can change while the app is open and because the choice depends on
+/// the URL's scheme (HTTPS and HTTP have separate system entries).
+fn update_client(url: &str) -> Client {
+    let builder = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .gzip(true);
+    let builder = match crate::proxy::for_url(url) {
+        Some(proxy) => match reqwest::Proxy::all(&proxy.url) {
+            Ok(proxy) => builder.proxy(proxy),
+            // A value the client cannot dial (for example a SOCKS address on
+            // a build without the SOCKS transport) must not stop an update.
+            Err(_) => builder.no_proxy(),
+        },
+        // No system proxy: go direct, with no second automatic lookup.
+        None => builder.no_proxy(),
+    };
+    builder.build().expect("build update HTTP client")
+}
+
+fn proxy_auth_error(url: &str) -> String {
+    match crate::proxy::for_url(url) {
+        Some(proxy) => format!(
+            "系统代理 {} 要求身份验证，请先在系统代理中允许本应用通过",
+            proxy.description()
+        ),
+        None => "代理要求身份验证，请检查系统代理设置".to_string(),
+    }
+}
+
+fn network_error(error: &reqwest::Error, url: &str) -> String {
+    let base = if error.is_timeout() {
         "连接 GitHub 超时，请检查网络后重试".to_string()
     } else if error.is_connect() {
         "无法连接 GitHub，请检查网络后重试".to_string()
     } else {
         format!("检查更新失败：{error}")
+    };
+    // Name the route so a proxy that is down (or blocking GitHub) is visible
+    // in the About page instead of looking like a broken update.
+    if error.is_connect() || error.is_timeout() {
+        if let Some(proxy) = crate::proxy::for_url(url) {
+            return format!("{base}（已通过{}连接）", proxy.description());
+        }
     }
+    base
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +652,7 @@ fn download_inner(
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("无法创建下载目录 {}：{error}", parent.display()))?;
     }
-    let response = crate::http::client()
+    let response = update_client(url)
         .get(url)
         .header("User-Agent", user_agent())
         .header("Accept", "application/octet-stream")
@@ -614,9 +661,12 @@ fn download_inner(
         // checked after every 64 KiB chunk, so it stays responsive.
         .timeout(Duration::from_secs(600))
         .send()
-        .map_err(|error| network_error(&error))?;
+        .map_err(|error| network_error(&error, url))?;
     let status = response.status();
     if !status.is_success() {
+        if status.as_u16() == 407 {
+            return Err(proxy_auth_error(url));
+        }
         return Err(format!("下载失败（服务器返回 HTTP {}）", status.as_u16()));
     }
     let expected = if job.snapshot().total == 0 {
@@ -814,6 +864,9 @@ pub struct UpdateView {
     pub speed: u64,
     pub path: String,
     pub error: String,
+    /// The route this check/download takes, e.g. `系统代理 127.0.0.1:7897`;
+    /// empty means a direct connection.
+    pub proxy: String,
     /// When the check finished, `HH:MM`.
     pub checked_at: String,
 }
@@ -823,6 +876,10 @@ impl UpdateView {
         Self {
             phase: Phase::Idle,
             current: VERSION.to_string(),
+            // Read the route once at startup so the About page names it even
+            // before the first check (a check or a download refreshes it, so
+            // changing the system proxy while the app is open still shows).
+            proxy: proxy_label().unwrap_or_default(),
             ..Default::default()
         }
     }
