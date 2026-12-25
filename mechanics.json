@@ -965,8 +965,26 @@
     {
       "name": "更新代理未覆盖的系统代理形态",
       "group": "update",
-      "value": "PAC 只识别但不做 JavaScript 求值；SOCKS-only 不使用；系统代理认证不读钥匙串（只报 407）",
-      "source": "app/src/proxy.rs 注释与 parse_scutil 分支；reqwest 依赖未启用 socks 传输"
+      "value": "PAC 只识别但不做 JavaScript 求值（PAC-only 直连）；需认证的系统代理不读钥匙串，只报 407。SOCKS-only 已在 §2.22 补上，不再是缺口",
+      "source": "app/src/proxy.rs 注释；9995.26ac0519.async.js socks5 选项 @ 54,183/54,221；reqwest 已启用 socks 特性；parse_scutil SOCKSEnable 分支"
+    },
+    {
+      "name": "代理协议选项",
+      "group": "settings",
+      "value": "下拉只有 http 与 socks5 两个值；代理地址 = {protocol}://{host}:{port}",
+      "source": "dist/renderer/9995.26ac0519.async.js 选项表 @ 54,183，socks5 项 @ 54,221；custom 默认对象 protocol:\"http\"、protocols:[\"http\",\"https\"] @ index.0bd97205c9f6a349.js 513,623/513,647/513,694"
+    },
+    {
+      "name": "系统代理只有 SOCKS 时",
+      "group": "update",
+      "value": "按 socks5h://SOCKSProxy:SOCKSPort 路由（主机名交给代理解析）；同一 scheme 的 HTTP(S) 条目优先，SOCKS 只作回退；界面显示“系统代理 SOCKS5 host:port”",
+      "source": "app/src/proxy.rs parse_scutil SOCKSEnable/SOCKSProxy/SOCKSPort 分支、parse_env_proxy、parse_reg_query；tests/update_socks_live.rs 实测检查与下载都经 SOCKS5 替身代理"
+    },
+    {
+      "name": "代理例外列表",
+      "group": "update",
+      "value": "英文逗号分隔的 IP/域名；* 全匹配，<local> 只匹配不含点的主机名，*.example.com / .example.com / example.com 匹配该域及子域，可带 :端口；比较前小写并去掉末尾点；命中直连",
+      "source": "dist/renderer/9995.26ac0519.async.js Proxy Bypass @ 51,961、占位 @ 52,195；locale.zh-CN @ 68,786 / en-US @ 69,572；app/src/proxy.rs BypassList::matches / for_url（reqwest::Proxy::all 不会自己读 NO_PROXY）"
     }
   ]
 }

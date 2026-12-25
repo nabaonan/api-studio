@@ -25,6 +25,26 @@
   `native_strings_browse` 全文件仍只有 **2** 条字符串；
   `native_function_pseudocode` 对 10 个地址逐个调用并等齐结果，结论与下表
   完全一致。原生层没有新的接口、设置、消息或 Mock 业务值。
+- 2026-12-25 本轮（代理协议 / SOCKS5）再次 `core_target_open` 同一
+  SHA-256、**69,200** 字节的主程序：`native_functions_list` 仍是
+  **10** 个函数；`native_strings_find` 用
+  `proxy|bypass|setting|message|update|port|apifox` 搜 **0** 条；
+  `native_function_pseudocode` 对 10 个地址（`0x1000005A8`、
+  `0x100000608` 及 7 个导入桩、`0x1000006F8` 落在 `sub_100000608` 体内）
+  逐个调用并等齐结果，仍只有 `entry` @ **0x1000005A8** 与
+  `sub_100000608` @ **0x100000608** 有函数体。代理协议因此继续在渲染进程
+  与主进程 bundle 里取证（见 §2.22）。
+- 2026-12-25 再次复检（同日，SOCKS5 落地后）：`core_target_open` 同一
+  SHA-256、**69,200** 字节；`native_functions_list` **10** 个；
+  `native_strings_find` 以
+  `setting|message|port|response|status|mock|apifox|environment|update|proxy|history|example`
+  搜 **0** 条；`native_strings_browse` 仍只有
+  `ELECTRON_RUN_AS_NODE` @ **0x1000007C4**、`/dev/null` @ **0x1000007D9**；
+  `native_function_pseudocode` 逐个读完 `entry`、`sub_100000608` 与 7 个导入桩，
+  分支与 §1.1 表一致。`src/main.rs` 的 stdio 保护仍按
+  `fstat >= 0 跳过 / 仅 EBADF(9) / freopen("/dev/null","r"|"w")` 实现，
+  `cargo build`、210 项库测试 + 1 项 bin 测试 + 全部集成测试通过。
+  原生层无新增业务值；本轮业务值仍是 §2.22 的 `http|socks5` 与例外列表。
 
 | 虚拟地址 | 函数 | 指令 / 大小 | 反编译结论 |
 | --- | --- | --- | --- |
@@ -1289,9 +1309,64 @@ O = isDesktop && (response.responseSize || 0) > A.Y && !buffer;
    重启。
 
 **仍未覆盖**：macOS 的 PAC（`ProxyAutoConfigEnable`）没有做 JavaScript
-求值，PAC-only 配置会按“无代理”直连；SOCKS-only 的系统配置也不使用
-（reqwest 未启用 SOCKS 传输）；系统代理需要认证时没有读取钥匙串凭据，只报
-407。这三项都写在 `src/proxy.rs` 的注释里，没有用猜测值补齐。
+求值，PAC-only 配置会按“无代理”直连；系统代理需要认证时没有读取钥匙串
+凭据，只报 407。这两项都写在 `src/proxy.rs` 的注释里，没有用猜测值补齐。
+SOCKS-only 的系统配置已在本轮补上，见 §2.22。
+
+### 2.22 代理服务器的协议：http 与 socks5，以及例外列表（本轮）
+
+本轮按同一份原始字节复核代理表单，补上上一轮留下的 SOCKS 缺口。原版把
+“代理服务器”做成 `协议://主机:端口`，协议只有两个选项：
+
+| 项 | 真实值 | 文件 / 字节偏移 |
+| --- | --- | --- |
+| 代理协议下拉 | `options:[{value:"http",label:"http"},{value:"socks5",label:"socks5"}]` | `9995.26ac0519.async.js` 选项表 @ **54,183**，`socks5` 项 @ **54,221** |
+| 代理模式 | `system` / `none` / `custom` | 同文件 @ **52,821**（`value:"system"`） |
+| 例外列表标签 | 硬编码英文 **`Proxy Bypass`** | 同文件 @ **51,961** |
+| 例外输入框 | 多行文本，占位取 `app.setting.menu.proxy.byPassAreaPlaceHolder` | 同文件 @ **52,195** |
+| 例外中文占位 | **以英文逗号分隔的 IP 或域名，如：127.0.0.1,localhost,\*.example.com** | `locale.zh-CN.afbdd220bc0b489d.js` @ **68,786** |
+| 例外英文占位 | IP or domain names are separated by commas, e.g. 127.0.0.1, localhost, \*.example.com. | `locale.en-US.e3105fb4594097b6.js` @ **69,572** |
+| `custom` 默认对象 | `protocol:"http"`、`protocols:["http","https"]`、`host:""`、`port:void 0`、`bypass:""` | `index.0bd97205c9f6a349.js` @ **513,623 / 513,647 / 513,694** |
+| `proxySettingV2` 读取 | `u.wc.get(u.YM.Common,"proxySettingV2",{})`，缺省回落到 `proxySetting` | 同文件 @ **513,467** |
+| `apiRequest` 独立代理缺省 | `configType:"default"`、`type:"none"` | 同文件 @ **513,749** |
+
+由此得到的三条规则（重建版按此实现）：
+
+1. 代理地址 = `{custom.protocol}://{custom.host}:{custom.port}`，
+   `protocol ∈ {http, socks5}`；`protocols` 决定哪些 scheme 走这个代理，
+   缺省 `http` + `https` 都走。
+2. `custom.bypass` 是**英文逗号分隔**的 IP / 域名列表，项可以写成
+   `127.0.0.1`、`localhost`、`*.example.com`；命中的主机直连。
+3. `type:"system"` 时由 Electron/Chromium 的 net 栈读系统设置，Apifox
+   自己不解系统字典——这正是重建版要自己补的部分：它没有 Chromium 的
+   net 栈可借，只能读 `scutil --proxy` / 注册表 / 环境变量。
+   Chromium 的 SOCKS5 客户端把主机名交给代理解析（SOCKS5 的
+   `DOMAINNAME`），所以重建版用 `socks5h://` 而不是 `socks5://`，避免在
+   本机先做一次可能被污染或不可用的 DNS。
+
+重建版据此的取值规则（`src/proxy.rs`）：
+
+| 情况 | 结果 | 位置 |
+| --- | --- | --- |
+| 环境变量为 `socks5://` / `socks5h://` | 原样作为 SOCKS5 路由，`socks=true` | `parse_env_proxy` |
+| macOS 只有 SOCKS 开启（`SOCKSEnable:1`） | `socks5h://SOCKSProxy:SOCKSPort` | `parse_scutil` |
+| macOS 同时有本 scheme 的 HTTP(S) 条目 | 用该条目（HTTP 代理），SOCKS 只作回退 | `parse_scutil` |
+| Windows `ProxyServer` 只有 `socks=…` | `socks5h://…` | `parse_reg_query` |
+| 界面文案 | **系统代理 SOCKS5 127.0.0.1:7890**（HTTP 仍为“系统代理 …”） | `SystemProxy::description` |
+| 例外列表 | 读环境 `NO_PROXY` / macOS `ExceptionsList` / Windows `ProxyOverride`，命中则直连 | `BypassList::matches` / `for_url` |
+
+例外匹配的具体规则（与原版占位示例的写法一致）：`*` 全匹配；`<local>`
+匹配不含点的主机名；`*.example.com`、`.example.com` 与裸 `example.com`
+都匹配该域及其子域；条目可带 `:端口` 限定端口；比较前统一小写并去掉末尾
+点。这一条尤其重要：`reqwest::Proxy::all(…)` 是“显式代理”，它自己**不会**
+再读 `NO_PROXY`，所以上一轮改用显式代理后，原有 `NO_PROXY` 会失效——本轮
+把例外判断放回 `for_url`，恢复了这个行为。
+
+**没有照搬的部分**：原版的例外列表属于“自定义代理”表单，重建版没有自定义
+代理的设置界面，所以只把同一套写法用在系统例外与 `NO_PROXY` 上；没有为了
+对齐而新造一个设置页。`protocols` 多选项同理：重建版只区分 https/http 两个
+入口，没有提供“只让 http 走代理”的开关。
+
 
 
 ## 3. 重建版据此做的改动

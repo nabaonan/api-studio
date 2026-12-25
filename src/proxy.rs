@@ -16,6 +16,19 @@
 //! system proxy configurations by default to connect to any online service,
 //! or to send API requests".
 //!
+//! A custom proxy is more than host and port: `9995.26ac0519.async.js`
+//! byte 54,205 offers `{value:"http",label:"http"}` and
+//! `{value:"socks5",label:"socks5"}` (the socks5 option at 54,221), and
+//! byte 51,962 labels a "Proxy Bypass" textarea (placeholder
+//! `app.setting.menu.proxy.byPassAreaPlaceHolder`, zh-CN at
+//! `locale.zh-CN.afbdd220bc0b489d.js` 68,786: "以英文逗号分隔的 IP 或域名，
+//! 如：127.0.0.1,localhost,*.example.com"; en-US at 69,572), stored as
+//! `custom.bypass` in the `proxySettingV2` default object
+//! (`index.0bd97205c9f6a349.js` 513,619: `{protocol:"http"`,
+//! `protocols:["http","https"]` at 513,647, `bypass:""` after `port`).
+//! So SOCKS5 is a proxy the original really speaks, and a SOCKS-only system
+//! configuration is a route the rebuild must be able to dial.
+//!
 //! electron-updater's downloader uses Node's own `https` module, which does
 //! not read the macOS proxy dictionary; that is why the original could show
 //! "发现新版本" (the check goes through Electron's net stack) and then fail
@@ -32,20 +45,117 @@ pub struct SystemProxy {
     pub url: String,
     /// Where the value came from: `系统代理` or an environment variable name.
     pub source: &'static str,
+    /// True for a SOCKS5 proxy (`socks5h://…`), false for an HTTP one.
+    pub socks: bool,
+    /// Hosts this proxy must not be used for.
+    pub bypass: BypassList,
 }
 
 impl SystemProxy {
-    /// "系统代理 127.0.0.1:7897" / "HTTPS_PROXY 127.0.0.1:7897".
+    /// "系统代理 127.0.0.1:7897" / "HTTPS_PROXY 127.0.0.1:7897" /
+    /// "系统代理 SOCKS5 127.0.0.1:7890".
     pub fn description(&self) -> String {
-        format!("{} {}", self.source, self.label)
+        if self.socks {
+            format!("{} SOCKS5 {}", self.source, self.label)
+        } else {
+            format!("{} {}", self.source, self.label)
+        }
     }
+}
+
+/// Hosts a proxy must not be used for.
+///
+/// The original writes its custom-proxy exceptions in one textarea, "以英文
+/// 逗号分隔的 IP 或域名，如：127.0.0.1,localhost,*.example.com"
+/// (`locale.zh-CN.afbdd220bc0b489d.js` 68,786; the field and its
+/// placeholder are at `9995.26ac0519.async.js` 51,961 / 52,195, and the
+/// stored default is `custom.bypass:""` at `index.0bd97205c9f6a349.js`
+/// 513,694). The same syntax is what NO_PROXY, the macOS `ExceptionsList`
+/// and the Windows `ProxyOverride` use, so one matcher serves all three.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BypassList {
+    pub entries: Vec<String>,
+}
+
+impl BypassList {
+    /// Split a comma/semicolon/whitespace separated list.
+    pub fn from_text(text: &str) -> Self {
+        let entries = text
+            .split([',', ';', ' ', '\t', '\n', '\r'])
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.to_string())
+            .collect();
+        Self { entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// True when `url`'s host is in the list. An entry may be an exact host,
+    /// a domain (which also covers its subdomains), `*.example.com` (the
+    /// original's example), `.example.com`, `<local>` (any name without a
+    /// dot), optionally followed by `:port`.
+    pub fn matches(&self, url: &str) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let port = parsed.port_or_known_default();
+        self.entries
+            .iter()
+            .any(|entry| entry_matches(entry, &host, port))
+    }
+}
+
+fn entry_matches(entry: &str, host: &str, port: Option<u16>) -> bool {
+    let entry = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+    if entry.is_empty() {
+        return false;
+    }
+    if entry == "*" {
+        return true;
+    }
+    // An optional trailing port narrows the entry to that port.
+    let (pattern, want_port) = match entry.rsplit_once(':') {
+        Some((pattern, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            (pattern.to_string(), port.parse::<u16>().ok())
+        }
+        _ => (entry, None),
+    };
+    if let Some(want) = want_port {
+        if port != Some(want) {
+            return false;
+        }
+    }
+    if pattern == "<local>" {
+        return !host.contains('.');
+    }
+    let suffix = pattern
+        .strip_prefix("*.")
+        .or_else(|| pattern.strip_prefix('.'))
+        .unwrap_or(&pattern);
+    host == suffix || host.ends_with(&format!(".{suffix}"))
 }
 
 /// The proxy to use for `url`, if any. HTTPS URLs consult the HTTPS proxy
 /// (and its environment variables); plain HTTP URLs consult the HTTP one.
 pub fn for_url(url: &str) -> Option<SystemProxy> {
     let secure = is_secure(url);
-    from_env(secure).or_else(|| from_os(secure))
+    let proxy = from_env(secure).or_else(|| from_os(secure))?;
+    // `reqwest::Proxy::all` is an explicit proxy: it does not consult
+    // NO_PROXY or the OS exception list by itself, so the check happens here.
+    if proxy.bypass.matches(url) {
+        return None;
+    }
+    Some(proxy)
 }
 
 /// A short label for the UI, e.g. `系统代理 127.0.0.1:7897`.
@@ -74,16 +184,29 @@ fn from_env(secure: bool) -> Option<SystemProxy> {
         let Ok(value) = std::env::var(name) else {
             continue;
         };
-        if let Some(proxy) = parse_env_proxy(&value, name) {
+        if let Some(mut proxy) = parse_env_proxy(&value, name) {
+            proxy.bypass = BypassList::from_text(&no_proxy_env());
             return Some(proxy);
         }
     }
     None
 }
 
-/// Turn `127.0.0.1:7897` or `http://127.0.0.1:7897/` into a proxy. A bare
-/// `host:port` means HTTP, the way proxy environment variables are normally
-/// written.
+/// `NO_PROXY` in either case; empty when the variable is unset.
+fn no_proxy_env() -> String {
+    for name in ["NO_PROXY", "no_proxy"] {
+        if let Ok(value) = std::env::var(name) {
+            if !value.trim().is_empty() {
+                return value;
+            }
+        }
+    }
+    String::new()
+}
+
+/// Turn `127.0.0.1:7897`, `http://127.0.0.1:7897/` or
+/// `socks5h://127.0.0.1:7890` into a proxy. A bare `host:port` means HTTP,
+/// the way proxy environment variables are normally written.
 pub(crate) fn parse_env_proxy(value: &str, source: &'static str) -> Option<SystemProxy> {
     let value = value.trim();
     if value.is_empty() {
@@ -99,11 +222,19 @@ pub(crate) fn parse_env_proxy(value: &str, source: &'static str) -> Option<Syste
     if host.is_empty() {
         return None;
     }
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let socks = scheme.starts_with("socks");
     let label = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
-    Some(SystemProxy { label, url, source })
+    Some(SystemProxy {
+        label,
+        url,
+        source,
+        socks,
+        bypass: BypassList::default(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +271,33 @@ fn read_scutil() -> String {
     }
 }
 
+/// The `ExceptionsList` array of `scutil --proxy`, the hosts the system
+/// proxy is not used for.
+fn parse_scutil_exceptions(text: &str) -> BypassList {
+    let mut inside = false;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("ExceptionsList") && line.contains("<array>") {
+            inside = true;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if line.starts_with('}') {
+            break;
+        }
+        if let Some((_, value)) = line.split_once(':') {
+            let value = value.trim();
+            if !value.is_empty() {
+                entries.push(value.to_string());
+            }
+        }
+    }
+    BypassList { entries }
+}
+
 /// Parse the dictionary printed by `scutil --proxy`:
 ///
 /// ```text
@@ -171,16 +329,20 @@ pub(crate) fn parse_scutil(text: &str, secure: bool) -> Option<SystemProxy> {
     };
     let enabled = |key: &str| get(key) == Some("1");
 
-    // reqwest is built without the SOCKS transport (the app only needs the
-    // HTTP/HTTPS proxies the OS reports for its online services), so a
-    // SOCKS-only configuration is reported as "no proxy" rather than a URL
-    // the client cannot dial.
-    let (proxy_key, port_key, scheme) = if secure && enabled("HTTPSEnable") {
-        ("HTTPSProxy", "HTTPSPort", "http")
-    } else if !secure && enabled("HTTPEnable") {
-        ("HTTPProxy", "HTTPPort", "http")
+    // The entry for the URL's own scheme wins. When only SOCKS is enabled the
+    // system proxy is still usable: reqwest is built with its SOCKS transport,
+    // so a SOCKS-only configuration is dialled as `socks5h://`, which asks the
+    // proxy to resolve the name (the way Chromium's SOCKS5 client passes the
+    // hostname instead of resolving it locally).
+    let scheme_entry = if secure {
+        enabled("HTTPSEnable").then_some(("HTTPSProxy", "HTTPSPort"))
     } else {
-        return None;
+        enabled("HTTPEnable").then_some(("HTTPProxy", "HTTPPort"))
+    };
+    let (proxy_key, port_key, scheme) = match scheme_entry {
+        Some((proxy_key, port_key)) => (proxy_key, port_key, "http"),
+        None if enabled("SOCKSEnable") => ("SOCKSProxy", "SOCKSPort", "socks5h"),
+        None => return None,
     };
     let host = get(proxy_key)?.trim();
     if host.is_empty() || host == "<local>" {
@@ -196,6 +358,8 @@ pub(crate) fn parse_scutil(text: &str, secure: bool) -> Option<SystemProxy> {
         url: format!("{scheme}://{label}"),
         label,
         source: "系统代理",
+        socks: scheme.starts_with("socks"),
+        bypass: parse_scutil_exceptions(text),
     })
 }
 
@@ -230,6 +394,7 @@ fn read_windows_proxy() -> String {
 pub(crate) fn parse_reg_query(text: &str, secure: bool) -> Option<SystemProxy> {
     let mut enable = false;
     let mut server = String::new();
+    let mut override_text = String::new();
     for line in text.lines() {
         let line = line.trim();
         let mut parts = line.split_whitespace();
@@ -245,6 +410,7 @@ pub(crate) fn parse_reg_query(text: &str, secure: bool) -> Option<SystemProxy> {
                 enable = value.trim().eq_ignore_ascii_case("0x1") || value.trim() == "1";
             }
             "ProxyServer" => server = value,
+            "ProxyOverride" => override_text = value,
             _ => {}
         }
     }
@@ -270,7 +436,8 @@ pub(crate) fn parse_reg_query(text: &str, secure: bool) -> Option<SystemProxy> {
             if name == "http" && chosen.is_none() {
                 chosen = Some((value, "http"));
             } else if name == "socks" && chosen.is_none() {
-                chosen = Some((value, "socks5"));
+                // The proxy resolves the name, as Chromium's SOCKS5 client does.
+                chosen = Some((value, "socks5h"));
             }
         }
         chosen?
@@ -281,6 +448,8 @@ pub(crate) fn parse_reg_query(text: &str, secure: bool) -> Option<SystemProxy> {
         label: host_port.to_string(),
         url: format!("{scheme}://{host_port}"),
         source: "系统代理",
+        socks: scheme.starts_with("socks"),
+        bypass: BypassList::from_text(&override_text),
     })
 }
 
@@ -334,12 +503,80 @@ mod tests {
     }
 
     #[test]
-    fn a_socks_only_configuration_is_not_mistaken_for_an_http_proxy() {
+    fn a_socks_only_configuration_is_dialled_as_socks5() {
         let text = MAC
             .replace("HTTPSEnable : 1", "HTTPSEnable : 0")
             .replace("HTTPEnable : 1", "HTTPEnable : 0");
+        // The original offers socks5 as a proxy protocol, so a machine whose
+        // only system proxy is SOCKS still has a route.
+        let proxy = parse_scutil(&text, true).unwrap();
+        assert_eq!(proxy.url, "socks5h://127.0.0.1:7897");
+        assert!(proxy.socks);
+        assert_eq!(proxy.description(), "系统代理 SOCKS5 127.0.0.1:7897");
+        // Same for a plain http URL: the HTTP entry is off, SOCKS is on.
+        assert_eq!(parse_scutil(&text, false).unwrap().url, proxy.url);
+    }
+
+    #[test]
+    fn the_scheme_entry_wins_over_a_socks_fallback() {
+        // Both HTTP and SOCKS are enabled (the common Clash setup): the
+        // scheme's own entry is the one already shipped, so it wins.
+        let proxy = parse_scutil(MAC, false).unwrap();
+        assert_eq!(proxy.url, "http://127.0.0.1:7897");
+        assert!(!proxy.socks);
+        // No SOCKS at all: a disabled HTTPS proxy is still "no route".
+        let text = MAC
+            .replace("HTTPSEnable : 1", "HTTPSEnable : 0")
+            .replace("SOCKSEnable : 1", "SOCKSEnable : 0");
         assert!(parse_scutil(&text, true).is_none());
-        assert!(parse_scutil(&text, false).is_none());
+    }
+
+    #[test]
+    fn the_macos_exception_list_becomes_the_bypass_list() {
+        let proxy = parse_scutil(MAC, true).unwrap();
+        assert_eq!(proxy.bypass.entries, vec!["127.0.0.1", "localhost"]);
+        assert!(proxy.bypass.matches("https://127.0.0.1:8080/x"));
+        assert!(proxy.bypass.matches("http://localhost/x"));
+        assert!(!proxy.bypass.matches("https://github.com/x"));
+    }
+
+    #[test]
+    fn bypass_entries_follow_the_original_placeholder_syntax() {
+        // The original's example: "127.0.0.1,localhost,*.example.com".
+        let list = BypassList::from_text("127.0.0.1, localhost, *.example.com");
+        assert!(list.matches("http://127.0.0.1:4523/"));
+        assert!(list.matches("https://api.example.com/v1"));
+        assert!(list.matches("https://example.com/"));
+        assert!(!list.matches("https://notexample.com/"));
+        assert!(!list.matches("https://example.com.evil.test/"));
+        // Semicolons, dots and <local> (the Windows / NO_PROXY spellings).
+        let mixed = BypassList::from_text("*.corp;.internal;<local>;10.1.2.3:8080");
+        assert!(mixed.matches("https://build.corp/"));
+        assert!(mixed.matches("https://db.internal/"));
+        assert!(mixed.matches("http://intranet/"));
+        assert!(!mixed.matches("http://intranet.example/"));
+        assert!(mixed.matches("http://10.1.2.3:8080/"));
+        assert!(!mixed.matches("http://10.1.2.3:9090/"));
+    }
+
+    #[test]
+    fn the_windows_override_list_is_read() {
+        let text = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7890\n    ProxyOverride    REG_SZ    *.local;<local>\n";
+        let proxy = parse_reg_query(text, true).unwrap();
+        assert_eq!(proxy.bypass.entries, vec!["*.local", "<local>"]);
+        assert!(proxy.bypass.matches("http://printer.local/"));
+        assert!(!proxy.bypass.matches("https://api.github.com/"));
+    }
+
+    #[test]
+    fn a_socks_proxy_in_the_environment_keeps_its_remote_dns_form() {
+        let proxy = parse_env_proxy("socks5h://127.0.0.1:7890", "ALL_PROXY").unwrap();
+        assert_eq!(proxy.url, "socks5h://127.0.0.1:7890");
+        assert!(proxy.socks);
+        assert_eq!(proxy.description(), "ALL_PROXY SOCKS5 127.0.0.1:7890");
+        let plain = parse_env_proxy("socks5://127.0.0.1:1080", "ALL_PROXY").unwrap();
+        assert!(plain.socks);
+        assert_eq!(plain.url, "socks5://127.0.0.1:1080");
     }
 
     #[test]
@@ -387,5 +624,13 @@ mod tests {
         let off =
             "    ProxyEnable    REG_DWORD    0x0\n    ProxyServer    REG_SZ    127.0.0.1:7890\n";
         assert!(parse_reg_query(off, true).is_none());
+        // A SOCKS-only Windows configuration is a SOCKS5 route, not a direct
+        // connection (the name is resolved by the proxy, as Chromium does).
+        let socks_only =
+            "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    socks=127.0.0.1:7891\n";
+        let socks = parse_reg_query(socks_only, true).unwrap();
+        assert_eq!(socks.url, "socks5h://127.0.0.1:7891");
+        assert!(socks.socks);
+        assert_eq!(socks.description(), "系统代理 SOCKS5 127.0.0.1:7891");
     }
 }

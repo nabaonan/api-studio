@@ -274,8 +274,8 @@ fn update_client(url: &str) -> Client {
     let builder = match crate::proxy::for_url(url) {
         Some(proxy) => match reqwest::Proxy::all(&proxy.url) {
             Ok(proxy) => builder.proxy(proxy),
-            // A value the client cannot dial (for example a SOCKS address on
-            // a build without the SOCKS transport) must not stop an update.
+            // A value the client cannot dial must not stop an update: fall
+            // back to a direct connection rather than failing the check.
             Err(_) => builder.no_proxy(),
         },
         // No system proxy: go direct, with no second automatic lookup.

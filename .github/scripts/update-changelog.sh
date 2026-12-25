@@ -30,6 +30,27 @@ if ! grep -q '<!-- releases -->' CHANGELOG.md; then
   printf '\n<!-- releases -->\n' >>CHANGELOG.md
 fi
 
+# Releases prepared by hand keep their detailed notes in a "## [未发布]"
+# section. Name that section with the version being released and skip the
+# generated entry, so the changelog has one entry per release instead of a
+# terse duplicate above the detailed one.
+if grep -q '^## \[未发布\]' CHANGELOG.md; then
+  RELEASE_VERSION="${VERSION:-}"
+  if [[ -z "$RELEASE_VERSION" ]]; then
+    echo "update-changelog: VERSION is required to name the 未发布 section" >&2
+    exit 1
+  fi
+  RELEASE_DATE="$(date -u +%Y-%m-%d)"
+  renamed="$(mktemp)"
+  awk -v heading="## [v$RELEASE_VERSION] - $RELEASE_DATE" '
+    /^## \[未发布\]/ { print heading; next }
+    { print }
+  ' CHANGELOG.md >"$renamed"
+  mv "$renamed" CHANGELOG.md
+  echo "update-changelog: named the 未发布 section v$RELEASE_VERSION"
+  exit 0
+fi
+
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
