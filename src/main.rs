@@ -264,18 +264,32 @@ fn schedule_shot(path: std::path::PathBuf) {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(4000);
+        // A cold start (or a window server without a fresh surface) can hand
+        // back an empty frame on the first try. Take the picture, retry when
+        // it has no detail, and quit only after the last attempt.
         std::thread::sleep(std::time::Duration::from_millis(delay));
-        dispatch2::DispatchQueue::main().exec_async(move || {
-            if let Err(error) = capture(&path) {
-                eprintln!("screenshot: {error}");
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
             }
-            platform::quit_app();
-        });
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let target = path.clone();
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let _ = sender.send(capture(&target));
+            });
+            match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(Ok(true)) => break,
+                Ok(Ok(false)) => eprintln!("screenshot: no detail yet (attempt {})", attempt + 1),
+                Ok(Err(error)) => eprintln!("screenshot: {error}"),
+                Err(_) => eprintln!("screenshot: the main thread did not answer"),
+            }
+        }
+        dispatch2::DispatchQueue::main().exec_async(platform::quit_app);
     });
 }
 
 #[cfg(target_os = "macos")]
-fn capture(path: &std::path::Path) -> Result<(), String> {
+fn capture(path: &std::path::Path) -> Result<bool, String> {
     use platform::objc2::MainThreadMarker;
     use platform::objc2_app_kit::{
         NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSScreen,
@@ -340,12 +354,17 @@ fn capture(path: &std::path::Path) -> Result<(), String> {
         <NSBitmapImageRep as platform::objc2::AnyThread>::alloc(),
         &image,
     );
-    // A locked or fully covered screen makes the window server hand back a
-    // black picture. The view's own layer tree can still be drawn in process,
-    // so fall back to it and keep screenshot mode useful.
-    if bitmap_is_blank(&rep) {
+    // A locked or fully covered screen, or a window that has not drawn its
+    // first frame, makes the window server hand back a blank picture. The
+    // view's own layer tree can still be drawn in process, so fall back to it
+    // and keep screenshot mode useful.
+    let mut detailed = !bitmap_has_no_detail(&rep);
+    if !detailed {
         match render_view_layer(&view, &window) {
-            Ok(fallback) => rep = fallback,
+            Ok(fallback) => {
+                detailed = !bitmap_has_no_detail(&fallback);
+                rep = fallback;
+            }
             Err(error) => eprintln!("screenshot fallback: {error}"),
         }
     }
@@ -357,14 +376,18 @@ fn capture(path: &std::path::Path) -> Result<(), String> {
     data.writeToFile_atomically(&path, true);
     let _ = NSArray::<platform::objc2::runtime::AnyObject>::new();
     eprintln!("screenshot written: {path}");
-    Ok(())
+    Ok(detailed)
 }
 
-/// True when the picture has no detail at all (the window server's black
-/// frame while the screen is locked).
+/// True when the picture carries no readable detail: a blank or nearly blank
+/// surface. A drawn workspace spreads over hundreds of colours even at this
+/// coarse sampling, while an empty frame stays within a handful.
 #[cfg(target_os = "macos")]
-fn bitmap_is_blank(rep: &platform::objc2_app_kit::NSBitmapImageRep) -> bool {
+fn bitmap_has_no_detail(rep: &platform::objc2_app_kit::NSBitmapImageRep) -> bool {
     use platform::objc2_app_kit::NSImageRep;
+    const SAMPLES_X: isize = 32;
+    const SAMPLES_Y: isize = 24;
+    const ENOUGH_DETAIL: usize = 8;
     let data = rep.bitmapData();
     if data.is_null() {
         return true;
@@ -376,24 +399,25 @@ fn bitmap_is_blank(rep: &platform::objc2_app_kit::NSBitmapImageRep) -> bool {
     if width < 2 || height < 2 || row <= 0 || bpp < 3 {
         return false;
     }
-    let mut first: Option<(u8, u8, u8)> = None;
-    for gy in 0..12 {
-        for gx in 0..16 {
-            let x = (width - 1) * gx / 15;
-            let y = (height - 1) * gy / 11;
+    let mut colours: Vec<(u8, u8, u8)> = Vec::new();
+    for gy in 0..SAMPLES_Y {
+        for gx in 0..SAMPLES_X {
+            let x = (width - 1) * gx / (SAMPLES_X - 1);
+            let y = (height - 1) * gy / (SAMPLES_Y - 1);
             let offset = y * row + x * bpp;
             // SAFETY: offsets stay inside the bitmap that AppKit allocated.
-            let (r, g, b) = unsafe {
+            let pixel = unsafe {
                 (
                     *data.offset(offset),
                     *data.offset(offset + 1),
                     *data.offset(offset + 2),
                 )
             };
-            match first {
-                Some(pixel) if pixel != (r, g, b) => return false,
-                Some(_) => {}
-                None => first = Some((r, g, b)),
+            if !colours.contains(&pixel) {
+                colours.push(pixel);
+                if colours.len() > ENOUGH_DETAIL {
+                    return false;
+                }
             }
         }
     }
